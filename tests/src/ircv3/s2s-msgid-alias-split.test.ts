@@ -114,9 +114,11 @@ describe("a link's saved tags count only while its line is handled (audit 0.4a)"
     expect(three.tags.msgid, "P's message carried no msgid").toBeTruthy();
     await sleep(300);
     a.client.send(`@+draft/react=x TAGMSG ${chan}`);
+    const tmEcho = await a.client.waitForParsedLine(m => m.command === 'TAGMSG' && m.params[0] === chan, 5000);
     const tm = await o.waitForParsedLine(m => m.command === 'TAGMSG' && m.params[0] === chan, 5000);
     expect(tm.tags.msgid, 'the TAGMSG carried no msgid').toBeTruthy();
     expect(tm.tags.msgid).not.toBe(three.tags.msgid);
+    expect(tm.tags.msgid).toBe(tmEcho.tags.msgid);
   }, 90000);
 
   it("an alias's DM TAGMSG to a leaf user carries the hub's own msgid, not the leaf's previous one", async () => {
