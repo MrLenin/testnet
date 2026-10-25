@@ -6,7 +6,9 @@ import {
   SECONDARY_SERVER,
   connectClient,
   connectSlotClient,
+  createIrcOper,
   ownNick,
+  LEAF_NAME,
 } from '../helpers/index.js';
 
 /**
@@ -36,8 +38,10 @@ import {
  * of its down list (most recently linked first), and ANY server-bound
  * send consumed the leaked override. Case 1 shows it at the leaf only
  * while the leaf is the first downlink (relinked last, as relink.py and
- * the split/heal suites leave it); case 2 only while no unrelated
- * server-bound send ran in the 1.5 s gap. Green holds either way.
+ * the split/heal suites leave it), so it checks that first with MAP,
+ * which walks the same list in the same order, and fails loudly rather
+ * than pass without discriminating. Case 2 shows it only while no
+ * unrelated server-bound send ran in the 1.5 s gap.
  */
 describe('S2S tag overrides end with their event (audit 0.4b)', () => {
   const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
@@ -49,7 +53,26 @@ describe('S2S tag overrides end with their event (audit 0.4b)', () => {
   async function warmUp(from: RawSocketClient, to: RawSocketClient, chan: string): Promise<void> {
     from.send(`PRIVMSG ${chan} :warm up`);
     await to.waitForParsedLine(m => m.command === 'PRIVMSG' && m.params[1] === 'warm up', 5000);
-    await sleep(500);
+  }
+
+  /** The hub's first downlink, read from MAP: dump_map walks the hub's
+   * down list in order -- the list exit_client walks to relay a QUIT.
+   * Its depth-1 entries are the trailing params starting "|-" or "`-"
+   * (a "*" or "!" marks a server still bursting). */
+  async function hubFirstDownlink(): Promise<string> {
+    const oper = await createIrcOper(PRIMARY_SERVER);
+    try {
+      oper.send('MAP');
+      await oper.waitForParsedLine(m => m.command === '017', 5000);
+      for (const line of oper.allLines) {
+        const m = / 015 \S+ :[|`]-[*!]?(\S+)/.exec(line);
+        if (m) return m[1];
+      }
+      throw new Error('MAP listed no downlink of the hub');
+    } finally {
+      oper.send('QUIT');
+      oper.close();
+    }
   }
 
   afterEach(() => {
@@ -67,6 +90,10 @@ describe('S2S tag overrides end with their event (audit 0.4b)', () => {
   it(
     'a QUIT relayed right after a channel message carries its own msgid',
     async () => {
+      expect(
+        await hubFirstDownlink(),
+        'the leaf must be the hub\'s first downlink for this test to discriminate (relink it last)',
+      ).toBe(LEAF_NAME);
       const chan = uniqueChannel('w2t1q');
       const a = await connectClient(PRIMARY_SERVER, 'w2t1a', []);
       clients.push(a);
