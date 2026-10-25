@@ -287,6 +287,7 @@ export {
   ownNick,
   linkPresent,
   linkPresentSettled,
+  linkedServers,
   ensureLinked,
   splitAndHeal,
   waitParsedServerLines,
@@ -294,3 +295,21 @@ export {
   longLine,
   setP10MessageTags,
 } from './s2s-wire.js';
+
+export {
+  // Bed topology helpers (W3 series) -- thin names over s2s-wire, plus
+  // WHOIS-server, X3-numnick and own-nick readers
+  SLOT_NAME,
+  HUB_NAME,
+  SLOT_PORT,
+  ircOper,
+  waitLink,
+  acrossASplit,
+  restoreLinks,
+  slotUp,
+  slotClient,
+  whoisServer,
+  x3Numnick,
+  closedOrKilled,
+  lastNick,
+} from './topology.js';

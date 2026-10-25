@@ -131,15 +131,20 @@ export async function createIrcOper(server: ServerConfig): Promise<RawSocketClie
  * reply lands late is never read as this one's. (Only one command per
  * poll: the bed charges opers fake lag, and a second command per poll
  * made the queue outgrow the polling.) Send LINKS on an oper client only
- * through this helper.
+ * through this helper or linkedServers(), which share the count.
  */
 const linksSent = new WeakMap<RawSocketClient, number>();
 
-export async function linkPresent(
+/**
+ * Send one LINKS on `oper` and return the 364 rows of ITS reply (the one
+ * ending in the N-th 365, N = the LINKS sent on this client so far), or
+ * `undefined` when that 365 did not arrive within `timeoutMs`. The one
+ * sender of LINKS in this file: every caller shares the count.
+ */
+async function linksReply(
   oper: RawSocketClient,
-  serverName: string,
-  timeoutMs = 3000,
-): Promise<boolean | undefined> {
+  timeoutMs: number,
+): Promise<string[] | undefined> {
   const n = (linksSent.get(oper) ?? 0) + 1;
   linksSent.set(oper, n);
   oper.send('LINKS');
@@ -152,13 +157,41 @@ export async function linkPresent(
     }
     if (ends.length === n) {
       const from = n > 1 ? ends[n - 2] + 1 : 0;
-      return all
-        .slice(from, ends[n - 1])
-        .some(line => / 364 /.test(line) && line.includes(` ${serverName} `));
+      return all.slice(from, ends[n - 1]).filter(line => / 364 /.test(line));
     }
     if (Date.now() >= deadline) return undefined;
     await sleep(50);
   }
+}
+
+export async function linkPresent(
+  oper: RawSocketClient,
+  serverName: string,
+  timeoutMs = 3000,
+): Promise<boolean | undefined> {
+  const rows = await linksReply(oper, timeoutMs);
+  return rows === undefined ? undefined : rows.some(line => line.includes(` ${serverName} `));
+}
+
+/**
+ * Every server name `oper`'s LINKS lists (lower-cased), from one complete
+ * reply. Throws when LINKS goes unanswered for `timeoutMs`: a stalled
+ * server is not an empty network. Shares linkPresent()'s LINKS count, so
+ * the two can be mixed on one client.
+ */
+export async function linkedServers(
+  oper: RawSocketClient,
+  timeoutMs = 10_000,
+): Promise<Set<string>> {
+  const rows = await linksReply(oper, timeoutMs);
+  if (rows === undefined) {
+    throw new Error(`LINKS went unanswered for ${timeoutMs} ms`);
+  }
+  return new Set(
+    rows
+      .map(line => / 364 \S+ (\S+) /.exec(line)?.[1]?.toLowerCase())
+      .filter((name): name is string => !!name),
+  );
 }
 
 /**
