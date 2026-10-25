@@ -125,11 +125,19 @@ describe('multiline framing rides in the S2S tag region (audit 0.1)', () => {
       longLine(`PRIVMSG ${nick} :`, 'END-DM-ONE'),
       longLine(`PRIVMSG ${nick} :`, 'END-DM-TWO'),
     ];
-    leaf.send(`@+example.com/pad=${'q'.repeat(100)} BATCH +ml4 draft/multiline ${nick}`);
+    const pad = 'q'.repeat(100);
+    leaf.send(`@+example.com/pad=${pad} BATCH +ml4 draft/multiline ${nick}`);
     leaf.send(`@batch=ml4 PRIVMSG ${nick} :${lines[0]}`);
     leaf.send(`@batch=ml4 PRIVMSG ${nick} :${lines[1]}`);
     leaf.send('BATCH -ml4');
 
+    // The start line's client tag crossed too (,C on the DM sender), and
+    // lands on the hub's BATCH opener.
+    const open = await hub.waitForParsedLine(
+      x => x.command === 'BATCH' && x.params[1] === 'draft/multiline',
+      8000,
+    );
+    expect(open.tags['+example.com/pad']).toBe(pad);
     const b = await hub.waitForBatch('draft/multiline', 8000);
     expect(b.messages.map(m => m.params[1])).toEqual(lines);
   }, 30000);

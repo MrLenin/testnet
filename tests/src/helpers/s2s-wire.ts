@@ -18,13 +18,13 @@ import {
   PRIMARY_SERVER,
   type ServerConfig,
 } from './ircv3-client.js';
-import { uniqueNick } from './cap-bundles.js';
+import { uniqueId, uniqueNick } from './cap-bundles.js';
 import { IRC_OPER } from './x3-client.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 /** The bed's stock legacy comparison slot (unmodified evilnet/nefarious2). */
-export const SLOT: ServerConfig & { container: string } = {
+export const SLOT: ServerConfig & { container: 'nefarious-upstream' } = {
   container: 'nefarious-upstream',
   host: PRIMARY_SERVER.host,
   name: 'upstream.fractalrealities.net',
@@ -101,6 +101,16 @@ export async function connectSlotClient(nickPrefix: string): Promise<RawSocketCl
   }
 }
 
+/**
+ * A RawSocketClient's own nick, read back off its 001 welcome line
+ * (RawSocketClient.register() does not keep it on the instance).
+ */
+export function ownNick(client: RawSocketClient): string {
+  const welcome = client.allLines.map(l => / 001 (\S+) /.exec(l)).find(m => m);
+  if (!welcome) throw new Error('client saw no 001');
+  return welcome[1];
+}
+
 /** Connect and OPER on `server`, waiting for 381 (RPL_YOUREOPER). */
 export async function createIrcOper(server: ServerConfig): Promise<RawSocketClient> {
   const oper = await connectClient(server, 's2sop', []);
@@ -110,32 +120,90 @@ export async function createIrcOper(server: ServerConfig): Promise<RawSocketClie
 }
 
 /**
- * Whether `oper`'s LINKS currently lists `serverName`. Sends LINKS and
- * reads only the lines that arrive after it (never a stale 364 from an
- * earlier LINKS call still sitting in the client's full line history).
+ * Whether `oper`'s LINKS currently lists `serverName`: `true` / `false`
+ * from a complete LINKS reply, or `undefined` when no 365 arrived within
+ * `timeoutMs` -- a slow server (the hub's retention purge stalls its main
+ * loop for 12-16 s) is "no answer", never "the link is gone".
+ *
+ * The server answers LINKS in order, one whole reply each, so this call's
+ * reply is the one ending in the N-th 365 on this client, where N counts
+ * the LINKS this helper has sent on it: an earlier, timed-out LINKS whose
+ * reply lands late is never read as this one's. (Only one command per
+ * poll: the bed charges opers fake lag, and a second command per poll
+ * made the queue outgrow the polling.) Send LINKS on an oper client only
+ * through this helper.
  */
+const linksSent = new WeakMap<RawSocketClient, number>();
+
 export async function linkPresent(
   oper: RawSocketClient,
   serverName: string,
   timeoutMs = 3000,
-): Promise<boolean> {
-  const start = oper.allLines.length;
+): Promise<boolean | undefined> {
+  const n = (linksSent.get(oper) ?? 0) + 1;
+  linksSent.set(oper, n);
   oper.send('LINKS');
-  try {
-    await oper.waitForLine(/ 365 /, timeoutMs);
-  } catch {
-    return false;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const all = oper.allLines;
+    const ends: number[] = [];
+    for (let i = 0; i < all.length && ends.length < n; i++) {
+      if (/ 365 /.test(all[i])) ends.push(i);
+    }
+    if (ends.length === n) {
+      const from = n > 1 ? ends[n - 2] + 1 : 0;
+      return all
+        .slice(from, ends[n - 1])
+        .some(line => / 364 /.test(line) && line.includes(` ${serverName} `));
+    }
+    if (Date.now() >= deadline) return undefined;
+    await sleep(50);
   }
-  return oper.allLines
-    .slice(start)
-    .some(line => / 364 /.test(line) && line.includes(` ${serverName} `));
+}
+
+/**
+ * linkPresent(), asked again while LINKS goes unanswered, for up to
+ * `deadlineMs`: the first definite answer. Throws when LINKS never
+ * answers -- a test must not read a stalled server as a dropped link.
+ */
+export async function linkPresentSettled(
+  oper: RawSocketClient,
+  serverName: string,
+  deadlineMs = 30_000,
+): Promise<boolean> {
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    const present = await linkPresent(oper, serverName, 3000);
+    if (present !== undefined) return present;
+  }
+  throw new Error(`LINKS went unanswered for ${deadlineMs} ms (asking about ${serverName})`);
+}
+
+/**
+ * Leave `serverName` linked: CONNECT it from `oper` unless LINKS shows it
+ * (an unanswered LINKS counts as "not shown" -- a CONNECT to a linked
+ * server is a harmless error notice), then wait up to 60 s for it.
+ * Best-effort, for afterAll/afterEach relink guards; never throws.
+ */
+export async function ensureLinked(oper: RawSocketClient, serverName: string): Promise<void> {
+  try {
+    if ((await linkPresent(oper, serverName)) === true) return;
+    oper.send(`CONNECT ${serverName}`);
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      if ((await linkPresent(oper, serverName, 3000)) === true) return;
+    }
+  } catch {
+    /* best effort */
+  }
 }
 
 /**
  * SQUIT `serverName`, wait for it to leave LINKS (<=20s), settle 3s, run
  * `during()`, then (always) CONNECT it back and wait for it to reappear
  * in LINKS (<=60s), settling 2.5s more. The relink always runs, even if
- * `during()` throws.
+ * `during()` throws. An unanswered LINKS (undefined) is polled again, not
+ * read as "gone" or "back".
  */
 export async function splitAndHeal(
   oper: RawSocketClient,
@@ -147,7 +215,7 @@ export async function splitAndHeal(
     const squitDeadline = Date.now() + 20_000;
     let gone = false;
     while (Date.now() < squitDeadline) {
-      if (!(await linkPresent(oper, serverName, 3000))) {
+      if ((await linkPresent(oper, serverName, 3000)) === false) {
         gone = true;
         break;
       }
@@ -162,7 +230,7 @@ export async function splitAndHeal(
     const connectDeadline = Date.now() + 60_000;
     let back = false;
     while (Date.now() < connectDeadline) {
-      if (await linkPresent(oper, serverName, 3000)) {
+      if ((await linkPresent(oper, serverName, 3000)) === true) {
         back = true;
         break;
       }
@@ -172,6 +240,67 @@ export async function splitAndHeal(
     }
     await sleep(2500);
   }
+}
+
+/**
+ * Poll a container's "Server Parsing:" lines since `sinceIso` until
+ * `done(lines)` holds or `timeoutMs` passes; returns the last read either
+ * way (the caller asserts on it).
+ */
+export async function waitParsedServerLines(
+  container: 'nefarious' | 'nefarious2' | 'nefarious-upstream',
+  sinceIso: string,
+  done: (lines: string[]) => boolean,
+  timeoutMs = 10_000,
+): Promise<string[]> {
+  const deadline = Date.now() + timeoutMs;
+  let lines = parsedServerLines(container, sinceIso);
+  while (!done(lines) && Date.now() < deadline) {
+    await sleep(250);
+    lines = parsedServerLines(container, sinceIso);
+  }
+  return lines;
+}
+
+/**
+ * Fence the stock slot's parse log. `sender` (a client on the hub or the
+ * leaf) sends a uniquely marked NOTICE to `slotTarget` (a nick on the
+ * slot, or a channel the slot has members in); this waits until the
+ * slot's "Server Parsing:" log since `sinceIso` holds that marker and
+ * returns the lines the slot parsed BEFORE it.
+ *
+ * A server link is FIFO, so every line the sender's server queued toward
+ * the slot before the fence is in the returned lines: a negative check on
+ * them is proof, not a timing guess. Send the fence from the server where
+ * the lines under test ORIGINATE (a leaf-originated line reaches the hub
+ * only when the leaf link delivers it; a hub client's fence could
+ * overtake it). The fence is re-sent every 2 s until it shows (a slot
+ * client that just registered may not be known to the sender's server
+ * yet); every copy goes out after the lines under test, so the lines
+ * before the first copy the slot parsed are still the proof. Throws when
+ * the fence never shows up.
+ */
+export async function fenceSlot(
+  sender: RawSocketClient,
+  slotTarget: string,
+  sinceIso: string,
+  timeoutMs = 15_000,
+): Promise<string[]> {
+  const marker = `slotfence-${uniqueId()}`;
+  const deadline = Date.now() + timeoutMs;
+  let lines: string[] = [];
+  while (Date.now() < deadline) {
+    sender.send(`NOTICE ${slotTarget} :${marker}`);
+    lines = await waitParsedServerLines(
+      SLOT.container,
+      sinceIso,
+      ls => ls.some(l => l.includes(marker)),
+      Math.min(2000, Math.max(0, deadline - Date.now())),
+    );
+    const at = lines.findIndex(l => l.includes(marker));
+    if (at !== -1) return lines.slice(0, at);
+  }
+  throw new Error(`the slot never parsed fence ${marker} (sent to ${slotTarget})`);
 }
 
 /**

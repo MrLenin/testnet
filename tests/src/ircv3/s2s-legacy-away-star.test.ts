@@ -13,6 +13,8 @@ import {
   uniqueNick,
   connectClient,
   connectSlotClient,
+  fenceSlot,
+  ownNick,
   parsedServerLines,
   SLOT,
 } from '../helpers/index.js';
@@ -124,10 +126,12 @@ describe('AWAY * reaches the legacy slot as the configured word, untagged', () =
       }
 
       // sendcmdto_legacy_serv_butone must never build a tagged line: no
-      // @-prefixed AWAY reached the slot at all.
-      expect(
-        parsedServerLines(SLOT.container, since).filter(l => / A :/.test(l) && l.startsWith('@')),
-      ).toEqual([]);
+      // @-prefixed AWAY reached the slot at all. The WHOIS replies above
+      // show the slot already applied all three AWAYs; the fence (from
+      // the leaf, the farthest origin) proves its log caught up past them.
+      const before = await fenceSlot(leafU.client, ownNick(slot), since);
+      expect(before.filter(l => / A :/.test(l)).length).toBeGreaterThan(0);
+      expect(before.filter(l => / A :/.test(l) && l.startsWith('@'))).toEqual([]);
     },
     60000,
   );

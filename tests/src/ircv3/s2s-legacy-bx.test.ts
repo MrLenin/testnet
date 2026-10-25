@@ -8,7 +8,11 @@ import {
   getTestAccount,
   releaseTestAccount,
   parsedServerLines,
+  waitParsedServerLines,
+  connectClient,
   connectSlotClient,
+  fenceSlot,
+  ownNick,
   SLOT,
 } from '../helpers/index.js';
 
@@ -20,9 +24,9 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * server link. Every other BX subcommand (C, U, X, N, V, and the
  * unknown-subcommand relay) is fork-only noise to a legacy peer: its
  * `m_bouncer_transfer.c` processes only P and silently relays the rest
- * unexamined -- design intent #7 (bouncer-architecture skill), confirmed
- * complete by the 2026-10-24 bouncer-analyst review this task's brief
- * carries.
+ * unexamined -- `.claude/para/areas/bouncer-design-intent.md` invariant #7
+ * ("Legacy wire vocabulary is BX P only"), confirmed complete by the
+ * 2026-10-24 bouncer-analyst review this task's brief carries.
  *
  * Before the fix: every BX site but the handful already gated (K, and
  * the dedicated legacy-P-pair sites) rode the unconditional
@@ -180,9 +184,11 @@ describe('only BX P goes to legacy links (noise)', () => {
    * sites inside the BX handlers (`bounce_alias_create`'s forward at
    * :9208/:9213, `bounce_alias_destroy`'s forward at :9422,
    * `bounce_alias_update`'s forwards at :9632/:9665), as opposed to the
-   * direct-emission sites the first test above exercises. The paired
-   * legacy BX P relay at :9231 is untouched by this task and still
-   * reaches the slot.
+   * direct-emission sites the first test above exercises. Not asserted
+   * here: the paired legacy BX P relay at :9231 (untouched by this task;
+   * a later plan removes that pair) -- this case only proves that no
+   * other BX subcommand reaches the slot, with a positive control that
+   * the hub did parse the leaf's BX C, so the slot check is not vacuous.
    */
   it(
     'a leaf-originated alias (primary on the hub, alias attaching on the leaf) has its BX C/U/X relayed through the hub without the slot ever seeing anything but P',
@@ -196,12 +202,28 @@ describe('only BX P goes to legacy links (noise)', () => {
       clients.push(primary.client);
       await bouncerEnableHold(primary.client);
 
+      // A slot client to fence on, and a plain leaf client to send the
+      // fence from: the BX lines under test originate on the leaf, so the
+      // fence must too (leaf -> hub -> slot is FIFO end to end).
+      const slot = await connectSlotClient('bxls');
+      clients.push(slot);
+      const leafFence = await connectClient(SECONDARY_SERVER, 'bxlf', []);
+      clients.push(leafFence);
+
       const aliasOnLeaf = await createSaslBouncerClient(acc.account, acc.password, {
         host: SECONDARY_SERVER.host,
         port: SECONDARY_SERVER.port,
       });
       clients.push(aliasOnLeaf.client);
-      await sleep(1500); // settle the leaf's BX C (+ paired legacy BX P) relay through the hub
+
+      // Positive control: the alias really attached on the leaf -- the hub
+      // parsed the leaf's BX C for this account.
+      const isOurBxC = (l: string): boolean =>
+        / BX C /.test(l) && l.toLowerCase().includes(` ${acc.account.toLowerCase()} `);
+      const hubBxC = (
+        await waitParsedServerLines('nefarious', since, ls => ls.some(isOurBxC))
+      ).filter(isOurBxC);
+      expect(hubBxC.length, 'the hub never parsed the leaf alias BX C').toBeGreaterThan(0);
 
       // Exercise a BX U relay (aw=) from the leaf alias through the hub.
       aliasOnLeaf.client.send('AWAY :leaf alias bx relay probe');
@@ -215,9 +237,8 @@ describe('only BX P goes to legacy links (noise)', () => {
       const aliasIdx = clients.indexOf(aliasOnLeaf.client);
       if (aliasIdx >= 0) clients.splice(aliasIdx, 1);
 
-      expect(
-        parsedServerLines(SLOT.container, since).filter(l => / BX /.test(l) && !/ BX P /.test(l)),
-      ).toEqual([]);
+      const before = await fenceSlot(leafFence, ownNick(slot), since);
+      expect(before.filter(l => / BX /.test(l) && !/ BX P /.test(l))).toEqual([]);
     },
     60000,
   );

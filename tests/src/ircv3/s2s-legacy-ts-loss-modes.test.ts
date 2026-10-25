@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import {
   RawSocketClient,
   PRIMARY_SERVER,
@@ -6,6 +6,7 @@ import {
   connectClient,
   connectSlotClient,
   createIrcOper,
+  ensureLinked,
   splitAndHeal,
   SLOT,
 } from '../helpers/index.js';
@@ -45,6 +46,20 @@ describe('fork-only channel modes survive a TS loss to a legacy winner on relink
     }
     clients.length = 0;
   });
+
+  // splitAndHeal always re-CONNECTs, but throws if the slot is not back in
+  // LINKS within 60 s; never leave the slot (and X3 behind it) split for
+  // whoever uses the bed next.
+  afterAll(async () => {
+    try {
+      const oper = await createIrcOper(PRIMARY_SERVER);
+      await ensureLinked(oper, SLOT.name);
+      oper.send('QUIT');
+      oper.close();
+    } catch {
+      /* best-effort relink; nothing more to do if this fails */
+    }
+  }, 90_000);
 
   it(
     'the hub keeps +H and +P when the stock slot wins the channel TS on relink',

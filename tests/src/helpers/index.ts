@@ -284,7 +284,12 @@ export {
   connectClient,
   connectSlotClient,
   createIrcOper,
+  ownNick,
   linkPresent,
+  linkPresentSettled,
+  ensureLinked,
   splitAndHeal,
+  waitParsedServerLines,
+  fenceSlot,
   longLine,
 } from './s2s-wire.js';

@@ -5,7 +5,7 @@ import {
   PRIMARY_SERVER,
   connectClient,
   connectSlotClient,
-  parsedServerLines,
+  waitParsedServerLines,
   longLine,
   SLOT,
 } from '../helpers/index.js';
@@ -62,17 +62,24 @@ describe('legacy links get untagged copies (audit 1.5)', () => {
     hub.send(`NOTICE ${chan} :notice probe`);
     hub.send(`@+draft/react=x PRIVMSG ${chan} :ctag probe`); // _with_client_tags path
     hub.send(`PRIVMSG ${chan} :.svc probe`); // Forwards "." -> x3.services, behind the slot
-    await sleep(2000);
-    const ours = parsedServerLines(SLOT.container as 'nefarious-upstream', since).filter(l =>
-      l.includes(chan),
+    // Each probe's own text, as the slot parses it (the long one by its
+    // tail, which also proves the 510-byte line arrived whole).
+    const probes = ['short probe', 'END-OF-LONG-PROBE', 'notice probe', 'ctag probe', '.svc probe'];
+    const forChan = (ls: string[]): string[] => ls.filter(l => l.includes(chan));
+    const ours = forChan(
+      await waitParsedServerLines(SLOT.container as 'nefarious-upstream', since, ls =>
+        probes.every(p => forChan(ls).some(l => l.endsWith(p))),
+      ),
     );
-    expect(ours.length, 'the slot parsed nothing for the channel').toBeGreaterThanOrEqual(5);
+    for (const p of probes) {
+      expect(
+        ours.some(l => l.endsWith(p)),
+        `the slot parsed no channel line ending in "${p}"`,
+      ).toBe(true);
+    }
     expect(
       ours.filter(l => l.startsWith('@')),
       'tagged lines reached the legacy slot',
     ).toEqual([]);
-    expect(ours.some(l => l.endsWith('END-OF-LONG-PROBE')), 'the 510-byte line was cut').toBe(
-      true,
-    );
   }, 60000);
 });
