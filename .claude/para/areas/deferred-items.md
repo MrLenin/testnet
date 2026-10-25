@@ -4,7 +4,7 @@ One line per item that a plan, a review or an audit set aside on purpose. Each n
 the full text lives and what closes it. Add to this file whenever something is deferred;
 strike a line (do not delete it) when the item ships, with the commit. Started 2026-09-23.
 
-Legend: **owner** = the plan or pass expected to close it. Prod has no legacy (non-fork) peers; the only ones are on the test bed (user, 2026-09-23), so "legacy hop" rows are bed-only concerns. "5c" = account-timestamp step 5c
+Legend: **owner** = the plan or pass expected to close it. CORRECTION 2026-10-24: prod DOES have legacy peers (the legacy hub with X3 behind it, legacy leaves); a second fork server will link directly to Fractal (memory prod-second-fork-server). Rows below written as "bed-only" under the 2026-09-23 assumption need re-reading against that. "5c" = account-timestamp step 5c
 (`account-timestamp-authority-2026-09.md`). "plan 3" = webhook audit plan 3 (P0-3/P0-4).
 
 ## From the webhook audit (`keycloak-webhook-audit-2026-09.md`), not yet planned
@@ -244,3 +244,20 @@ Legend: **owner** = the plan or pass expected to close it. Prod has no legacy (n
 ## Elsewhere (tracked in memory `MEMORY.md`, not repeated here)
 
 Credential scoping and the SPI certfp grant (`keycloak-certfp-grant-and-credential-scoping-2026-09.md`), the `/REGISTER` decision, the event-core master PR, the logger over-read (`project_log_vwrite_overread.md`), the crdt-mesh catch-up, `project_bouncer_orphan_reap_characterization.md`.
+
+## From the second-fork-server S2S work (2026-10-24; roadmap `projects/2026-10-24-s2s-fix-roadmap.md`)
+
+| Item | Source | Owner |
+|---|---|---|
+| **D-LH (open decision):** a live client of the same account NOT in the session meets a held ghost (no live devices) with the same nick — live wins (held session retired) or classic collision. User deferred 2026-10-24 to ask others; no lean is a decision. W3 keeps today's behaviour in one isolated branch until then | W3 review R3 | user |
+| MARK origin fix (security): push of fork `fix/mark-origin` d74b243; X3 `fix/mark-origin` 8b23b0a and upstream `fix/mark-origin-master` 25a8d8d PRs; prod X3 deploy first; disclosure wording | audit "Found while planning"; memory mark-by-nick-certfp-takeover | user |
+| REDACT in a +P channel answers UNKNOWN_MSGID on every storage server (no row exists) — pre-existing | W5 drafter | unplanned |
+| AWAY sites take their S2S time from `gettimeofday` (`m_away.c` ~376/432/553, `bouncer_session.c` ~11264): breaks one-event-one-time | W1/W2 drafter | W2 add-on or own task |
+| Lossless multiline split (an over-long line sent as a line plus a continuation) — W1 Task 3 truncates instead. 2026-10-24 ruling P1: the user chose option (b) instead -- move the ML framing (batch ref, +/c/- flag) into the tag region so the body fits like a plain PRIVMSG, extending Task 5 -- over this split and over plain truncation | W1 Task 3 | W1 Task 5 |
+| `METADATA CLEAR` / bouncer deauth also wipe `draft/persistence/` rows; with account-store sync the wipe reaches every fork server — small separate fix accepted by the user | W4 drafter | W4 follow-up |
+| W3 residue R-a, R-c, R-d (+ old-face attributes), R-e (+ third-server SQUIT decider split), Task 4 numeric-order dependence until Task 6 | W3 plan "Residue" + R11 | W3 Task 15 |
+| Pre-#114 legacy hub: 501 "Unknown MODE flag" to fork users on N/MODE | audit Tier 2 noise | hub upgrade (~Jan) |
+| BX unknown-subcommand relay forwards only `parv[1]` (`bouncer_session.c:8115`) | W1 Task 9 review | unplanned |
+| A demote leaves the demoted alias on its old session id (`bouncer_session.c:6532`, `:6584`) | W4 Task 1 review | unplanned (W3 follow-up) |
+| BX E echoes carry the msgid but not the time (receiver's clock) | W2 Task 3 review | unplanned |
+| Fork server behind a legacy hop (only if the contiguity rule is ever broken): the fork BX P handler has no legacy-style in-place swap (`:8170-8177`), and the `serv_butone` variants send an alias numeric toward a legacy primary direction (`send.c:2062`, `:2192`, `:2238-2246`) | W1 Task 9 review | none while fork servers stay contiguous |
