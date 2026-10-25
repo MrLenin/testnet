@@ -5,11 +5,15 @@ import {
   PRIMARY_SERVER,
   SECONDARY_SERVER,
   connectClient,
+  connectSlotClient,
   createIrcOper,
-  linkPresent,
+  ensureLinked,
+  linkPresentSettled,
   LEAF_NAME,
   longLine,
   parsedServerLines,
+  waitParsedServerLines,
+  SLOT,
 } from '../helpers/index.js';
 
 /**
@@ -50,13 +54,7 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
     // bed in a good state for whoever runs next.
     try {
       const oper = await createIrcOper(PRIMARY_SERVER);
-      if (!(await linkPresent(oper, LEAF_NAME))) {
-        oper.send(`CONNECT ${LEAF_NAME}`);
-        const deadline = Date.now() + 60_000;
-        while (Date.now() < deadline) {
-          if (await linkPresent(oper, LEAF_NAME, 3000)) break;
-        }
-      }
+      await ensureLinked(oper, LEAF_NAME);
       oper.send('QUIT');
       oper.close();
     } catch {
@@ -105,7 +103,7 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
       // the first line arrives whole, not cut by the framing overhead.
       expect(got[0]).toBe(first);
       expect(got[1]).toBe('second line');
-      expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
+      expect(await linkPresentSettled(oper, LEAF_NAME)).toBe(true);
     },
     30000,
   );
@@ -150,7 +148,7 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
       const line = lines[0];
       const body = line.slice(line.indexOf(marker) + marker.length);
       expect(body).toBe(text.slice(0, text.length - 1));
-      expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
+      expect(await linkPresentSettled(oper, LEAF_NAME)).toBe(true);
     },
     30000,
   );
@@ -209,7 +207,60 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
       const body = line.slice(line.indexOf(marker) + marker.length);
       expect(body).not.toContain('�');
       expect(body).toBe(text.slice(0, text.length - 1)); // drops the last whole 'e-acute'
-      expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
+      expect(await linkPresentSettled(oper, LEAF_NAME)).toBe(true);
+    },
+    30000,
+  );
+
+  it(
+    'the untagged cut toward the legacy slot never leaves a dangling UTF-8 lead byte',
+    async () => {
+      const since = new Date().toISOString();
+      const chan = uniqueChannel('w1f1u8');
+      const slot = await connectSlotClient('w1f1s');
+      clients.push(slot);
+      const hub = await connectClient(PRIMARY_SERVER, 'w1f1h', []);
+      clients.push(hub);
+      slot.send(`JOIN ${chan}`);
+      hub.send(`JOIN ${chan}`);
+      await slot.waitForJoin(chan);
+      await hub.waitForJoin(chan);
+      await sleep(1000);
+
+      // head = "NOTICE " (7) + chan (16) + " :" (2) = 25 bytes; checked,
+      // not assumed -- every byte count below hangs on it.
+      const head = `NOTICE ${chan} :`;
+      if (head.length !== 25) {
+        throw new Error(`expected a 25-byte head, got ${head.length} (${head})`);
+      }
+
+      // Client line: head (25) + 483 x 'a' + 'e-acute' (2 UTF-8 bytes) =
+      // 510 bytes. Toward the slot the hub sends the UNTAGGED copy (the
+      // slot is not IRCv3-aware), whose header "<5-char numnick> O " is one
+      // byte longer than "NOTICE ": a 511-byte body, one over the 510-byte
+      // untagged cap. Body byte 511 (1-indexed) is the continuation byte of
+      // the 'e-acute' and byte 510 its lead byte, so a byte-exact cut keeps
+      // a dangling 0xC3; the UTF-8 back-off drops the whole character and
+      // the slot parses exactly the 483 'a's.
+      const text = 'a'.repeat(483) + 'é';
+      if (Buffer.byteLength(head + text) !== 510) {
+        throw new Error(`expected a 510-byte client line, got ${Buffer.byteLength(head + text)}`);
+      }
+      hub.send(`${head}${text}`);
+
+      const marker = `${chan} :`;
+      const lines = (
+        await waitParsedServerLines(SLOT.container, since, ls =>
+          ls.some(l => l.includes(marker)),
+        )
+      ).filter(l => l.includes(marker));
+      expect(lines.length, 'the slot parsed no S2S line for the NOTICE').toBeGreaterThanOrEqual(1);
+      const line = lines[0];
+      expect(line.startsWith('@'), 'the slot got a tagged line').toBe(false);
+      const body = line.slice(line.indexOf(marker) + marker.length);
+      // A dangling 0xC3 before the line end reads back as U+FFFD.
+      expect(body).not.toContain('�');
+      expect(body).toBe('a'.repeat(483));
     },
     30000,
   );

@@ -1,16 +1,19 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import {
   RawSocketClient,
   uniqueChannel,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
+  SERVERS,
+  type ServerConfig,
   connectClient,
   connectSlotClient,
   createIrcOper,
-  linkPresent,
+  ensureLinked,
+  linkPresentSettled,
+  fenceSlot,
+  ownNick,
   LEAF_NAME,
-  SLOT,
-  parsedServerLines,
 } from '../helpers/index.js';
 
 /**
@@ -43,17 +46,6 @@ describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware ne
   const clients: RawSocketClient[] = [];
   const big = 'b'.repeat(3000);
 
-  /** Read a RawSocketClient's own nick back off its 001 welcome line.
-   * RawSocketClient.register() never stores the nick on the instance
-   * (confirmed against the current helper -- same finding as W1 Task 5's
-   * remote-DM case), so every site that needs "my own nick" after
-   * connecting reads it back out of allLines instead. */
-  function ownNick(client: RawSocketClient): string {
-    const welcome = client.allLines.map(l => / 001 (\S+) /.exec(l)).find(m => m);
-    if (!welcome) throw new Error('client saw no 001');
-    return welcome[1];
-  }
-
   afterAll(async () => {
     for (const client of clients) {
       try {
@@ -71,13 +63,7 @@ describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware ne
     // whether this run was red or green.
     try {
       const oper = await createIrcOper(PRIMARY_SERVER);
-      if (!(await linkPresent(oper, LEAF_NAME))) {
-        oper.send(`CONNECT ${LEAF_NAME}`);
-        const deadline = Date.now() + 60_000;
-        while (Date.now() < deadline) {
-          if (await linkPresent(oper, LEAF_NAME, 3000)) break;
-        }
-      }
+      await ensureLinked(oper, LEAF_NAME);
       oper.send('QUIT');
       oper.close();
     } catch {
@@ -107,7 +93,7 @@ describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware ne
         5000,
       );
       expect(m.tags['+example.com/big']).toBe(big);
-      expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
+      expect(await linkPresentSettled(oper, LEAF_NAME)).toBe(true);
     },
     30000,
   );
@@ -144,10 +130,126 @@ describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware ne
       await sleep(500);
 
       hub.send(`@+typing=active TAGMSG ${slotNick}`);
-      await sleep(1500);
+      // Fence from the hub client: the hub-slot link is FIFO, so anything
+      // the hub sent the slot for this TAGMSG is parsed before the fence.
+      const before = await fenceSlot(hub, slotNick, since);
 
-      expect(parsedServerLines(SLOT.container, since).filter(l => / TM /.test(l))).toEqual([]);
+      expect(before.filter(l => / TM /.test(l))).toEqual([]);
     },
     30000,
+  );
+});
+
+/**
+ * With P10_MESSAGE_TAGS off no S2S tag region is built on any link, so
+ * there is no `,C` segment to carry the client tags. TAGMSG then keeps
+ * the body form `TM @<client tags> <target>` toward an IRCv3-aware next
+ * hop -- what every sender used before `,C`, and what every receiver
+ * still reads (`ms_tagmsg`'s `parv[1][0] == '@'` branch). The `,C` change
+ * had sent a bare `TM <target>` there instead, which the receiver drops
+ * ("No tags via either form"): typing indicators and reactions stopped
+ * crossing servers, channel and DM, at the origin and on a relay.
+ *
+ * The relay legs go through the hub to `hub2` (nefarious3, a fork server
+ * linked to the hub, reachable on 6669): the only third fork server on
+ * the bed, since the stock slot never takes a TAGMSG.
+ */
+describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
+  const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+  const clients: RawSocketClient[] = [];
+  const HUB2: ServerConfig = SERVERS.hub2;
+
+  /** SET P10_MESSAGE_TAGS on `server` and read it back with GET. The bed's
+   * confs set it TRUE while the compiled default is FALSE, so RESET would
+   * leave it off: restore with SET TRUE. */
+  async function setMessageTags(server: ServerConfig, value: 'TRUE' | 'FALSE'): Promise<string> {
+    const oper = await createIrcOper(server);
+    try {
+      oper.send(`SET P10_MESSAGE_TAGS ${value}`);
+      await sleep(300);
+      oper.send('GET P10_MESSAGE_TAGS');
+      const r = await oper.waitForParsedLine(
+        x => x.command === '284' && /P10_MESSAGE_TAGS/.test(x.params[x.params.length - 1]),
+        5000,
+      );
+      return r.params[r.params.length - 1];
+    } finally {
+      oper.send('QUIT');
+      oper.close();
+    }
+  }
+
+  beforeAll(async () => {
+    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
+      expect(await setMessageTags(server, 'FALSE'), server.name).toMatch(/: FALSE$/);
+    }
+  }, 30_000);
+
+  afterAll(async () => {
+    for (const client of clients) {
+      try {
+        client.send('QUIT');
+        client.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    clients.length = 0;
+    const restored: string[] = [];
+    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
+      restored.push(`${server.name}: ${await setMessageTags(server, 'TRUE')}`);
+    }
+    // Loud on purpose: the bed must not be left with S2S tags off.
+    for (const r of restored) expect(r).toMatch(/: TRUE$/);
+  }, 30_000);
+
+  it(
+    'a channel TAGMSG from the leaf reaches a hub user (origin) and a hub2 user (relayed by the hub)',
+    async () => {
+      const chan = uniqueChannel('w1f2ch');
+      const leaf = await connectClient(SECONDARY_SERVER, 'w1f2l', ['message-tags']);
+      clients.push(leaf);
+      const hub = await connectClient(PRIMARY_SERVER, 'w1f2h', ['message-tags']);
+      clients.push(hub);
+      const hub2 = await connectClient(HUB2, 'w1f2x', ['message-tags']);
+      clients.push(hub2);
+      for (const c of [leaf, hub, hub2]) c.send(`JOIN ${chan}`);
+      for (const c of [leaf, hub, hub2]) await c.waitForJoin(chan);
+      await sleep(1000);
+
+      leaf.send(`@+typing=active TAGMSG ${chan}`);
+      for (const [who, c] of [['hub', hub], ['hub2', hub2]] as const) {
+        const m = await c.waitForParsedLine(
+          x => x.command === 'TAGMSG' && x.params[0] === chan,
+          5000,
+        );
+        expect(m.tags['+typing'], who).toBe('active');
+      }
+    },
+    40000,
+  );
+
+  it(
+    'a DM TAGMSG from the leaf reaches a hub user (origin) and a hub2 user (relayed by the hub)',
+    async () => {
+      const leaf = await connectClient(SECONDARY_SERVER, 'w1f2dl', ['message-tags']);
+      clients.push(leaf);
+      const hub = await connectClient(PRIMARY_SERVER, 'w1f2dh', ['message-tags']);
+      clients.push(hub);
+      const hub2 = await connectClient(HUB2, 'w1f2dx', ['message-tags']);
+      clients.push(hub2);
+      await sleep(500);
+
+      for (const [who, c] of [['hub', hub], ['hub2', hub2]] as const) {
+        const nick = ownNick(c);
+        leaf.send(`@+draft/react=ok TAGMSG ${nick}`);
+        const m = await c.waitForParsedLine(
+          x => x.command === 'TAGMSG' && x.params[0] === nick,
+          5000,
+        );
+        expect(m.tags['+draft/react'], who).toBe('ok');
+      }
+    },
+    40000,
   );
 });

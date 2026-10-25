@@ -1,12 +1,18 @@
 import { describe, it, expect, afterAll } from 'vitest';
 import {
+  RawSocketClient,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
   createIrcOper,
+  connectSlotClient,
   splitAndHeal,
-  linkPresent,
+  ensureLinked,
+  fenceSlot,
+  ownNick,
+  LEAF_NAME,
   SLOT,
   parsedServerLines,
+  waitParsedServerLines,
   uniqueNick,
 } from '../helpers/index.js';
 import { WebSocketTestClient } from '../helpers/websocket-client.js';
@@ -48,37 +54,70 @@ const WS_PORT = parseInt(
  * ones.
  */
 describe('GITSYNC, fork MARKs and the GITSYNC privilege stay off legacy links (noise)', () => {
+  const clients: RawSocketClient[] = [];
+
   afterAll(async () => {
+    for (const c of clients) {
+      try {
+        c.send('QUIT');
+        c.close();
+      } catch {
+        /* already gone */
+      }
+    }
+    clients.length = 0;
     // Leave the bed linked for whoever runs next, whether this run was
-    // red or green or the WebSocket case's splitAndHeal threw.
+    // red or green or a splitAndHeal in the WebSocket case threw.
     try {
       const oper = await createIrcOper(PRIMARY_SERVER);
-      if (!(await linkPresent(oper, SLOT.name))) {
-        oper.send(`CONNECT ${SLOT.name}`);
-        const deadline = Date.now() + 60_000;
-        while (Date.now() < deadline) {
-          if (await linkPresent(oper, SLOT.name, 3000)) break;
-        }
-      }
+      await ensureLinked(oper, SLOT.name);
+      await ensureLinked(oper, LEAF_NAME);
       oper.send('QUIT');
       oper.close();
     } catch {
       /* best-effort relink; nothing more to do if this fails */
     }
-  }, 90_000);
+  }, 150_000);
 
   it(
     'GITSYNC aimed at the stock slot is refused with 402 and never sent',
     async () => {
       const since = new Date().toISOString();
+      const slot = await connectSlotClient('gss');
+      clients.push(slot);
       const op = await createIrcOper(PRIMARY_SERVER);
+      clients.push(op);
       op.send(`GITSYNC ${SLOT.name} status`);
       const r = await op.waitForParsedLine(x => x.command === '402', 5000);
       expect(r.params[1]).toBe(SLOT.name);
-      await sleep(1000);
-      expect(parsedServerLines(SLOT.container, since).filter(l => / GS /.test(l))).toEqual([]);
-      op.send('QUIT');
-      op.close();
+      // Fence from the hub, where the GITSYNC was handled: the hub-slot
+      // link is FIFO, so a GS sent toward the slot would precede it.
+      const before = await fenceSlot(op, ownNick(slot), since);
+      expect(before.filter(l => / GS /.test(l))).toEqual([]);
+    },
+    30000,
+  );
+
+  it(
+    'GITSYNC from a leaf oper aimed at the stock slot is refused with 402 by the hub and never sent',
+    async () => {
+      // The leaf's own check passes (its next hop toward the slot is the
+      // aware hub), so the hub's relay (ms_gitsync) is the hop that drops
+      // the forward -- and must answer the oper, who otherwise hears
+      // nothing at all.
+      const since = new Date().toISOString();
+      const slot = await connectSlotClient('gsls');
+      clients.push(slot);
+      const op = await createIrcOper(SECONDARY_SERVER);
+      clients.push(op);
+      op.send(`GITSYNC ${SLOT.name} status`);
+      const r = await op.waitForParsedLine(x => x.command === '402', 5000);
+      expect(r.params[1]).toBe(SLOT.name);
+      expect(r.params[r.params.length - 1]).toMatch(/legacy link/);
+      // Fence from the leaf, where the GITSYNC originated (leaf -> hub ->
+      // slot is FIFO end to end).
+      const before = await fenceSlot(op, ownNick(slot), since);
+      expect(before.filter(l => / GS /.test(l))).toEqual([]);
     },
     30000,
   );
@@ -105,30 +144,53 @@ describe('GITSYNC, fork MARKs and the GITSYNC privilege stay off legacy links (n
     "a WebSocket user's MARK WEBSOCKET reaches the leaf but not the slot, live and in a relink burst",
     async () => {
       const since = new Date().toISOString();
+      const oper = await createIrcOper(PRIMARY_SERVER);
+      clients.push(oper);
+      const slot = await connectSlotClient('wss');
+      clients.push(slot);
       const ws = new WebSocketTestClient(undefined, WS_PORT);
       await ws.connect();
-      const ok = await ws.register(uniqueNick('wslegacy'));
+      const wsNick = uniqueNick('wslegacy');
+      const ok = await ws.register(wsNick);
       expect(ok).toBe(true);
-      await sleep(1500);
+      const mkWs = new RegExp(` MK ${wsNick} WEBSOCKET `);
 
-      expect(
-        parsedServerLines('nefarious2', since).some(l => / MK \S+ WEBSOCKET /.test(l)),
-      ).toBe(true);
-      expect(parsedServerLines(SLOT.container, since).filter(l => / WEBSOCKET /.test(l))).toEqual(
-        [],
-      );
+      try {
+        // Live: the leaf (aware) parses the MARK; the slot never does.
+        const live = await waitParsedServerLines('nefarious2', since, ls =>
+          ls.some(l => mkWs.test(l)),
+        );
+        expect(live.some(l => mkWs.test(l))).toBe(true);
+        // The WebSocket user is on the hub: fence from the hub.
+        const liveSlot = await fenceSlot(oper, ownNick(slot), since);
+        expect(liveSlot.filter(l => / WEBSOCKET /.test(l))).toEqual([]);
 
-      const since2 = new Date().toISOString();
-      const oper = await createIrcOper(PRIMARY_SERVER);
-      await splitAndHeal(oper, SLOT.name, async () => {});
-      expect(parsedServerLines(SLOT.container, since2).filter(l => / WEBSOCKET /.test(l))).toEqual(
-        [],
-      );
+        // Slot relink burst: still no WEBSOCKET MARK toward the slot.
+        const since2 = new Date().toISOString();
+        await splitAndHeal(oper, SLOT.name, async () => {});
+        // A fresh slot client (one from before the split is only known to
+        // the hub once the slot's own burst lands); the fence goes out
+        // after the hub's burst toward the slot.
+        const slot2 = await connectSlotClient('wss2');
+        clients.push(slot2);
+        const burstSlot = await fenceSlot(oper, ownNick(slot2), since2);
+        expect(burstSlot.filter(l => / WEBSOCKET /.test(l))).toEqual([]);
 
-      oper.send('QUIT');
-      oper.close();
-      ws.disconnect();
+        // Leaf relink burst: the gate keeps fork peers -- the leaf (aware)
+        // must still get the WEBSOCKET MARK in the hub's burst.
+        const since3 = new Date().toISOString();
+        await splitAndHeal(oper, LEAF_NAME, async () => {});
+        const burstLeaf = await waitParsedServerLines('nefarious2', since3, ls =>
+          ls.some(l => mkWs.test(l)),
+        );
+        expect(
+          burstLeaf.some(l => mkWs.test(l)),
+          'the leaf parsed no MK WEBSOCKET in the relink burst',
+        ).toBe(true);
+      } finally {
+        ws.disconnect();
+      }
     },
-    120000,
+    240000,
   );
 });
