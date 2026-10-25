@@ -1,11 +1,14 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import {
   RawSocketClient,
   uniqueChannel,
+  uniqueId,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
   connectClient,
   longLine,
+  ownNick,
+  setP10MessageTags,
 } from '../helpers/index.js';
 
 /**
@@ -141,4 +144,109 @@ describe('multiline framing rides in the S2S tag region (audit 0.1)', () => {
     const b = await hub.waitForBatch('draft/multiline', 8000);
     expect(b.messages.map(m => m.params[1])).toEqual(lines);
   }, 30000);
+});
+
+/**
+ * With P10_MESSAGE_TAGS off no tag region is built, so a multiline start
+ * line keeps the body form `<num> ML +<ref> @<client tags> <target> :<text>`
+ * -- the client tags AHEAD of the target -- and the line is cut at 510
+ * bytes (msgq_vmake). A client tag sized to put the cut inside the target
+ * turned `#x-long-name` into `#x`: `ms_multiline` built the batch for `#x`
+ * (delivery checks only that the channel exists) and the batch went to
+ * the wrong channel, minus its first line. The sender now drops the
+ * client tags from a start line that would not fit whole -- the message
+ * crosses, only its client tags are lost -- and never cuts the target.
+ */
+describe('a tags-off multiline start line never cuts its target', () => {
+  const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+  const clients: RawSocketClient[] = [];
+  const caps = ['batch', 'draft/multiline', 'message-tags', 'server-time'];
+
+  beforeAll(async () => {
+    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
+      expect(await setP10MessageTags(server, 'FALSE'), server.name).toMatch(/: FALSE$/);
+    }
+  }, 30_000);
+
+  afterAll(async () => {
+    for (const client of clients) {
+      try {
+        client.send('QUIT');
+        client.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    clients.length = 0;
+    // Each server restored on its own, so a failed restore on one never
+    // leaves the other at FALSE.
+    const restored: string[] = [];
+    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
+      try {
+        restored.push(`${server.name}: ${await setP10MessageTags(server, 'TRUE')}`);
+      } catch (err) {
+        restored.push(`${server.name}: restore failed: ${(err as Error).message}`);
+      }
+    }
+    for (const r of restored) expect(r).toMatch(/: TRUE$/);
+  }, 30_000);
+
+  it(
+    'a start line whose client tag would push the 510 cut into the target lands in its own channel, without the tag',
+    async () => {
+      const short = uniqueChannel('w2m2');
+      const long = `${short}-long-name`;
+      const hub = await connectClient(PRIMARY_SERVER, 'w2m2h', caps);
+      clients.push(hub);
+      const leafLong = await connectClient(SECONDARY_SERVER, 'w2m2l', caps);
+      clients.push(leafLong);
+      const leafShort = await connectClient(SECONDARY_SERVER, 'w2m2s', caps);
+      clients.push(leafShort);
+      hub.send(`JOIN ${long}`);
+      leafLong.send(`JOIN ${long}`);
+      leafShort.send(`JOIN ${short}`);
+      await hub.waitForJoin(long);
+      await leafLong.waitForJoin(long);
+      await leafShort.waitForJoin(short);
+      await sleep(1000);
+
+      // The hub's body-form start line is
+      //   "<numeric> ML +<ref> @<tags> <target> :<text>"
+      // with a 5-byte numeric and a 13-byte ref (the sender's 3-byte
+      // numeric suffix + a 10-digit time). Size the tags so the line's
+      // first 510 bytes end exactly at the short name.
+      const key = '+example.com/pad=';
+      const tagLen = 510 - 5 - ' ML +'.length - 13 - ' @'.length - ' '.length - short.length;
+      const tags = key + 'p'.repeat(tagLen - key.length);
+      expect(5 + ' ML +'.length + 13 + ' @'.length + tags.length + 1 + short.length).toBe(510);
+
+      hub.send(`@${tags} BATCH +m2 draft/multiline ${long}`);
+      hub.send(`@batch=m2 PRIVMSG ${long} :first line`);
+      hub.send(`@batch=m2 PRIVMSG ${long} :second line`);
+      hub.send('BATCH -m2');
+
+      // Nothing lands in the channel the cut would name. Fence: a DM from
+      // the same hub client (handled in order; the link is FIFO), so the
+      // leaf has handled the whole batch before the fence.
+      const fence = `fence-${uniqueId()}`;
+      hub.send(`PRIVMSG ${ownNick(leafShort)} :${fence}`);
+      await leafShort.waitForParsedLine(
+        x => x.command === 'PRIVMSG' && x.params[1] === fence,
+        8000,
+      );
+      const leaked = leafShort.allLines.filter(l => / (BATCH|PRIVMSG) #/.test(l));
+      expect(leaked, `${short} received a batch meant for ${long}`).toEqual([]);
+
+      // It lands in its own channel, whole; only the client tag is lost.
+      const open = await leafLong.waitForParsedLine(
+        x => x.command === 'BATCH' && x.params[1] === 'draft/multiline',
+        8000,
+      );
+      expect(open.params[2]).toBe(long);
+      expect(open.tags['+example.com/pad']).toBeUndefined();
+      const b = await leafLong.waitForBatch('draft/multiline', 8000);
+      expect(b.messages.map(m => m.params[1])).toEqual(['first line', 'second line']);
+    },
+    40000,
+  );
 });

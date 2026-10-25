@@ -304,6 +304,33 @@ export async function fenceSlot(
 }
 
 /**
+ * SET P10_MESSAGE_TAGS on `server` (as an oper there) and read it back
+ * with GET; returns GET's text ("... P10_MESSAGE_TAGS: TRUE"). The bed's
+ * confs set it TRUE while the compiled default is FALSE, so RESET would
+ * leave it off: restore with SET TRUE. Suites that turn it off restore
+ * it per server in their afterAll.
+ */
+export async function setP10MessageTags(
+  server: ServerConfig,
+  value: 'TRUE' | 'FALSE',
+): Promise<string> {
+  const oper = await createIrcOper(server);
+  try {
+    oper.send(`SET P10_MESSAGE_TAGS ${value}`);
+    await sleep(300);
+    oper.send('GET P10_MESSAGE_TAGS');
+    const r = await oper.waitForParsedLine(
+      x => x.command === '284' && /P10_MESSAGE_TAGS/.test(x.params[x.params.length - 1]),
+      5000,
+    );
+    return r.params[r.params.length - 1];
+  } finally {
+    oper.send('QUIT');
+    oper.close();
+  }
+}
+
+/**
  * Return text ending in `marker`, padded with `x` so that
  * `(prefix + <result>).length === total`. Used to build a client line
  * that lands exactly at the 510-byte mark (512 minus the trailing

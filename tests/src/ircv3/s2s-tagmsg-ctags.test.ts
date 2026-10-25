@@ -14,6 +14,7 @@ import {
   linkPresentSettled,
   fenceSlot,
   ownNick,
+  setP10MessageTags,
   LEAF_NAME,
 } from '../helpers/index.js';
 
@@ -168,25 +169,6 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
   const clients: RawSocketClient[] = [];
   const HUB2: ServerConfig = SERVERS.hub2;
 
-  /** SET P10_MESSAGE_TAGS on `server` and read it back with GET. The bed's
-   * confs set it TRUE while the compiled default is FALSE, so RESET would
-   * leave it off: restore with SET TRUE. */
-  async function setMessageTags(server: ServerConfig, value: 'TRUE' | 'FALSE'): Promise<string> {
-    const oper = await createIrcOper(server);
-    try {
-      oper.send(`SET P10_MESSAGE_TAGS ${value}`);
-      await sleep(300);
-      oper.send('GET P10_MESSAGE_TAGS');
-      const r = await oper.waitForParsedLine(
-        x => x.command === '284' && /P10_MESSAGE_TAGS/.test(x.params[x.params.length - 1]),
-        5000,
-      );
-      return r.params[r.params.length - 1];
-    } finally {
-      oper.send('QUIT');
-      oper.close();
-    }
-  }
 
   /** The relay legs need hub2 (nefarious3, 6669), which only the multi
    * profile runs: probe it first and fail saying so, rather than timing
@@ -211,7 +193,7 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
 
   beforeAll(async () => {
     for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
-      expect(await setMessageTags(server, 'FALSE'), server.name).toMatch(/: FALSE$/);
+      expect(await setP10MessageTags(server, 'FALSE'), server.name).toMatch(/: FALSE$/);
     }
   }, 30_000);
 
@@ -230,7 +212,7 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
     const restored: string[] = [];
     for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
       try {
-        restored.push(`${server.name}: ${await setMessageTags(server, 'TRUE')}`);
+        restored.push(`${server.name}: ${await setP10MessageTags(server, 'TRUE')}`);
       } catch (err) {
         restored.push(`${server.name}: restore failed: ${(err as Error).message}`);
       }

@@ -292,4 +292,5 @@ export {
   waitParsedServerLines,
   fenceSlot,
   longLine,
+  setP10MessageTags,
 } from './s2s-wire.js';
