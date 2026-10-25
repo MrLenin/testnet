@@ -28,6 +28,8 @@ import { leafAddress } from '../helpers/webhook-post';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** The full numeric (YYXXX) a P10 N introduction gives its user: the last word before the realname. */
 const introNumeric = (line: string): string => {
   const words = line.split(' :')[0].trim().split(/\s+/);
@@ -49,7 +51,9 @@ const introNumeric = (line: string): string => {
  * (hold on, socket dropped) and connects live on the hub. At the relink
  * the leaf bursts its ghost, the hub relays that N to the slot, and the
  * two sessions meet: the live one wins, so the leaf retires its held
- * session and exits the ghost with BX X. The slot and X3 must drop it.
+ * session and exits the ghost with BX X. The slot and X3 must drop it,
+ * and the slot must hear it in its own vocabulary: exactly one Q from the
+ * ghost's numeric, no BX X, no KILL.
  *
  * Needs the prod graph (hub + leaf + slot). When the slot or the leaf is
  * down the case is reported SKIPPED at run time (ctx.skip(), not
@@ -124,5 +128,15 @@ describe('bouncer: a retired face leaves the legacy view', () => {
     const o3 = await createOperClient();
     clients.push(o3);
     expect(await x3Numnick(o3, ghostNick), 'X3 dropped it').toBeNull();
+
+    // The legacy vocabulary: the slot heard the retraction as one plain Q
+    // from the ghost's numeric -- no BX X (fork-only), and no KILL.
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    const num = reEscape(ghostNum);
+    expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?${num} Q `).test(l)),
+      'exactly one Q from the ghost reached the slot').toHaveLength(1);
+    expect(slotLines.filter(l => / BX X /.test(l)), 'no BX X reached the slot').toEqual([]);
+    expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?\\S+ D ${num}(?: |$)`).test(l)),
+      'no KILL of the ghost reached the slot').toEqual([]);
   }, 180_000);
 });
