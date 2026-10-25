@@ -1,4 +1,5 @@
 import { describe, it, expect, afterAll, beforeAll } from 'vitest';
+import { createConnection } from 'node:net';
 import {
   RawSocketClient,
   uniqueChannel,
@@ -152,7 +153,15 @@ describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware ne
  *
  * The relay legs go through the hub to `hub2` (nefarious3, a fork server
  * linked to the hub, reachable on 6669): the only third fork server on
- * the bed, since the stock slot never takes a TAGMSG.
+ * the bed, since the stock slot never takes a TAGMSG. They need the multi
+ * profile and fail saying so when hub2 is not reachable.
+ *
+ * The body form has no tag region, so the whole line is cut at 510 bytes
+ * (msgq_vmake), and the target is its LAST word: a client tag sized to
+ * put the cut inside the target turned `#x-long` into `#x`, and the
+ * receiver (`ms_tagmsg`, no membership check) delivered the tags to `#x`.
+ * A body-form TAGMSG goes out only when its whole line fits; otherwise
+ * the S2S copy is dropped.
  */
 describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
   const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
@@ -179,6 +188,27 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
     }
   }
 
+  /** The relay legs need hub2 (nefarious3, 6669), which only the multi
+   * profile runs: probe it first and fail saying so, rather than timing
+   * out on a TAGMSG that had nowhere to go. */
+  async function requireHub2(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      const sock = createConnection({ host: HUB2.host, port: HUB2.port });
+      const fail = (why: string): void => {
+        sock.destroy();
+        reject(new Error(
+          `needs the multi profile (nefarious3/hub2 on ${HUB2.host}:${HUB2.port}): ${why}`,
+        ));
+      };
+      sock.setTimeout(3000, () => fail('connect timed out'));
+      sock.once('error', err => fail(err.message));
+      sock.once('connect', () => {
+        sock.destroy();
+        resolve();
+      });
+    });
+  }
+
   beforeAll(async () => {
     for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
       expect(await setMessageTags(server, 'FALSE'), server.name).toMatch(/: FALSE$/);
@@ -195,9 +225,15 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
       }
     }
     clients.length = 0;
+    // Each server restored on its own: a failed hub restore must never
+    // leave the leaf at FALSE (or the other way round).
     const restored: string[] = [];
     for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
-      restored.push(`${server.name}: ${await setMessageTags(server, 'TRUE')}`);
+      try {
+        restored.push(`${server.name}: ${await setMessageTags(server, 'TRUE')}`);
+      } catch (err) {
+        restored.push(`${server.name}: restore failed: ${(err as Error).message}`);
+      }
     }
     // Loud on purpose: the bed must not be left with S2S tags off.
     for (const r of restored) expect(r).toMatch(/: TRUE$/);
@@ -206,6 +242,7 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
   it(
     'a channel TAGMSG from the leaf reaches a hub user (origin) and a hub2 user (relayed by the hub)',
     async () => {
+      await requireHub2();
       const chan = uniqueChannel('w1f2ch');
       const leaf = await connectClient(SECONDARY_SERVER, 'w1f2l', ['message-tags']);
       clients.push(leaf);
@@ -232,6 +269,7 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
   it(
     'a DM TAGMSG from the leaf reaches a hub user (origin) and a hub2 user (relayed by the hub)',
     async () => {
+      await requireHub2();
       const leaf = await connectClient(SECONDARY_SERVER, 'w1f2dl', ['message-tags']);
       clients.push(leaf);
       const hub = await connectClient(PRIMARY_SERVER, 'w1f2dh', ['message-tags']);
@@ -249,6 +287,57 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
         );
         expect(m.tags['+draft/react'], who).toBe('ok');
       }
+    },
+    40000,
+  );
+
+  it(
+    'a body-form TAGMSG whose 510-byte cut would land inside its target never reaches the channel the cut names',
+    async () => {
+      const short = uniqueChannel('w2p1');
+      const long = `${short}-long-name`;
+      const hub = await connectClient(PRIMARY_SERVER, 'w2p1h', ['message-tags']);
+      clients.push(hub);
+      const leafLong = await connectClient(SECONDARY_SERVER, 'w2p1l', ['message-tags']);
+      clients.push(leafLong);
+      const leafShort = await connectClient(SECONDARY_SERVER, 'w2p1s', ['message-tags']);
+      clients.push(leafShort);
+      hub.send(`JOIN ${long}`);
+      leafLong.send(`JOIN ${long}`);
+      leafShort.send(`JOIN ${short}`);
+      await hub.waitForJoin(long);
+      await leafLong.waitForJoin(long);
+      await leafShort.waitForJoin(short);
+      await sleep(1000);
+
+      // Positive control: a small tag crosses in the body form.
+      hub.send(`@+typing=active TAGMSG ${long}`);
+      const ok = await leafLong.waitForParsedLine(
+        x => x.command === 'TAGMSG' && x.params[0] === long,
+        5000,
+      );
+      expect(ok.tags['+typing']).toBe('active');
+
+      // The hub's S2S line is "<numeric> TM @<tags> <target>" with a
+      // 5-byte user numeric. Size the tags so the line's first 510 bytes
+      // end exactly at the short name: the cut drops "-long-name".
+      const key = '+example.com/pad=';
+      const tagLen = 510 - 5 - ' TM @'.length - ' '.length - short.length;
+      const tags = key + 'p'.repeat(tagLen - key.length);
+      expect(5 + ' TM @'.length + tags.length + 1 + short.length).toBe(510);
+      hub.send(`@${tags} TAGMSG ${long}`);
+
+      // Fence: the same hub client then DMs the short-channel member. The
+      // hub handles that client's lines in order and the hub-leaf link is
+      // FIFO, so a TAGMSG relayed toward #short arrives before the fence.
+      const fence = `fence-${short}`;
+      hub.send(`PRIVMSG ${ownNick(leafShort)} :${fence}`);
+      await leafShort.waitForParsedLine(
+        x => x.command === 'PRIVMSG' && x.params[1] === fence,
+        5000,
+      );
+      const leaked = leafShort.allLines.filter(l => / TAGMSG /.test(l));
+      expect(leaked, `${short} received a TAGMSG meant for ${long}`).toEqual([]);
     },
     40000,
   );

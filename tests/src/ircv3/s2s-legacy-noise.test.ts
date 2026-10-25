@@ -47,7 +47,8 @@ const WS_PORT = parseInt(
  * not understand.
  *
  * After: `mo_gitsync` refuses a target whose next hop isn't
- * IRCv3-aware with 402; `ms_gitsync` drops such a forward silently;
+ * IRCv3-aware with 402; `ms_gitsync` drops such a forward and answers
+ * the oper with the same 402 (a relayed GITSYNC from a leaf oper);
  * the SSLCLIEXP/WEBSOCKET MARK sends (live and burst) are gated on
  * IRCv3 awareness; and the PRIVS broadcast/relay paths send the full
  * list only to IRCv3-aware peers and a GITSYNC-stripped list to legacy
