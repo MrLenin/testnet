@@ -310,6 +310,7 @@ export {
   slotClient,
   whoisServer,
   x3Numnick,
+  nickIntros,
   closedOrKilled,
   lastNick,
 } from './topology.js';

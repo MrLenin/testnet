@@ -25,6 +25,7 @@ import {
   SLOT,
   createIrcOper,
   linkPresent,
+  linkedServers,
   ensureLinked,
   splitAndHeal,
 } from './s2s-wire.js';
@@ -78,14 +79,23 @@ export async function acrossASplit(
   await sleep(500); // splitAndHeal settles 2.5 s; the W3 suites expect 3 s
 }
 
-/** Leave every server in `names` linked to the hub (CONNECT what LINKS lacks). Never throws. */
+/**
+ * Leave every server in `names` linked to the hub (CONNECT what LINKS
+ * lacks). Never throws -- it runs in cleanup -- but warns about any name
+ * still missing afterwards, or when it could not check.
+ */
 export async function restoreLinks(names: string[]): Promise<void> {
   let oper: RawSocketClient | null = null;
   try {
     oper = await ircOper();
     for (const name of names) await ensureLinked(oper, name);
-  } catch {
-    /* best effort */
+    const now = await linkedServers(oper);
+    const missing = names.filter(name => !now.has(name.toLowerCase()));
+    if (missing.length > 0) {
+      console.warn(`restoreLinks: still not linked to the hub: ${missing.join(', ')}`);
+    }
+  } catch (err) {
+    console.warn(`restoreLinks: could not restore or check ${names.join(', ')}: ${(err as Error).message}`);
   } finally {
     if (oper) {
       try { oper.send('QUIT'); oper.close(); } catch { /* already gone */ }
@@ -160,6 +170,17 @@ export async function x3Numnick(o3: X3Client, nick: string): Promise<string | nu
   }
   if (lines.some(line => /does not exist/.test(line))) return null;
   throw new Error(`O3 WHOIS ${nick} gave neither a numnick nor "does not exist": ${lines.join(' | ')}`);
+}
+
+/**
+ * The P10 lines among `lines` (server lines as parsedServerLines() returns
+ * them, tags included) that INTRODUCE `nick`: a server-sourced
+ * `<YY> N <nick> <hops> <ts> ...`, not a user's nick change
+ * (`<YYXXX> N <new> <ts>`).
+ */
+export function nickIntros(lines: string[], nick: string): string[] {
+  const intro = new RegExp(`^(?:@\\S+ )?[A-Za-z0-9\\[\\]]{1,2} N ${reEscape(nick)} \\d+ \\d+ `, 'i');
+  return lines.filter(line => intro.test(line));
 }
 
 /** RFC 1459 casemapping, the bed's. */

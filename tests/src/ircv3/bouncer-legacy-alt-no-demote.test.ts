@@ -18,6 +18,8 @@ import {
   restoreLinks,
   slotUp,
   slotClient,
+  nickIntros,
+  waitParsedServerLines,
   LEAF_NAME,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress, whoisAccount } from '../helpers/webhook-post';
@@ -44,6 +46,9 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  *
  * After the fix only session members carry the session id, and both the
  * reconcile and the demote refuse a candidate homed on a legacy server.
+ * Either layer alone keeps the outcome assertions green, so the hint is
+ * also checked on the wire: the alt's re-burst N reaches the leaf, and it
+ * does not carry the leaf session's id (`,S<sessid>`).
  *
  * Needs the prod graph (hub + leaf + slot). When the slot or the leaf is
  * down the case is reported SKIPPED at run time (ctx.skip(), not
@@ -95,17 +100,28 @@ describe('bouncer: a legacy alt never takes over a leaf session', () => {
     });
     bouncers.push(r.client);
     expect(await bouncerEnableHold(r.client)).toBe(true);
+    const leafOper = await createLeafOperClient(leafHost, leafPort);
+    clients.push(leafOper);
+    const sessid = (await runCheck(leafOper, r.nick)).primary?.sessid ?? '-';
+    expect(sessid, 'the leaf session has an id').not.toBe('-');
     const mark = r.client.allParsedLines.length;
 
+    const sinceIso = new Date().toISOString();
     const hubOper = await ircOper();
     clients.push(hubOper);
     await acrossASplit(hubOper, SLOT_NAME, async () => {});      // slot re-bursts alt with +r
     await sleep(5000);
 
+    // The alt's re-burst N (with its account, +...r) as the leaf parsed it from the hub.
+    const reburst = (lines: string[]) => nickIntros(lines, altNick).filter(l => / \+[A-Za-z]*r[A-Za-z]* /.test(l));
+    const altIntros = reburst(await waitParsedServerLines('nefarious2', sinceIso, ls => reburst(ls).length > 0));
+    expect(altIntros.length, "the slot re-burst the alt with its account and the hub relayed it to the leaf")
+      .toBeGreaterThan(0);
+    expect(altIntros.filter(l => l.includes(`,S${sessid}`)),
+      "the alt's N reached the leaf without the leaf session's id").toEqual([]);
+
     expect(r.client.allParsedLines.slice(mark).filter(m => m.command === 'NICK').map(m => m.raw),
       'the leaf session was not handed to the legacy alt').toEqual([]);
-    const leafOper = await createLeafOperClient(leafHost, leafPort);
-    clients.push(leafOper);
     const st = await runCheck(leafOper, r.nick);
     expect(st.primary?.nick).toBe(r.nick);
     expect(st.primary?.locality).toBe('local');
