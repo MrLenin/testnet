@@ -3,6 +3,7 @@ import { createConnection } from 'node:net';
 import {
   RawSocketClient,
   uniqueChannel,
+  uniqueId,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
   SERVERS,
@@ -15,6 +16,7 @@ import {
   fenceSlot,
   ownNick,
   setP10MessageTags,
+  parsedServerLines,
   LEAF_NAME,
 } from '../helpers/index.js';
 
@@ -320,6 +322,57 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
       );
       const leaked = leafShort.allLines.filter(l => / TAGMSG /.test(l));
       expect(leaked, `${short} received a TAGMSG meant for ${long}`).toEqual([]);
+    },
+    40000,
+  );
+
+  it(
+    'a body-form DM TAGMSG whose 510-byte cut would land inside the target numeric is not sent at all',
+    async () => {
+      const since = new Date().toISOString();
+      const hub = await connectClient(PRIMARY_SERVER, 'w2m3h', ['message-tags']);
+      clients.push(hub);
+      const leaf = await connectClient(SECONDARY_SERVER, 'w2m3l', ['message-tags']);
+      clients.push(leaf);
+      const leafNick = ownNick(leaf);
+      await sleep(500);
+
+      // Positive control: a small tag crosses in the body form.
+      hub.send(`@+typing=active TAGMSG ${leafNick}`);
+      const ok = await leaf.waitForParsedLine(
+        x => x.command === 'TAGMSG' && x.params[0] === leafNick,
+        5000,
+      );
+      expect(ok.tags['+typing']).toBe('active');
+
+      // The hub's S2S line is "<numeric> TM @<tags> <target numeric>",
+      // both numerics 5 bytes. 512 bytes in all: a 510 cut would leave
+      // 3 bytes of the target numeric.
+      const key = '+example.com/dmpad=';
+      const tagLen = 512 - 5 - ' TM @'.length - ' '.length - 5;
+      const tags = key + 'd'.repeat(tagLen - key.length);
+      expect(5 + ' TM @'.length + tags.length + 1 + 5).toBe(512);
+      hub.send(`@${tags} TAGMSG ${leafNick}`);
+
+      // Fence: a DM from the same hub client (its lines are handled in
+      // order, and the hub-leaf link is FIFO).
+      const fence = `fence-${uniqueId()}`;
+      hub.send(`PRIVMSG ${leafNick} :${fence}`);
+      await leaf.waitForParsedLine(
+        x => x.command === 'PRIVMSG' && x.params[1] === fence,
+        5000,
+      );
+      const parsed = parsedServerLines('nefarious2', since);
+      const upTo = parsed.findIndex(l => l.includes(fence));
+      expect(upTo, 'the leaf never parsed the fence').toBeGreaterThanOrEqual(0);
+      expect(
+        parsed.slice(0, upTo).filter(l => /example\.com\/dmpad/.test(l)),
+        'the over-long body-form DM TAGMSG crossed the link (cut or whole)',
+      ).toEqual([]);
+      expect(
+        leaf.allLines.filter(l => /example\.com\/dmpad/.test(l)),
+        'the leaf user received the over-long TAGMSG',
+      ).toEqual([]);
     },
     40000,
   );
