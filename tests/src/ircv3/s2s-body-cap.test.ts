@@ -89,8 +89,10 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
       await leaf.waitForJoin(chan);
       await sleep(1000);
 
-      // Client body 510 bytes -> ML S2S body 526 bytes (16-byte framing
-      // overhead), over the 512-byte fork cap.
+      // Client body 510 bytes. With the ML framing in the body this was a
+      // 526-byte S2S body (16-byte overhead), over the 512-byte fork cap;
+      // Task 5 moved the framing into the tag region (`,M<flag><ref>`), so
+      // it is a 511-byte body and arrives whole.
       const first = longLine(`PRIVMSG ${chan} :`, 'END-FIRST');
       leaf.send(`BATCH +ml1 draft/multiline ${chan}`);
       leaf.send(`@batch=ml1 PRIVMSG ${chan} :${first}`);
@@ -99,15 +101,9 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
 
       const b = await hub.waitForBatch('draft/multiline', 8000);
       const got = b.messages.map(m => m.params[1]);
-      // Ruling P1 (2026-10-24): don't assert an exact cut length here --
-      // the 16-byte ML framing overhead means this line is cut on the
-      // peer today; Task 5 moves that framing into the tag region so the
-      // body fits whole, and that task's own test asserts the exact
-      // length. This test only needs: the link survives, the first line
-      // is a (possibly truncated) prefix of what was sent, and the
-      // second line -- short enough to never need cutting -- is intact.
-      expect(first.startsWith(got[0])).toBe(true);
-      expect(got[0].length).toBeGreaterThan(0);
+      // Task 5 (audit 0.1): the ML framing rides in the tag region, so
+      // the first line arrives whole, not cut by the framing overhead.
+      expect(got[0]).toBe(first);
       expect(got[1]).toBe('second line');
       expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
     },
