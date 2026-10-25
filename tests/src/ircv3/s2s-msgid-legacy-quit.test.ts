@@ -49,9 +49,9 @@ describe('a legacy-origin QUIT is minted once (audit 0.4d)', () => {
 
   it("a slot user's QUIT carries one msgid on the hub and on the leaf", async () => {
     const chan = uniqueChannel('w2t4q');
-    const h = await connectClient(PRIMARY_SERVER, 'w2t4h', ['message-tags']);
+    const h = await connectClient(PRIMARY_SERVER, 'w2t4h', ['message-tags', 'server-time']);
     clients.push(h);
-    const o = await connectClient(SECONDARY_SERVER, 'w2t4o', ['message-tags']);
+    const o = await connectClient(SECONDARY_SERVER, 'w2t4o', ['message-tags', 'server-time']);
     clients.push(o);
     const l = await connectSlotClient('w2t4l');
     clients.push(l);
@@ -73,6 +73,9 @@ describe('a legacy-origin QUIT is minted once (audit 0.4d)', () => {
     expect(onH.tags.msgid, "the hub's QUIT carried no msgid").toBeTruthy();
     expect(onO.tags.msgid, "the leaf's QUIT carried no msgid").toBeTruthy();
     expect(onO.tags.msgid).toBe(onH.tags.msgid);
+    expect(onH.tags.time, "the hub's QUIT carried no time").toBeTruthy();
+    expect(onO.tags.time, "the leaf's QUIT carried no time").toBeTruthy();
+    expect(onO.tags.time).toBe(onH.tags.time);
 
     // l already quit; drop it from cleanup so afterEach doesn't re-send QUIT.
     clients.splice(clients.indexOf(l), 1);
