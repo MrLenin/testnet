@@ -275,3 +275,16 @@ export {
   linkComplete,
   type LinkState,
 } from './orchestrator.js';
+
+export {
+  // S2S wire-hygiene helpers (W1 series) -- legacy slot + log/link utilities
+  SLOT,
+  LEAF_NAME,
+  parsedServerLines,
+  connectClient,
+  connectSlotClient,
+  createIrcOper,
+  linkPresent,
+  splitAndHeal,
+  longLine,
+} from './s2s-wire.js';
