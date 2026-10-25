@@ -162,6 +162,7 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
   it(
     'the S2S cut never splits a UTF-8 sequence',
     async () => {
+      const since = new Date().toISOString();
       const chan = uniqueChannel('w1t3u8');
       const oper = await createIrcOper(PRIMARY_SERVER);
       clients.push(oper);
@@ -175,18 +176,43 @@ describe('no S2S line body exceeds the receiving fork server\'s cap (audit 0.1)'
       await leaf.waitForJoin(chan);
       await sleep(1000);
 
-      // Pad the channel name so (512 - head.length) is odd: the 512-byte
-      // body cut then lands inside an "e-acute" (2-byte UTF-8), exercising
-      // the UTF-8 back-off.
+      // uniqueChannel always returns a 16-byte name ("#" + a 6-char
+      // prefix + "-" + 8 hex), so head = "NOTICE " (7) + chan (16) +
+      // " :" (2) = 25 bytes -- verify that rather than trust it, since
+      // the whole point of this case depends on the exact byte count.
       const head = `NOTICE ${chan} :`;
-      const text = 'é'.repeat(Math.floor((512 - head.length) / 2));
+      if (head.length !== 25) {
+        throw new Error(`expected a 25-byte head, got ${head.length} (${head})`);
+      }
+
+      // Client line: head(25) + 'a'(1) + 243 x 'e-acute' (486 UTF-8
+      // bytes) = 512 bytes -- exactly recv_classify's client cap, not
+      // over it. The S2S relay's header is 1 byte longer than the
+      // client's ("<5-char numnick> O " vs "NOTICE "), so the body on
+      // the wire is 513 bytes -- 1 OVER the tagged 512-byte cap, and
+      // that 513th byte is a continuation byte: body byte 512
+      // (1-indexed) is the lead byte of the last 'e-acute' and byte 513
+      // is its continuation. The clamp's back-off drops that whole last
+      // char, keeping 511 body bytes -- 'a' + 242 x 'e-acute' once the
+      // fixed 26-byte S2S header ("<numnick> O <chan> :") is stripped
+      // back off.
+      const text = 'a' + 'é'.repeat(243);
       leaf.send(`${head}${text}`);
-      const m = await hub.waitForParsedLine(
-        x => x.command === 'NOTICE' && x.params[0] === chan,
-        5000,
-      );
-      expect(m.params[1]).not.toContain('�');
-      expect(text.startsWith(m.params[1])).toBe(true);
+      await sleep(1500);
+
+      // Read the body at wire level (the hub's "Server Parsing:" debug
+      // log for what it parsed off the leaf link), same as the NOTICE
+      // case above -- the hub's own re-send to a local client is cut
+      // again by the unrelated, pre-existing client-bound total-line
+      // clamp (the cloaked-host prefix), which would make an exact-match
+      // assertion against that re-send meaningless here.
+      const marker = `${chan} :`;
+      const lines = parsedServerLines('nefarious', since).filter(l => l.includes(marker));
+      expect(lines.length, 'the hub parsed no S2S line for the NOTICE').toBeGreaterThanOrEqual(1);
+      const line = lines[0];
+      const body = line.slice(line.indexOf(marker) + marker.length);
+      expect(body).not.toContain('�');
+      expect(body).toBe(text.slice(0, text.length - 1)); // drops the last whole 'e-acute'
       expect(await linkPresent(oper, LEAF_NAME)).toBe(true);
     },
     30000,
