@@ -30,6 +30,7 @@ import {
   x3Numnick,
   nickIntros,
   closedOrKilled,
+  lastNick,
   linkPresent,
   waitLink,
   type CheckBouncerState,
@@ -54,7 +55,10 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * nick on the leaf meanwhile, nothing meets at N time; at the relink the
  * leaf announces the session live (BS C "active") and the hub, holding a
  * ghost of it, yields: the ghost leaves (a Q toward the slot, BX X toward
- * the leaf) and the hub's record follows the live primary.
+ * the leaf) and the hub's record follows the live primary. The leaf's own
+ * record keeps it: the hub's burst (its ghost, a BS A for it) never
+ * replaces the leaf's live primary, and the leaf's post-burst reconcile
+ * never demotes it into the departing ghost.
  *
  * Before the fix the hub yielded only to the server its record named as
  * the session's origin -- itself -- so it kept the ghost: two faces of
@@ -117,6 +121,26 @@ async function checkSessionId(op: RawSocketClient, nick: string): Promise<string
   const from = st.rawLines.findIndex(l => /Bouncer Session::/.test(l));
   const line = from < 0 ? '' : st.rawLines.slice(from).find(l => /Session ID::/.test(l)) ?? '';
   return /Session ID::\s*(\S+)/.exec(line)?.[1] ?? '';
+}
+
+/**
+ * The leaf's record of the session keeps A, its own live primary, through
+ * the relink: live, A in its primary slot, A not on its alias roster; A
+ * was told of no rename since line `mark` and still carries `nick`.
+ */
+async function leafRecordKeeps(leafOper: RawSocketClient, a: RawSocketClient, nick: string,
+  aNum: string, mark: number, sess: string): Promise<void> {
+  const leafSt = await check(leafOper, nick);
+  expect(leafSt.rawLines.find(l => /Session state::/.test(l)) ?? '', "the leaf's record is live").toMatch(/ACTIVE/);
+  expect(sessionSlot(leafSt), "the leaf's record has A in its primary slot").toBe(aNum);
+  expect(leafSt.primary?.numeric, "the leaf's nick is A").toBe(aNum);
+  expect(leafSt.aliases.map(al => al.numeric), 'A is not demoted to an alias').not.toContain(aNum);
+  expect(await checkSessionId(leafOper, nick), 'under the session id').toBe(sess);
+  const renames = a.allParsedLines.slice(mark).filter(m => m.command === 'NICK');
+  expect(renames.map(m => m.raw), 'A was told of no rename').toEqual([]);
+  expect(lastNick(a).toLowerCase(), 'A still carries its nick').toBe(nick.toLowerCase());
+  const info = await bouncerInfo(a);
+  expect(info?.state, "A's session is live").toBe('active');
 }
 
 /** P10 KILL (D) lines among `lines` that name any of `numerics`. */
@@ -357,13 +381,12 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(sessionSlot(hubY), "the hub's record has A in its primary slot").toBe(aNum);
     expect(await checkSessionId(hubOper, Y), 'under the same session id').toBe(sess);
     expect((await bouncerInfo(a))?.sessionId, "A's session id").toBe(sess);
-    // Stated, not fixed here: the hub's burst (not gated: nothing of it was
-    // restored) carries BS A for its ghost, which the leaf installs as its
-    // record's primary over A, its own live primary; the ghost's exit then
-    // empties the slot. The leaf files A in no session until BS A stops
-    // replacing a local primary (that fix turns this round).
-    expect(await sessionState(leafOper, Y),
-      "open (BS A installs a peer's ghost over a local primary): the leaf files A in no session").toBe('');
+    // The leaf's record keeps A, its own live primary. The hub's burst (not
+    // gated: nothing of it was restored) carries a BS A for its ghost, which
+    // does not replace A; and the leaf's post-burst reconcile reads the
+    // ghost as the hub's held copy (the hub announced the session holding),
+    // which yields there: A is not demoted into it, nor renamed.
+    await leafRecordKeeps(leafOper, a, Y, aNum, mA, sess);
 
     // The slot heard the ghost leave once and nothing kill A; the leaf
     // heard it leave without a Q.
@@ -445,6 +468,9 @@ describe('bouncer: one session held on one server and live on the other: the liv
     const renamed = c.allParsedLines.slice(mC)
       .filter(m => m.command === 'NICK' && (m.params[0] ?? m.trailing ?? '').toLowerCase() === Y.toLowerCase());
     expect(renamed.map(m => m.raw), 'C was told its nick is now Y').toHaveLength(1);
+    // ... by the nick it had (":X!user@host NICK Y"): a client reads a NICK
+    // as its own rename only from its current nick.
+    expect(renamed[0]?.raw ?? '', "the echo's source is X").toMatch(new RegExp(`^(?:@\\S+ )?:${reEscape(X)}!`, 'i'));
     const hubY = await check(hubOper, Y);
     expect(hubY.primary?.numeric, "the hub's Y is A").toBe(aNum);
     expect(sessionSlot(hubY), "the hub's record has A in its primary slot").toBe(aNum);
@@ -452,6 +478,13 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(cRow?.primaryNumeric, 'the hub files C as an alias of A').toBe(aNum);
     expect(cRow?.nick, "C's nick on the hub").toBe(Y);
     expect(await checkSessionId(hubOper, Y), 'under the same session id').toBe(sess);
+
+    // The leaf keeps A in its record (the hub's ghost had a live alias, so
+    // its N read live; the hub announced the session holding, and its copy
+    // yielded), and files C, announced by the yield, as A's alias.
+    await leafRecordKeeps(leafOper, a, Y, aNum, mA, sess);
+    const leafC = (await check(leafOper, Y)).aliases.find(al => al.numeric === cNum);
+    expect(leafC?.primaryNumeric, 'the leaf files C as an alias of A').toBe(aNum);
 
     // The slot heard the ghost leave once and never C.
     const slotLines = await waitParsedServerLines(SLOT.container, sinceIso,
@@ -534,13 +567,13 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(hubY.rawLines.find(l => /Session state::/.test(l)) ?? '', "the hub's record is live").toMatch(/ACTIVE/);
     expect(sessionSlot(hubY), "the hub's record has A in its primary slot").toBe(aNum);
     expect(await checkSessionId(hubOper, Y), 'the hub keeps the session id').toBe(sess);
-    // Not asserted: whether the leaf's record still names A as its primary.
-    // When the leaf links while the restored session still holds the hub's
-    // burst back, the hub's ghost never reaches the leaf; when it links
-    // later (the gate has settled), the hub's burst carries BS A for the
-    // ghost, which the leaf installs over A, and the ghost's exit empties
-    // the slot (as in the case above).
-    console.log(`[live-wins restart] leaf CHECK Y: ${await sessionState(leafOper, Y) || '(no session line)'}`);
+    // The leaf's record keeps A, whichever way the relink went: the leaf
+    // linked while the restored session held the hub's burst back (the
+    // ghost never reached the leaf, and the hub's later burst names A only
+    // through its own server), or later, when the hub's burst carries its
+    // ghost and a BS A for it, which neither replaces A nor, the hub having
+    // announced the session holding, has A demoted into it.
+    await leafRecordKeeps(leafOper, a, Y, aNum, mA, sess);
 
     // The slot's wire: A introduced once, no KILL of it.
     const slotLines = parsedServerLines(SLOT.container, sinceIso);
