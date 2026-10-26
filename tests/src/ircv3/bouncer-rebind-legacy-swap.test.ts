@@ -89,6 +89,29 @@ async function dropHub2(oper: RawSocketClient): Promise<boolean> {
   return true;
 }
 
+/**
+ * LUSERS 255 (RPL_LUSERME, "I have N clients" -- UserStats.local_clients,
+ * live local sockets only) and 265 (RPL_CURRENT_LOCAL, "Current local
+ * users" -- UserStats.local_announced_clients, local N-announced
+ * identities including held ghosts) from `oper`'s own hub connection.
+ */
+async function hubLusers(oper: RawSocketClient): Promise<{ localClients: number; localAnnounced: number }> {
+  oper.clearRawBuffer();
+  const start = oper.allLines.length;
+  oper.send('LUSERS');
+  await oper.waitForLine(/ 265 /, 8000);
+  await sleep(150);
+  let localClients = -1;
+  let localAnnounced = -1;
+  for (const line of oper.allLines.slice(start)) {
+    const m255 = / 255 \S+ :I have (\d+) clients/.exec(line);
+    if (m255) localClients = parseInt(m255[1], 10);
+    const m265 = / 265 \S+ :Current local users: (\d+) /.exec(line);
+    if (m265) localAnnounced = parseInt(m265[1], 10);
+  }
+  return { localClients, localAnnounced };
+}
+
 describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
   const clients: RawSocketClient[] = [];
   const bouncers: RawSocketClient[] = [];
@@ -137,6 +160,16 @@ describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
     slotObs.send(`JOIN ${chan}`);
     await slotObs.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
 
+    // Baseline hub counters before A ever connects: the only hub-local
+    // socket in the scenario at this point is hubOper itself. After the
+    // whole scenario settles (the ghost rebound to represent B, who is
+    // remote on the leaf), A's account has no footprint back on the hub
+    // either -- so both counters must return to exactly this baseline
+    // (C1, Ruling W3-T4-a: the rebind used to steal an extra local_clients
+    // decrement from here, and used to leak a local_announced_clients
+    // count by never releasing it).
+    const lusersBefore = await hubLusers(hubOper);
+
     // A on the hub: hold on, joins #c, so the slot observer sees it.
     const a = await createSaslBouncerClient(account, password, { nick });
     bouncers.push(a.client);
@@ -178,6 +211,17 @@ describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
     bNum = (await runCheck(leafOper, nick)).primary?.numeric ?? '';
     expect(bNum, "B is the leaf session's primary after promotion").toMatch(/^[A-Za-z0-9[\]]{5}$/);
 
+    // Same stable set of hub-local sockets as the baseline reading
+    // (hubOper; no other client created so far in this scenario has a
+    // socket on the hub -- a's was dropped, b's is on the leaf): both
+    // counters must be back at the pre-scenario baseline now that the
+    // account's representation is fully remote.
+    const lusersAfter = await hubLusers(hubOper);
+    expect(lusersAfter.localClients, 'local_clients (255) back at baseline after the rebind')
+      .toBe(lusersBefore.localClients);
+    expect(lusersAfter.localAnnounced, 'local_announced_clients (265) back at baseline after the rebind')
+      .toBe(lusersBefore.localAnnounced);
+
     expect(await whoisServer(slotObs, nick)).toBe(LEAF_NAME);
     const o3 = await createOperClient();
     clients.push(o3);
@@ -193,10 +237,11 @@ describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
     const slotLines = await waitParsedServerLines(SLOT.container, sinceIso, ls => ls.some(l => bxP.test(l)));
     const swaps = slotLines.filter(l => bxP.test(l));
     expect(swaps, 'exactly one BX P from the ghost to B reached the slot').toHaveLength(1);
-    // Sent by the hub itself (its server numeric is the ghost's prefix).
+    // Sent by the hub itself (its server numeric is the ghost's prefix)
+    // and carrying the nick (pinned, like T3's merge test).
     const hubYY = ghostNum.slice(0, 2);
-    expect(swaps[0], 'the BX P comes from the hub').toMatch(
-      new RegExp(`^(?:@\\S+ )?${reEscape(hubYY)} BX P ${reEscape(ghostNum)} ${reEscape(bNum)} `));
+    expect(swaps[0], 'the BX P comes from the hub and carries the nick').toMatch(
+      new RegExp(`^(?:@\\S+ )?${reEscape(hubYY)} BX P ${reEscape(ghostNum)} ${reEscape(bNum)} \\S+ ${reEscape(nick)}$`));
     expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?${reEscape(ghostNum)} Q(?: |$)`).test(l)),
       'no Q from the ghost reached the slot').toEqual([]);
     expect(parsedServerLines('nefarious', sinceIso)
