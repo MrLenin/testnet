@@ -105,10 +105,26 @@ async function check(op: RawSocketClient, nick: string): Promise<CheckBouncerSta
   return st;
 }
 
-/** CHECK -b's "Session state" line for `nick` from `op` ('' when none). */
+/** CHECK -b's "Session state" line for `nick` from `op` ('' when none, or no such nick). */
 async function sessionState(op: RawSocketClient, nick: string): Promise<string> {
-  const st = await check(op, nick);
+  let st: CheckBouncerState;
+  try {
+    st = await check(op, nick);
+  } catch (err) {
+    if (/ERR_SEARCHNOMATCH/.test((err as Error).message)) return '';
+    throw err;
+  }
   return st.rawLines.find(t => /Session state::/.test(t)) ?? '';
+}
+
+/**
+ * The session record's own primary slot as CHECK -b prints it
+ * ("BouncerSession:: <sessid> <state> <hs_client|->"): the numeric, '-'
+ * for an empty slot, undefined when CHECK printed no such line.
+ */
+function sessionSlot(st: CheckBouncerState): string | undefined {
+  const line = st.rawLines.find(l => /^BouncerSession::/.test(l));
+  return line ? line.trim().split(/\s+/)[3] : undefined;
 }
 
 /** Poll sessionState() until it matches `re` (up to ~15 s); the last reading. */
@@ -812,12 +828,22 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
       'the hub files no other device').toEqual([]);
     const leafState = await check(leafOper, X);
     expect(leafState.primary?.numeric, "the leaf's X is P3").toBe(p3Num);
-    // Neither server files a device of anyone else. (The leaf's record of
-    // the session keeps its own id, which the hub's session-move BX P does
-    // not name, so the leaf leaves P3 itself on that record's roster: the
-    // two-ids-for-one-roster residue, not a device of anyone else.)
+    // The leaf's record keeps its own id, which the hub's session-move BX P
+    // does not name: the leaf finds the record by its old primary, puts P3
+    // in its primary slot and takes P3 off its alias roster. (Soft: one run
+    // shows each of these and the hold below.)
+    expect.soft(sessionSlot(leafState), "the leaf's record has P3 in its primary slot").toBe(p3Num);
+    expect.soft(leafState.aliases.map(al => al.numeric), 'the leaf does not list P3 as its own alias')
+      .not.toContain(p3Num);
+    // Neither server files a device of anyone else.
     expect(leafState.aliases.filter(al => al.numeric !== a2Num && al.numeric !== p3Num).map(al => al.numeric),
       'the leaf files no other device').toEqual([]);
+    // The P1 burst gap, stated: the hub never tells the leaf about A2, the
+    // live alias of its held session (a held session's aliases are not in
+    // the burst, and nothing announces A2 when P3 becomes the primary).
+    // The P1 burst-gap fix turns this round.
+    expect(leafState.aliases.map(al => al.numeric),
+      "P1 burst gap (open): the leaf has not been told of the hub's live alias A2").not.toContain(a2Num);
 
     // The slot: no KILL, no Q of either, and P3 never introduced.
     const slotLines = parsedServerLines(SLOT.container, sinceIso);
@@ -826,6 +852,40 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(nickIntros(slotLines, X).filter(l => introNumeric(l) === p3Num), 'no N for P3 reached the slot').toEqual([]);
     expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?\\S+ BX P ${reEscape(gNum)} ${reEscape(p3Num)} `).test(l)),
       "the slot swapped the ghost's face to P3 once").toHaveLength(1);
+
+    // P3 is the primary of the leaf's record, so its dropped socket holds
+    // the session there.
+    disconnectAbruptly(p3);
+    bouncers.splice(bouncers.indexOf(p3), 1);
+    ghosts.push({ on: 'leaf', nick: X });
+    expect(await waitSessionState(leafOper, X, /HOLDING/), "P3's socket dropped: the leaf holds the session")
+      .toMatch(/HOLDING/);
+    const heldState = await check(leafOper, X);
+    expect(sessionSlot(heldState), "the leaf's record still has P3's ghost in its primary slot").toBe(p3Num);
+    expect(heldState.aliases.map(al => al.numeric), 'and not on its roster').not.toContain(p3Num);
+
+    // A leaf oper KILLs it: the leaf ends its record and stays up (a client
+    // both in the primary slot and on the roster would be exited twice).
+    const mA2 = a2.allParsedLines.length;
+    leafOper.send(`KILL ${X} :w3 held-vs-live kill`);
+    await sleep(3000);
+    leafOper.send('PING :leaf-alive');
+    expect((await leafOper.waitForParsedLine(
+      m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === 'leaf-alive', 8000)).command,
+    'the leaf is still up').toBe('PONG');
+    expect(await linkPresent(hubOper, LEAF_NAME, 8000), 'the leaf is still linked').toBe(true);
+    expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
+    expect(await whoisServer(hubOper, X), 'X is gone from the hub').toBeNull();
+    expect(await whoisServer(leafOper, X), 'X is gone from the leaf').toBeNull();
+    expect(await whoisServer(slotObs, X), 'X is gone from the slot').toBeNull();
+    // Stated, not fixed here: a KILL by an oper of the victim's own server
+    // reaches the hub only as the leaf's BS X (which names the leaf's
+    // record's id, not the hub's) and the ghost's BX X; and BS X does not
+    // end a session's local aliases on the server that receives it. So
+    // A2, the hub's alias, stays connected without a primary. A BS X that
+    // ends local aliases and one id for the session turn this round.
+    expect(closedOrKilled(a2, mA2),
+      "open (two ids for one session; BS X keeps local aliases): A2 outlives a KILL on the leaf").toEqual([]);
   }, 240_000);
 
   it('a held ghost with a live device whose nick is newer yields: its device follows the older login', async (ctx) => {
@@ -1006,6 +1066,12 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     clients.push(o3 as unknown as RawSocketClient);
     expect(await x3Numnick(o3, X), "X3 holds B's numeric").toBe(bNum);
     expect(killsOf(parsedServerLines('nefarious2', sinceIso), [bNum]), 'the leaf got no KILL of B').toEqual([]);
+    // The slot's wire: B introduced once, no KILL of it, no Q from it.
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    expect(nickIntros(slotLines, X).filter(l => introNumeric(l) === bNum), 'one N for B reached the slot')
+      .toHaveLength(1);
+    expect(killsOf(slotLines, [bNum]), 'no KILL of B reached the slot').toEqual([]);
+    expect(quitsOf(slotLines, bNum), 'no Q from B reached the slot').toEqual([]);
   }, 400_000);
 
   (RUN_RESTART ? it : it.skip)('one session held on both sides across a simultaneous restart: one face, no QUIT or JOIN', async (ctx) => {
