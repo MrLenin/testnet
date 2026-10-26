@@ -9,7 +9,9 @@ import {
   bouncerDisableHold,
   bouncerInfo,
   isSecondaryServerAvailable,
+  runCheck,
   LEAF_NAME,
+  HUB_NAME,
   SLOT_NAME,
   ircOper,
   acrossASplit,
@@ -18,7 +20,7 @@ import {
   linkPresent,
   waitLink,
 } from '../helpers/index.js';
-import { leafAddress } from '../helpers/webhook-post';
+import { leafAddress, createLeafOperClient } from '../helpers/webhook-post';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -43,6 +45,13 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * leaf's session, as the leaf, reading the hub's "holding", keeps its own
  * and skips the hub's. The two sessions stay apart, and A2 stays
  * connected in the hub's.
+ *
+ * Kept apart means apart afterwards too: a second login of the account
+ * on the leaf (L2) attaches as P3's alias there, and the hub, which has
+ * no copy of the leaf's session, does not file it into its own session;
+ * nor does the leaf file a hub login's alias (H3, after H2 takes the
+ * hub's session) into its own. Before the fix BX C's account fallback
+ * filed each into the other server's session (same Keycloak user).
  *
  * The hub's held ghost of P1 stays held; the case KILLs it afterwards so
  * the pool account is left clean.
@@ -182,5 +191,32 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     const leafAfter = await bouncerInfo(p3);
     expect(leafAfter?.state, "P3's session is live").toBe('active');
     expect(leafAfter?.sessionId, "P3's session keeps its id").toBe(sessLeaf);
+
+    // L2: a second leaf login attaches to the leaf's session. The hub
+    // must not file it into its own.
+    const l2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: uniqueNick('hn') });
+    bouncers.push(l2.client);
+    await sleep(3000);
+    const leafOper = await createLeafOperClient(leafHost, leafPort);
+    clients.push(leafOper as unknown as RawSocketClient);
+    const leafState = await runCheck(leafOper as unknown as RawSocketClient, Y);
+    expect(leafState.aliases.filter(a => a.server === LEAF_NAME).length,
+      "L2 attached to the leaf's session").toBeGreaterThan(0);
+    const hubState = await runCheck(hubOper, X);
+    expect.soft(hubState.aliases.filter(a => a.server === LEAF_NAME).map(a => a.numeric),
+      "the hub filed no leaf alias into its own session").toEqual([]);
+
+    // H2 then H3 on the hub: the second is an alias of the hub's session
+    // (H2 may revive the held ghost). The leaf must not file it into its own.
+    const h2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('ho') });
+    bouncers.push(h2.client);
+    ghosts.push(h2.nick);
+    await sleep(1500);
+    const h3 = await createSaslBouncerClient(account, password, { nick: uniqueNick('hp') });
+    bouncers.push(h3.client);
+    await sleep(3000);
+    const leafState2 = await runCheck(leafOper as unknown as RawSocketClient, Y);
+    expect.soft(leafState2.aliases.filter(a => a.server === HUB_NAME).map(a => a.numeric),
+      "the leaf filed no hub alias into its own session").toEqual([]);
   }, 240_000);
 });
