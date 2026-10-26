@@ -194,6 +194,16 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     const slotLines = await waitParsedServerLines(SLOT.container, sinceIso, ls => ls.some(l => bxP.test(l)));
     const swaps = slotLines.filter(l => bxP.test(l));
     expect(swaps, 'exactly one BX P from the old face to P2 reached the slot').toHaveLength(1);
+    // Sent by the hub itself (its server numeric is P1's prefix) and naming
+    // the nick the slot keeps: "<hub> BX P <P1> <P2> <sessid|*> <X>".
+    const hubYY = p1num.slice(0, 2);
+    expect(swaps[0], "the BX P comes from the hub and carries X").toMatch(
+      new RegExp(`^(?:@\\S+ )?${reEscape(hubYY)} BX P ${reEscape(p1num)} ${reEscape(p2num)} \\S+ ${reEscape(X)}$`));
+    // The swap replaces the retraction: no Q from P1's numeric. (The slot
+    // would drop one silently -- the numeric is P2's now -- so only the
+    // wire shows a retraction sent alongside the swap.)
+    expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?${reEscape(p1num)} Q(?: |$)`).test(l)),
+      'no Q from P1 reached the slot').toEqual([]);
     const swapAt = slotLines.findIndex(l => bxP.test(l));
     const p2Intros = nickIntros(slotLines, X).filter(l => introNumeric(l) === p2num);
     expect(nickIntros(slotLines.slice(0, swapAt), X).filter(l => introNumeric(l) === p2num),
