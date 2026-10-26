@@ -160,9 +160,13 @@ describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
     slotObs.send(`JOIN ${chan}`);
     await slotObs.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
 
-    // Baseline hub counters before A ever connects: the only hub-local
-    // socket in the scenario at this point is hubOper itself. After the
-    // whole scenario settles (the ghost rebound to represent B, who is
+    // Baseline hub counters before A ever connects: the hub-local sockets
+    // at this point are hubOper and the suite's long-lived helpers -- the
+    // cookie observer ("cookiebot", connected at setup) and, once a pool
+    // account has been released in this process, the pool's cleanup client
+    // ("poolcln", opened at the first release and kept) -- none of which
+    // connects or leaves while the case runs. After the whole scenario
+    // settles (the ghost rebound to represent B, who is
     // remote on the leaf), A's account has no footprint back on the hub
     // either -- so both counters must return to exactly this baseline
     // (C1, Ruling W3-T4-a: the rebind used to steal an extra local_clients
@@ -212,8 +216,9 @@ describe('bouncer: a ghost rebind tells legacy links the new numeric', () => {
     expect(bNum, "B is the leaf session's primary after promotion").toMatch(/^[A-Za-z0-9[\]]{5}$/);
 
     // Same stable set of hub-local sockets as the baseline reading
-    // (hubOper; no other client created so far in this scenario has a
-    // socket on the hub -- a's was dropped, b's is on the leaf): both
+    // (hubOper, cookiebot, poolcln; no other client created so far in this
+    // scenario has a socket on the hub -- a's was dropped, b's is on the
+    // leaf): both
     // counters must be back at the pre-scenario baseline now that the
     // account's representation is fully remote.
     const lusersAfter = await hubLusers(hubOper);

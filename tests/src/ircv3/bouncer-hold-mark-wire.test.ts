@@ -267,6 +267,9 @@ describe('bouncer: the hold mark on the N', () => {
 
     // No tagged line reached the slot (W1).
     const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    // Not vacuous: the slot did parse server lines in the window (the hub's
+    // relays of the users above, at least).
+    expect(slotLines.length, 'the slot parsed server lines in the window').toBeGreaterThan(0);
     expect(slotLines.filter(l => l.startsWith('@')), 'the slot parsed no tagged line').toEqual([]);
   }, 240_000);
 });

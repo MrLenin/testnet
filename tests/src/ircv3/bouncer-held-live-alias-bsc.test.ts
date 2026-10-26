@@ -215,7 +215,17 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     const h3 = await createSaslBouncerClient(account, password, { nick: uniqueNick('hp') });
     bouncers.push(h3.client);
     await sleep(3000);
+    // Not vacuous: H3 did attach as an alias of the hub's session. (A clean
+    // wait buffer: runCheck waits for the CHECK terminator, and the hub
+    // oper's earlier CHECK left one behind.)
+    hubOper.clearRawBuffer();
+    const hubState2 = await runCheck(hubOper, X);
+    expect(hubState2.aliases.filter(a => a.server === HUB_NAME).length,
+      "H3 attached as an alias of the hub's session").toBeGreaterThan(0);
+    // The leaf oper's earlier CHECK left a terminator behind as well.
+    (leafOper as unknown as RawSocketClient).clearRawBuffer();
     const leafState2 = await runCheck(leafOper as unknown as RawSocketClient, Y);
+    expect(leafState2.primary?.numeric, "the leaf's CHECK of Y answered").toBeTruthy();
     expect.soft(leafState2.aliases.filter(a => a.server === HUB_NAME).map(a => a.numeric),
       "the leaf filed no hub alias into its own session").toEqual([]);
   }, 240_000);
