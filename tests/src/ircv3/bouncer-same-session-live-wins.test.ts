@@ -19,6 +19,7 @@ import {
   parsedServerLines,
   waitParsedServerLines,
   LEAF_NAME,
+  HUB_NAME,
   SLOT_NAME,
   SLOT,
   ircOper,
@@ -373,6 +374,90 @@ describe('bouncer: one session held on one server and live on the other: the liv
     const leafLines = parsedServerLines('nefarious2', sinceIso);
     expect(quitsOf(leafLines, ghostNum), 'the leaf got no Q from the ghost').toEqual([]);
     expect(killsOf(leafLines, [aNum]), 'the leaf got no KILL of A').toEqual([]);
+  }, 300_000);
+
+  it("the held ghost's own live alias follows the live primary: renamed to its nick, filed under it", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const X = uniqueNick('la');
+    const Y = uniqueNick('lb');
+    const chan = uniqueChannel('w3la');
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    slotObs.send(`JOIN ${chan}`);
+    await slotObs.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+
+    // P1 on the hub (hold on) with A, its alias on the leaf; then C, a
+    // second alias, on the hub itself.
+    const { p1, a, sess } = await sessionOnBoth(account, password, X, chan, slotObs);
+    ghosts.push({ on: 'hub', nick: X });
+    const rc = await createSaslBouncerClient(account, password, { nick: uniqueNick('lc') });
+    const c = rc.client;
+    bouncers.push(c);
+    let live = 0;
+    for (let i = 0; i < 10 && live < 3; i++) {
+      live = (await bouncerInfo(p1))?.live ?? 0;
+      if (live < 3) await sleep(500);
+    }
+    expect(live, 'C attached to the session on the hub (live=3)').toBe(3);
+    const cNum = (await check(hubOper, X)).aliases.find(al => al.server === HUB_NAME)?.numeric ?? '';
+    expect(cNum, "C is the hub session's local alias").toMatch(NUMERIC);
+
+    let ghostNum = '';
+    let aNum = '';
+    let mA = 0;
+    let mC = 0;
+    let sinceIso = '';
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      // P1's socket drops: the hub holds the session, C still live (a
+      // dropped socket holds; it does not promote a live alias). The leaf
+      // promoted A when the hub left; A takes another nick there.
+      disconnectAbruptly(p1);
+      bouncers.splice(bouncers.indexOf(p1), 1);
+      expect(await waitSessionState(hubOper, X, /HOLDING/), 'the hub holds the session, C live').toMatch(/HOLDING/);
+      ghostNum = (await check(hubOper, X)).primary?.numeric ?? '';
+      expect(ghostNum, "the hub's ghost").toMatch(NUMERIC);
+      expect(await whoisServer(leafOper, X), 'the leaf promoted A').toBe(LEAF_NAME);
+      await renick(a, Y);
+      aNum = (await check(leafOper, Y)).primary?.numeric ?? '';
+      expect(aNum, "A is the leaf's primary, as Y").toMatch(NUMERIC);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      mA = a.allParsedLines.length;
+      mC = c.allParsedLines.length;
+      sinceIso = new Date().toISOString();
+    });
+    await sleep(5000);
+
+    // Nothing ends a live device.
+    expect(closedOrKilled(a, mA), 'A is not closed').toEqual([]);
+    expect(closedOrKilled(c, mC), 'C is not closed').toEqual([]);
+    expect(await answers(a, 'follow-a'), 'A answers').toBe(true);
+    expect(await answers(c, 'follow-c'), 'C answers').toBe(true);
+
+    // C follows the live primary: it takes the primary's nick, and its
+    // own socket is told (an alias carries its primary's nick).
+    const renamed = c.allParsedLines.slice(mC)
+      .filter(m => m.command === 'NICK' && (m.params[0] ?? m.trailing ?? '').toLowerCase() === Y.toLowerCase());
+    expect(renamed.map(m => m.raw), 'C was told its nick is now Y').toHaveLength(1);
+    const hubY = await check(hubOper, Y);
+    expect(hubY.primary?.numeric, "the hub's Y is A").toBe(aNum);
+    expect(sessionSlot(hubY), "the hub's record has A in its primary slot").toBe(aNum);
+    const cRow = hubY.aliases.find(al => al.numeric === cNum);
+    expect(cRow?.primaryNumeric, 'the hub files C as an alias of A').toBe(aNum);
+    expect(cRow?.nick, "C's nick on the hub").toBe(Y);
+    expect(await checkSessionId(hubOper, Y), 'under the same session id').toBe(sess);
+
+    // The slot heard the ghost leave once and never C.
+    const slotLines = await waitParsedServerLines(SLOT.container, sinceIso,
+      ls => quitsOf(ls, ghostNum).length > 0, 8000);
+    expect(quitsOf(slotLines, ghostNum), 'one Q from the ghost reached the slot').toHaveLength(1);
+    expect(killsOf(slotLines, [aNum, cNum]), 'no KILL of A or C reached the slot').toEqual([]);
   }, 300_000);
 
   (RUN_RESTART ? it : it.skip)('the hub restarts while the user changes nick on the leaf: no session ends, one face', async (ctx) => {
