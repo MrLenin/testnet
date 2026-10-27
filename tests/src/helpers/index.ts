@@ -321,6 +321,9 @@ export {
   stableCounters,
   settledCounters,
   expectedCounters,
+  recountDrift,
+  NO_DRIFT,
   type Counters,
   type CountedMember,
+  type RecountDrift,
 } from './counters.js';

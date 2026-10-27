@@ -31,6 +31,8 @@ import {
   stableCounters,
   settledCounters,
   expectedCounters,
+  recountDrift,
+  NO_DRIFT,
   type CheckBouncerState,
   type CountedMember,
 } from '../helpers/index.js';
@@ -354,6 +356,9 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
     expect.soft(await settledCounters(hubOper, hubMerged), "the hub's counters after the merge").toEqual(hubMerged);
     const leafMerged = expectedCounters(leafZ0, LEAF_NAME, merged);
     expect.soft(await settledCounters(leafOper, leafMerged), "the leaf's counters after the merge").toEqual(leafMerged);
+    // BOUNCER STATUS recounts from the users each server knows: no drift.
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
 
     // The slot and X3: the converted face left as one Q (never a silent BX
     // P); the survivor's face is unchanged. Nobody was KILLed.
@@ -376,6 +381,8 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
     if (hub2WasLinked) await dropHub2(hubOper);
     expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
     expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
   }, 240_000);
 
   it("the side whose session id wins holds the newer primary: it finds the other's primary under the id the other had, and merges into it", async (ctx) => {

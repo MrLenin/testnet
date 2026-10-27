@@ -21,6 +21,8 @@ import {
   stableCounters,
   settledCounters,
   expectedCounters,
+  recountDrift,
+  NO_DRIFT,
   type CountedMember,
 } from '../helpers/index.js';
 import { runCheck } from '../helpers/check-parser.js';
@@ -75,9 +77,16 @@ async function nickGone(op: RawSocketClient, nick: string): Promise<boolean> {
  * the leaf isn't reachable.
  *
  * The promoted alias takes the primary's place in the client counters
- * (LUSERS, MAP) on both servers: on the leaf its own live primary,
- * announced; on the hub a user the leaf introduced. A KILL from the leaf,
- * which holds the session now, releases every count once.
+ * (LUSERS, MAP) on both servers: on its own server a live primary,
+ * announced; on the other a user its server introduced. A KILL from the
+ * server that holds the session now releases every count once. Both ways
+ * round: the alias on the leaf promoted by the hub's BX P (the leaf
+ * receives its own alias promoted), and two devices on the hub, where
+ * the hub promotes locally and the leaf receives the promote of an alias
+ * the hub introduced to it by BX C -- the commonest promote in the prod
+ * shape (F1 receiving it from F2 and the other way round). BOUNCER
+ * STATUS's recount shows no drift on either server, which needs no
+ * prediction of the roles.
  */
 describe('Bouncer cross-server immediate-promote on primary clean QUIT', () => {
   const clients: RawSocketClient[] = [];
@@ -287,6 +296,8 @@ describe('Bouncer cross-server immediate-promote on primary clean QUIT', () => {
     expect.soft(await settledCounters(hubOper, hubAfter), "the hub's counters after the promote").toEqual(hubAfter);
     const leafAfter = expectedCounters(leafZ0, LEAF_NAME, after);
     expect.soft(await settledCounters(leafOper, leafAfter), "the leaf's counters after the promote").toEqual(leafAfter);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the promote").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
 
     // A KILL from the keeper's side (the leaf, A's server) ends the
     // session; both servers are back where they were.
@@ -296,5 +307,83 @@ describe('Bouncer cross-server immediate-promote on primary clean QUIT', () => {
     if (hub2WasLinked) await dropHub2(hubOper);
     expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
     expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
+  }, 180_000);
+
+  it("the alias another server promotes takes its primary's place in the counters of the server that receives the BX P", async (ctx) => {
+    if (!leafReachable) {
+      console.warn(`SKIPPED: leaf at ${leafHost}:${leafPort} not reachable`);
+      ctx.skip();
+    }
+
+    const account = await getTestAccount();
+    poolAccounts.push(account.account);
+    const nick = uniqueNick('xsr');
+
+    // The prod graph has two fork servers: the bed's hub2 is taken off.
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    // Both servers' counters before the account connects: the two opers
+    // stay connected to the end, and nothing else comes or goes.
+    const hubZ0 = await stableCounters(hubOper);
+    const leafZ0 = await stableCounters(leafOper);
+
+    // P and A, two devices of one session, both on the hub; the leaf
+    // knows P by its N and A by BX C.
+    const primary = await createSaslBouncerClient(account.account, account.password, { nick });
+    clients.push(primary.client);
+    expect(await bouncerEnableHold(primary.client)).toBe(true);
+    const alias = await createSaslBouncerClient(account.account, account.password,
+      { nick: uniqueNick('xsa') });
+    clients.push(alias.client);
+    let live = 0;
+    for (let i = 0; i < 10 && live < 2; i++) {
+      live = (await bouncerInfo(primary.client))?.live ?? 0;
+      if (live < 2) await sleep(500);
+    }
+    expect(live, "A attached to P's session on the hub (live=2)").toBe(2);
+    const before: CountedMember[] = [{ role: 'live', home: HUB_NAME }, { role: 'alias', home: HUB_NAME }];
+    const hubBefore = expectedCounters(hubZ0, HUB_NAME, before);
+    expect.soft(await settledCounters(hubOper, hubBefore), "the hub's counters before the promote").toEqual(hubBefore);
+    const leafBefore = expectedCounters(leafZ0, LEAF_NAME, before);
+    expect.soft(await settledCounters(leafOper, leafBefore), "the leaf's counters before the promote").toEqual(leafBefore);
+
+    // P QUITs: the hub promotes A, its alias there, and tells the leaf by
+    // BX P. On the leaf the alias the hub introduced by BX C is the
+    // primary now: a user the hub introduced, announced.
+    primary.client.send('QUIT :primary leaving');
+    primary.client.close();
+    clients.splice(clients.indexOf(primary.client), 1);
+    let left = 2;
+    for (let i = 0; i < 20 && left !== 1; i++) {
+      await sleep(500);
+      left = (await bouncerInfo(alias.client))?.live ?? 0;
+    }
+    expect(left, 'A is the session\'s one connection').toBe(1);
+    expect((await bouncerInfo(alias.client))?.state, "A's session is live").toBe('active');
+    expect(await whoisServer(leafOper, nick), 'the leaf places A on the hub').toBe(HUB_NAME);
+    const after: CountedMember[] = [{ role: 'live', home: HUB_NAME }];
+    if (hub2WasLinked) await dropHub2(hubOper);
+    const hubAfter = expectedCounters(hubZ0, HUB_NAME, after);
+    expect.soft(await settledCounters(hubOper, hubAfter), "the hub's counters after the promote").toEqual(hubAfter);
+    const leafAfter = expectedCounters(leafZ0, LEAF_NAME, after);
+    expect.soft(await settledCounters(leafOper, leafAfter), "the leaf's counters after the promote").toEqual(leafAfter);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the promote").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
+
+    // A KILL from the keeper's side (the hub, A's server) ends the
+    // session; both servers are back where they were.
+    hubOper.send(`KILL ${nick} :counters after the promote`);
+    expect(await nickGone(hubOper, nick), 'the hub has no A').toBe(true);
+    expect(await nickGone(leafOper, nick), 'the leaf has no A').toBe(true);
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
+    expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
   }, 180_000);
 });

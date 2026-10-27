@@ -145,6 +145,51 @@ export async function stableCounters(oper: RawSocketClient, ms = 15_000): Promis
   throw new Error(`the counters did not settle within ${ms} ms: last ${JSON.stringify(last)}`);
 }
 
+/** The drift BOUNCER STATUS reports for each counter: counter minus
+ * the recount from the users the server knows (0 when every count was
+ * taken and given up once). `servers` is the summed size of each server
+ * count's drift. */
+export interface RecountDrift {
+  clients: number;
+  localClients: number;
+  localAnnounced: number;
+  announced: number;
+  servers: number;
+}
+
+/**
+ * BOUNCER STATUS's recount from `oper`'s own server (an oper command):
+ * the drift of each counter, or null when the server sent no recount
+ * line within 10 s (a build without it). Needs no expectation of which
+ * roles the users hold.
+ */
+export async function recountDrift(oper: RawSocketClient): Promise<RecountDrift | null> {
+  oper.clearRawBuffer();
+  oper.send('BOUNCER STATUS');
+  let line: string;
+  try {
+    line = await oper.waitForLine(/recount clients_drift=/, 10_000);
+  } catch {
+    return null;
+  }
+  const num = (key: string): number => {
+    const m = new RegExp(`(?:^|\\s)${key}=(-?\\d+)`).exec(line);
+    return m ? parseInt(m[1], 10) : NaN;
+  };
+  return {
+    clients: num('clients_drift'),
+    localClients: num('local_clients_drift'),
+    localAnnounced: num('local_announced_drift'),
+    announced: num('announced_drift'),
+    servers: num('servers_drift'),
+  };
+}
+
+/** No drift on any counter. */
+export const NO_DRIFT: RecountDrift = {
+  clients: 0, localClients: 0, localAnnounced: 0, announced: 0, servers: 0,
+};
+
 /** A connection of the account, as the counters see it. */
 export interface CountedMember {
   /** 'live': a primary with a socket (or a client in no session);

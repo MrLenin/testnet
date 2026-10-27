@@ -31,6 +31,8 @@ import {
   stableCounters,
   settledCounters,
   expectedCounters,
+  recountDrift,
+  NO_DRIFT,
   type CheckBouncerState,
   type Counters,
   type CountedMember,
@@ -601,5 +603,8 @@ describe('bouncer: only the server holding a session ends it', () => {
     if (hub2WasLinked) await dropHub2(hubOper);
     expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
     expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+    // BOUNCER STATUS recounts from the users each server knows: no drift.
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
   }, 300_000);
 });
