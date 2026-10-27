@@ -43,10 +43,10 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * task -- gating by next-hop IRCv3-awareness happens entirely inside the
  * dispatch loop, after the alias/primary `from` rewrite runs, so no
  * alias numeric is newly exposed to (or newly hidden from) a legacy peer
- * by this change. The paired-BX-P rule (every BX C/X emission that
- * matters to a legacy peer also emits a BX P, unaffected by this task)
- * keeps the slot's UserStats.clients/nick-hash coherent without the
- * noise subcommands.
+ * by this change. No BX C is paired with a BX P any more (W3 Task 8b):
+ * an alias introduced by BX C alone was never known to the slot, and a
+ * client the slot knew by its N that a merge converts to an alias leaves
+ * it with a QUIT; a promotion still reaches it as BX P.
  */
 describe('only BX P goes to legacy links (noise)', () => {
   const clients: RawSocketClient[] = [];
@@ -184,11 +184,13 @@ describe('only BX P goes to legacy links (noise)', () => {
    * sites inside the BX handlers (`bounce_alias_create`'s forward at
    * :9208/:9213, `bounce_alias_destroy`'s forward at :9422,
    * `bounce_alias_update`'s forwards at :9632/:9665), as opposed to the
-   * direct-emission sites the first test above exercises. Not asserted
-   * here: the paired legacy BX P relay at :9231 (untouched by this task;
-   * a later plan removes that pair) -- this case only proves that no
-   * other BX subcommand reaches the slot, with a positive control that
-   * the hub did parse the leaf's BX C, so the slot check is not vacuous.
+   * direct-emission sites the first test above exercises. The alias
+   * attach sends the slot nothing at all (no BX C is paired with a BX P:
+   * the alias was never introduced to the slot, so there is no face of
+   * its to change); a BX P could still reach it only from a promotion,
+   * which this case does not make. It proves that no other BX subcommand
+   * reaches the slot, with a positive control that the hub did parse the
+   * leaf's BX C, so the slot check is not vacuous.
    */
   it(
     'a leaf-originated alias (primary on the hub, alias attaching on the leaf) has its BX C/U/X relayed through the hub without the slot ever seeing anything but P',

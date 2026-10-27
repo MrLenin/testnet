@@ -828,10 +828,14 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
       'the hub files no other device').toEqual([]);
     const leafState = await check(leafOper, X);
     expect(leafState.primary?.numeric, "the leaf's X is P3").toBe(p3Num);
-    // The leaf's record keeps its own id, which the hub's session-move BX P
-    // does not name: the leaf finds the record by its old primary, puts P3
-    // in its primary slot and takes P3 off its alias roster. (Soft: one run
-    // shows each of these and the hold below.)
+    // One session, one id: the leaf's record, which the merge made follow
+    // the hub's ghost, takes the hub's session id (the hub keeps it), so
+    // every later BS A / BS D / BX P / BS X of either server names a record
+    // the other has.
+    expect(await checkSessionId(leafOper, X), "the leaf's record takes the hub's session id").toBe(sessHub);
+    // The hub's session-move BX P names that id: the leaf puts P3 in its
+    // primary slot and takes P3 off its alias roster. (Soft: one run shows
+    // each of these and the hold below.)
     expect.soft(sessionSlot(leafState), "the leaf's record has P3 in its primary slot").toBe(p3Num);
     expect.soft(leafState.aliases.map(al => al.numeric), 'the leaf does not list P3 as its own alias')
       .not.toContain(p3Num);
@@ -879,13 +883,13 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(await whoisServer(leafOper, X), 'X is gone from the leaf').toBeNull();
     expect(await whoisServer(slotObs, X), 'X is gone from the slot').toBeNull();
     // Stated, not fixed here: a KILL by an oper of the victim's own server
-    // reaches the hub only as the leaf's BS X (which names the leaf's
-    // record's id, not the hub's) and the ghost's BX X; and BS X does not
-    // end a session's local aliases on the server that receives it. So
-    // A2, the hub's alias, stays connected without a primary. A BS X that
-    // ends local aliases and one id for the session turn this round.
+    // reaches the hub only as the leaf's BS X (now naming the one session
+    // id both records carry) and the ghost's BX X; and BS X does not end a
+    // session's local aliases on the server that receives it. So A2, the
+    // hub's alias, stays connected without a primary. A BS X that ends
+    // local aliases turns this round.
     expect(closedOrKilled(a2, mA2),
-      "open (two ids for one session; BS X keeps local aliases): A2 outlives a KILL on the leaf").toEqual([]);
+      "open (BS X keeps local aliases): A2 outlives a KILL on the leaf").toEqual([]);
   }, 240_000);
 
   it('a held ghost with a live device whose nick is newer yields: its device follows the older login', async (ctx) => {

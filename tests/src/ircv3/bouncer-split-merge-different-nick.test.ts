@@ -1,0 +1,412 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+  RawSocketClient,
+  PRIMARY_SERVER,
+  getTestAccount,
+  releaseTestAccount,
+  uniqueNick,
+  createSaslBouncerClient,
+  bouncerEnableHold,
+  bouncerDisableHold,
+  bouncerInfo,
+  isSecondaryServerAvailable,
+  createOperClient,
+  runCheck,
+  parsedServerLines,
+  LEAF_NAME,
+  HUB_NAME,
+  SLOT_NAME,
+  SLOT,
+  ircOper,
+  acrossASplit,
+  restoreLinks,
+  slotUp,
+  whoisServer,
+  x3Numnick,
+  closedOrKilled,
+  lastNick,
+  linkPresent,
+  waitLink,
+  type CheckBouncerState,
+} from '../helpers/index.js';
+import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+
+const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
+
+/**
+ * Two live primaries of one account, made on either side of a split under
+ * different nicks, are one session after the relink.
+ *
+ * Prod shape: F2 (the leaf) links directly to F1 (the hub); L (the stock
+ * slot, X3 behind it) hangs off the hub. A user is connected on the hub;
+ * the leaf splits away and the user connects there too, which makes a
+ * session of its own under another nick. At the relink the two sessions
+ * converge on one id (BS C keeps the lexicographically lower one), and
+ * the two primaries merge: the newer connection becomes the older one's
+ * alias, takes its nick, and its own socket is told so by the nick it had.
+ *
+ * Each server finds the other's primary under the session id the other
+ * announced: the one that keeps its id knows the other's copy by the id
+ * that copy had before it renamed. The second case makes the side that
+ * keeps its id the one whose primary is the newer, so the merge is that
+ * side's to make.
+ *
+ * The face the merge converts leaves the legacy side as a QUIT (one Q
+ * toward the slot, so X3 drops it too), never as a silent BX P: a BX P
+ * naming two numerics the slot both knows makes the slot drop the face
+ * without telling X3, which keeps a phantom of it. The survivor keeps its
+ * face on the slot and in X3.
+ *
+ * The bed's multi profile also links hub2 (an older third fork server)
+ * to the hub; the prod graph has two fork servers, so each case takes
+ * hub2 off while it runs.
+ */
+const HUB2_NAME = 'hub2.fractalrealities.net';
+
+/** SQUIT hub2 from the hub when it is linked; true when it was. */
+async function dropHub2(oper: RawSocketClient): Promise<boolean> {
+  if ((await linkPresent(oper, HUB2_NAME, 5000)) !== true) return false;
+  oper.send(`SQUIT ${HUB2_NAME} :prod graph for this case`);
+  expect(await waitLink(oper, HUB2_NAME, false, 15_000), 'hub2 left the hub').toBe(true);
+  return true;
+}
+
+/** runCheck() on a clean wait buffer (a stale CHECK terminator would end the wait early). */
+async function check(op: RawSocketClient, nick: string): Promise<CheckBouncerState> {
+  op.clearRawBuffer();
+  const st = await runCheck(op, nick, 15_000);
+  op.clearRawBuffer();
+  return st;
+}
+
+/**
+ * The session record's own primary slot as CHECK -b prints it
+ * ("BouncerSession:: <sessid> <state> <hs_client|->"): the numeric, '-'
+ * for an empty slot, undefined when CHECK printed no such line.
+ */
+function sessionSlot(st: CheckBouncerState): string | undefined {
+  const line = st.rawLines.find(l => /^BouncerSession::/.test(l));
+  return line ? line.trim().split(/\s+/)[3] : undefined;
+}
+
+/** P10 KILL (D) lines among `lines` that name any of `numerics`. */
+function killsOf(lines: string[], numerics: string[]): string[] {
+  const re = new RegExp(`^(?:@\\S+ )?\\S+ D (?:${numerics.map(reEscape).join('|')})(?: |$)`);
+  return lines.filter(l => re.test(l));
+}
+
+/** P10 QUIT (Q) lines among `lines` sourced from `numeric`. */
+function quitsOf(lines: string[], numeric: string): string[] {
+  const re = new RegExp(`^(?:@\\S+ )?${reEscape(numeric)} Q(?: |$)`);
+  return lines.filter(l => re.test(l));
+}
+
+/** BX P lines among `lines` whose old numeric is `numeric`. */
+function bxpFrom(lines: string[], numeric: string): string[] {
+  const re = new RegExp(`^(?:@\\S+ )?\\S+ BX P ${reEscape(numeric)} `);
+  return lines.filter(l => re.test(l));
+}
+
+/** Wait until `c` answers a PING (it is connected and registered). */
+async function answers(c: RawSocketClient, token: string): Promise<boolean> {
+  c.send(`PING :${token}`);
+  try {
+    await c.waitForParsedLine(
+      m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === token, 8000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Poll BOUNCER INFO on `c` until its session reports `live` connections (~10 s); the last count. */
+async function waitLive(c: RawSocketClient, live: number): Promise<number> {
+  let n = 0;
+  for (let i = 0; i < 20 && n !== live; i++) {
+    n = (await bouncerInfo(c))?.live ?? 0;
+    if (n !== live) await sleep(500);
+  }
+  return n;
+}
+
+describe('bouncer: a split-merge of two primaries with different nicks', () => {
+  const clients: RawSocketClient[] = [];
+  const bouncers: RawSocketClient[] = [];
+  const pool: string[] = [];
+  /** Nicks a held ghost of the case may still hold, per server, KILLed in cleanup. */
+  const ghosts: { on: 'hub' | 'leaf'; nick: string }[] = [];
+  /** The case's account, reset on both servers in cleanup. */
+  const accounts: { account: string; password: string }[] = [];
+  let hub2WasLinked = false;
+
+  afterEach(async () => {
+    for (const c of bouncers) {
+      try { await bouncerDisableHold(c); } catch { /* gone */ }
+    }
+    for (const c of bouncers) {
+      try { c.send('QUIT'); } catch { /* gone */ }
+      try { c.close(); } catch { /* closed */ }
+    }
+    await restoreLinks([LEAF_NAME, SLOT_NAME]);
+    if (ghosts.length > 0) {
+      await sleep(1000);
+      let hubOp: RawSocketClient | null = null;
+      let leafOp: RawSocketClient | null = null;
+      try { hubOp = await ircOper(); } catch { /* hub down */ }
+      try {
+        const { host, port } = leafAddress();
+        leafOp = (await createLeafOperClient(host, port)) as unknown as RawSocketClient;
+      } catch { /* leaf down */ }
+      for (const g of ghosts) {
+        const op = g.on === 'hub' ? hubOp : leafOp;
+        try { op?.send(`KILL ${g.nick} :split-merge cleanup`); } catch { /* gone */ }
+      }
+      await sleep(1500);
+      for (const op of [hubOp, leafOp]) {
+        try { op?.send('QUIT'); op?.close(); } catch { /* gone */ }
+      }
+    }
+    // Leave the pool account with no session on either server.
+    for (const a of accounts) {
+      for (const where of [PRIMARY_SERVER, leafAddress()]) {
+        try {
+          const r = await createSaslBouncerClient(a.account, a.password,
+            { host: where.host, port: where.port, nick: uniqueNick('smc') });
+          await bouncerDisableHold(r.client);
+          const left = (await bouncerInfo(r.client))?.sessionId;
+          if (left) {
+            r.client.send(`BOUNCER RESET ${left}`);
+            await sleep(1000);
+          }
+          try { r.client.send('QUIT'); } catch { /* reset closed it */ }
+          r.client.close();
+          await sleep(500);
+        } catch { /* best effort */ }
+      }
+    }
+    accounts.length = 0;
+    for (const c of clients) {
+      try { c.send('QUIT'); } catch { /* gone */ }
+      try { c.close(); } catch { /* closed */ }
+    }
+    bouncers.length = 0;
+    clients.length = 0;
+    ghosts.length = 0;
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+    await restoreLinks(hub2WasLinked ? [LEAF_NAME, SLOT_NAME, HUB2_NAME] : [LEAF_NAME, SLOT_NAME]);
+    hub2WasLinked = false;
+  }, 150_000);
+
+  /** Skip unless the prod graph (hub + leaf + slot) is up; a pool account. */
+  async function prodGraph(ctx: { skip: () => void }): Promise<{ account: string; password: string }> {
+    if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+      console.warn('SKIPPED: needs the prod graph -- the slot (6671) or the leaf is not reachable');
+      ctx.skip();
+    }
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    accounts.push({ account: acc.account, password: acc.password });
+    return { account: acc.account, password: acc.password };
+  }
+
+  it('two live primaries of one account with different nicks merge after a split', async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const A = uniqueNick('da');
+    const B = uniqueNick('db');
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+
+    // P1 on the hub (hold on, nick A).
+    const r1 = await createSaslBouncerClient(account, password, { nick: A });
+    const p1 = r1.client;
+    bouncers.push(p1);
+    expect(r1.nick, 'P1 registered as A on the hub').toBe(A);
+    expect(await bouncerEnableHold(p1)).toBe(true);
+    const sessHub = (await bouncerInfo(p1))?.sessionId ?? '';
+    expect(sessHub, "the hub session's id").not.toBe('');
+    const p1Num = (await check(hubOper, A)).primary?.numeric ?? '';
+    expect(p1Num, "P1's numeric").toMatch(NUMERIC);
+    ghosts.push({ on: 'hub', nick: A }, { on: 'leaf', nick: B });
+
+    // A split: P2 on the leaf (hold on, nick B) gets a session of its own.
+    let p2!: RawSocketClient;
+    let p2Num = '';
+    let sessLeaf = '';
+    let m1 = 0;
+    let m2 = 0;
+    let sinceIso = '';
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      await sleep(1500);   // P2's nick is the newer (lastnick has 1 s resolution)
+      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: B });
+      p2 = r2.client;
+      bouncers.push(p2);
+      expect(r2.nick, 'P2 registered as B on the leaf').toBe(B);
+      expect(await bouncerEnableHold(p2)).toBe(true);
+      const info2 = await bouncerInfo(p2);
+      expect(info2?.state, 'P2 has a live session on the leaf').toBe('active');
+      sessLeaf = info2?.sessionId ?? '';
+      expect(sessLeaf, 'the leaf made a session of its own').not.toBe(sessHub);
+      p2Num = (await check(leafOper, B)).primary?.numeric ?? '';
+      expect(p2Num, "P2 is the leaf session's primary").toMatch(NUMERIC);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      m1 = p1.allParsedLines.length;
+      m2 = p2.allParsedLines.length;
+      sinceIso = new Date().toISOString();
+    });
+    await sleep(5000);
+
+    // One session, under the older id; the newer connection (P2) is the
+    // older one's alias and carries its nick, told by the nick it had.
+    expect((await bouncerInfo(p2))?.sessionId, 'one session').toBe((await bouncerInfo(p1))?.sessionId);
+    expect((await bouncerInfo(p1))?.sessionId, 'under the id BS C keeps (the lower)')
+      .toBe([sessHub, sessLeaf].sort()[0]);
+    expect(lastNick(p2).toLowerCase(), 'the newer took the older nick').toBe(A.toLowerCase());
+    const told = p2.allParsedLines.slice(m2).filter(m => m.command === 'NICK');
+    expect(told.map(m => m.raw), 'P2 was told of one rename').toHaveLength(1);
+    expect(told[0]?.raw ?? '', 'by the nick it had').toMatch(new RegExp(`^(?:@\\S+ )?:${reEscape(B)}!`, 'i'));
+    expect(await waitLive(p1, 2), 'two live devices').toBe(2);
+    expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
+    expect(closedOrKilled(p2, m2), 'P2 is not closed').toEqual([]);
+    expect(await answers(p1, 'dn-p1'), 'P1 answers').toBe(true);
+    expect(await answers(p2, 'dn-p2'), 'P2 answers').toBe(true);
+
+    // Both servers: P1 in the primary slot, P2 its alias.
+    for (const [name, op] of [['hub', hubOper], ['leaf', leafOper]] as const) {
+      const st = await check(op, A);
+      expect(st.primary?.numeric, `the ${name}'s A is P1`).toBe(p1Num);
+      expect(sessionSlot(st), `the ${name}'s record has P1 in its primary slot`).toBe(p1Num);
+      expect(st.aliases.find(al => al.numeric === p2Num)?.primaryNumeric, `the ${name} files P2 as P1's alias`)
+        .toBe(p1Num);
+    }
+
+    // The slot and X3: the converted face left as one Q (never a silent BX
+    // P); the survivor's face is unchanged. Nobody was KILLed.
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    expect(quitsOf(slotLines, p2Num), "the slot heard P2's face leave with one Q").toHaveLength(1);
+    expect(bxpFrom(slotLines, p2Num), 'no BX P for the converted face reached the slot').toEqual([]);
+    expect(killsOf(slotLines, [p1Num, p2Num]), 'no KILL reached the slot').toEqual([]);
+    expect(await whoisServer(slotObs, B), 'slot dropped the converted face').toBeNull();
+    expect(await whoisServer(slotObs, A), 'the slot places A on the hub').toBe(HUB_NAME);
+    const o3 = await createOperClient();
+    clients.push(o3 as unknown as RawSocketClient);
+    expect(await x3Numnick(o3, B), 'X3 dropped it').toBeNull();
+    expect(await x3Numnick(o3, A), "X3 holds P1's numeric for A").toBe(p1Num);
+  }, 240_000);
+
+  it("the side whose session id wins holds the newer primary: it finds the other's primary under the id the other had, and merges into it", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const A = uniqueNick('dc');
+    const B = uniqueNick('de');
+    const N2 = uniqueNick('dn');   // the nick the winner's primary takes during the split
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+
+    // P1 on the hub (hold on, nick A).
+    const r1 = await createSaslBouncerClient(account, password, { nick: A });
+    const p1 = r1.client;
+    bouncers.push(p1);
+    expect(await bouncerEnableHold(p1)).toBe(true);
+    const sessHub = (await bouncerInfo(p1))?.sessionId ?? '';
+    expect(sessHub, "the hub session's id").not.toBe('');
+    const p1Num = (await check(hubOper, A)).primary?.numeric ?? '';
+    expect(p1Num, "P1's numeric").toMatch(NUMERIC);
+    ghosts.push({ on: 'hub', nick: A }, { on: 'hub', nick: N2 }, { on: 'leaf', nick: B }, { on: 'leaf', nick: N2 });
+
+    // A split: P2 on the leaf (hold on, nick B), its own session.  BS C
+    // will keep the lower of the two ids; that side's primary then takes
+    // another nick, so it is the newer one and the side that keeps its id
+    // is the one that must find the other's primary and merge into it --
+    // under the id the other's N carried, before the other renamed.
+    let p2!: RawSocketClient;
+    let p2Num = '';
+    let sessLeaf = '';
+    let hubWins = false;
+    let m1 = 0;
+    let m2 = 0;
+    let sinceIso = '';
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: B });
+      p2 = r2.client;
+      bouncers.push(p2);
+      expect(r2.nick, 'P2 registered as B on the leaf').toBe(B);
+      expect(await bouncerEnableHold(p2)).toBe(true);
+      sessLeaf = (await bouncerInfo(p2))?.sessionId ?? '';
+      expect(sessLeaf, 'the leaf made a session of its own').not.toBe(sessHub);
+      p2Num = (await check(leafOper, B)).primary?.numeric ?? '';
+      expect(p2Num, "P2 is the leaf session's primary").toMatch(NUMERIC);
+      hubWins = sessHub < sessLeaf;
+      await sleep(1500);   // lastnick has 1 s resolution
+      const winner = hubWins ? p1 : p2;
+      winner.send(`NICK ${N2}`);
+      await winner.waitForLine(new RegExp(` NICK :?${reEscape(N2)}`, 'i'), 8000);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      m1 = p1.allParsedLines.length;
+      m2 = p2.allParsedLines.length;
+      sinceIso = new Date().toISOString();
+    });
+    await sleep(5000);
+    console.log(`[different-nick merge] the ${hubWins ? 'hub' : 'leaf'}'s id wins; its primary is the newer`);
+
+    // The winner's primary (the newer) becomes the other's alias and takes
+    // its nick, told by the nick it had; one session under the winning id.
+    const newer = hubWins ? p1 : p2;
+    const older = hubWins ? p2 : p1;
+    const mNewer = hubWins ? m1 : m2;
+    const newerNum = hubWins ? p1Num : p2Num;
+    const olderNum = hubWins ? p2Num : p1Num;
+    const olderNick = hubWins ? B : A;
+    const olderHome = hubWins ? LEAF_NAME : HUB_NAME;
+    expect(lastNick(newer).toLowerCase(), 'the newer took the older nick').toBe(olderNick.toLowerCase());
+    const told = newer.allParsedLines.slice(mNewer).filter(m => m.command === 'NICK');
+    expect(told.map(m => m.raw), 'the newer was told of one rename').toHaveLength(1);
+    expect(told[0]?.raw ?? '', 'by the nick it had').toMatch(new RegExp(`^(?:@\\S+ )?:${reEscape(N2)}!`, 'i'));
+    expect((await bouncerInfo(p1))?.sessionId, 'one session').toBe((await bouncerInfo(p2))?.sessionId);
+    expect((await bouncerInfo(p1))?.sessionId, 'under the id BS C keeps (the lower)')
+      .toBe(hubWins ? sessHub : sessLeaf);
+    expect(await waitLive(older, 2), 'two live devices').toBe(2);
+    expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
+    expect(closedOrKilled(p2, m2), 'P2 is not closed').toEqual([]);
+    expect(await answers(p1, 'dn2-p1'), 'P1 answers').toBe(true);
+    expect(await answers(p2, 'dn2-p2'), 'P2 answers').toBe(true);
+
+    for (const [name, op] of [['hub', hubOper], ['leaf', leafOper]] as const) {
+      const st = await check(op, olderNick);
+      expect(st.primary?.numeric, `the ${name}'s ${olderNick} is the older primary`).toBe(olderNum);
+      expect(sessionSlot(st), `the ${name}'s record has it in its primary slot`).toBe(olderNum);
+      expect(st.aliases.find(al => al.numeric === newerNum)?.primaryNumeric,
+        `the ${name} files the newer as its alias`).toBe(olderNum);
+    }
+
+    // The slot and X3: the newer one's face left as one Q; the older one's
+    // is unchanged.  Nobody was KILLed.
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    expect(quitsOf(slotLines, newerNum), "the slot heard the newer face leave with one Q").toHaveLength(1);
+    expect(bxpFrom(slotLines, newerNum), 'no BX P for the converted face reached the slot').toEqual([]);
+    expect(killsOf(slotLines, [p1Num, p2Num]), 'no KILL reached the slot').toEqual([]);
+    expect(await whoisServer(slotObs, N2), 'slot dropped the converted face').toBeNull();
+    expect(await whoisServer(slotObs, olderNick), `the slot places ${olderNick} on its server`).toBe(olderHome);
+    const o3 = await createOperClient();
+    clients.push(o3 as unknown as RawSocketClient);
+    expect(await x3Numnick(o3, N2), 'X3 dropped it').toBeNull();
+    expect(await x3Numnick(o3, olderNick), "X3 holds the older primary's numeric").toBe(olderNum);
+  }, 240_000);
+});

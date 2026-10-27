@@ -60,7 +60,9 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * made a record's primary by it. And one session left live on both sides
  * under two nicks (the alias the split promoted took another nick) merges
  * at the relink: the newer connection becomes the older one's alias
- * again, and its own socket is told of the rename by the nick it had.
+ * again, and its own socket is told of the rename by the nick it had. Its
+ * face leaves the slot with one QUIT, so X3 drops it too; the older face
+ * stays on both.
  *
  * The bed's multi profile also links hub2 (an older third fork server)
  * to the hub; the prod graph has two fork servers, so each case takes
@@ -583,6 +585,7 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     let aNum = '';
     let mP = 0;
     let mA = 0;
+    let sinceIso = '';
     await acrossASplit(hubOper, LEAF_NAME, async () => {
       let where: string | null = null;
       for (let i = 0; i < 10 && where !== LEAF_NAME; i++) {
@@ -599,6 +602,7 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
       if (hub2WasLinked) await dropHub2(hubOper);
       mP = p.allParsedLines.length;
       mA = a.allParsedLines.length;
+      sinceIso = new Date().toISOString();
     });
     await sleep(5000);
 
@@ -627,7 +631,22 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     const info = await bouncerInfo(a);
     expect(info?.sessionId, 'one session').toBe(sess);
     expect(info?.live, 'two live devices').toBe(2);
-    // The legacy side of the converted face is not asserted here (W3 Task 8b).
-    console.log(`[renamed-merge] slot WHOIS ${Y}: ${await whoisServer(slotObs, Y)}; ${X}: ${await whoisServer(slotObs, X)}`);
+
+    // The legacy side: the slot learned Y at the relink (the hub relays the
+    // leaf's N), and the face the merge converts leaves it with one QUIT --
+    // never a BX P naming two numerics it knows, which it would apply by
+    // dropping Y silently while X3 kept a phantom of it. X is unchanged on
+    // the slot and in X3. Nobody was KILLed.
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    expect(quitsOf(slotLines, aNum), 'the slot heard Y leave with exactly one Q').toHaveLength(1);
+    expect(slotLines.filter(l => new RegExp(`^(?:@\\S+ )?\\S+ BX P ${reEscape(aNum)} `).test(l)),
+      'not a silent BX P exit').toEqual([]);
+    expect(killsOf(slotLines, [pNum, aNum]), 'no KILL reached the slot').toEqual([]);
+    expect(await whoisServer(slotObs, Y), 'the slot has no Y').toBeNull();
+    expect(await whoisServer(slotObs, X), 'the slot places X on the hub').toBe(HUB_NAME);
+    const o3 = await createOperClient();
+    clients.push(o3 as unknown as RawSocketClient);
+    expect(await x3Numnick(o3, Y), "X3's numnick for Y").toBeNull();
+    expect(await x3Numnick(o3, X), "X3 holds P's numeric for X").toBe(pNum);
   }, 300_000);
 });

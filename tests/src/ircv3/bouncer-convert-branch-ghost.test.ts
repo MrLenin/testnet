@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeAll } from 'vitest';
 import { createConnection } from 'node:net';
+import { spawnSync } from 'node:child_process';
 import {
   RawSocketClient,
   uniqueNick,
@@ -8,37 +9,30 @@ import {
   createSaslBouncerClient,
   bouncerEnableHold,
   bouncerDisableHold,
-  createOperClient,
-  IRC_OPER,
 } from '../helpers/index.js';
 
 /**
- * BX C convert-in-place canary coverage.
+ * BX C convert-in-place coverage for the everyday flows.
  *
- * `bounce_alias_create` in nefarious/ircd/bouncer_session.c has a
- * convert-in-place branch (after `if (alias) { if (IsBouncerAlias)
- * goto forward; ...convert-in-place...}`) that converts an
- * already-introduced non-alias client into an alias.  Per the comment
- * block at that site (and the s_serv.c:358 burst filter
- * `IsUser(acptr) && !IsBouncerAlias(acptr)`), this branch should
- * effectively never fire in normal operation — the burst filter
- * structurally prevents the prerequisite (an N for a numeric that
- * later gets a BX C).
+ * `bounce_alias_create` in nefarious/ircd/bouncer_session.c converts an
+ * already-introduced (N) client into an alias when a BX C names it.  It is
+ * how a merge reaches the other server: two live primaries of one session
+ * met after a split, and the newer one, demoted on its own server, is
+ * announced there as an alias of the older (the face leaves legacy links
+ * with a QUIT).  The everyday flows below never introduce a client by N
+ * that a BX C later names, so none of them may reach it.
  *
- * The site emits an SNO_NETWORK snotice every time it does fire:
- *   "BX C convert-in-place fired: alias_numeric=… old_nick=… …"
- *
- * This test exercises a suite of common bouncer flows on a 2-server
- * topology while watching the opmask for that snotice.  The canary
- * MUST stay quiet — if it fires, the wire path that converted is a
- * candidate for the client-side ghost described in the comment block.
+ * The site writes a debug line each time it runs:
+ *   "BX C: converting existing client <numeric> (<nick>) to alias of <nick>"
+ * Every bed ircd runs with debug output on its container log, so each
+ * scenario reads both fork servers' logs (docker logs --since the
+ * scenario's start) and fails if the line appears.
  *
  * Requires the linked profile.  Skips when leaf is unreachable.
  */
-describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
+describe('Bouncer BX C convert-in-place: never reached by the everyday flows', () => {
   const clients: RawSocketClient[] = [];
   const poolAccounts: string[] = [];
-  let opers: RawSocketClient[] = [];
 
   let leafHost: string;
   let leafPort: number;
@@ -70,45 +64,37 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       try { client.close(); } catch { /* ignore */ }
     }
     clients.length = 0;
-    for (const oper of opers) {
-      try { oper.close(); } catch { /* ignore */ }
-    }
-    opers = [];
     for (const account of poolAccounts) {
       releaseTestAccount(account);
     }
     poolAccounts.length = 0;
   });
 
-  const CANARY_PATTERN = /BX C convert-in-place fired/;
+  const CONVERT_PATTERN = /BX C: converting existing client/;
+  const CONTAINERS = ['nefarious', 'nefarious2'] as const;
 
-  /** Subscribe an oper to SNO_NETWORK (mask 0x400 = 1024). */
-  async function subscribeNetwork(oper: RawSocketClient, nick: string): Promise<void> {
-    // `MODE <nick> +s <mask>` sets the snomask.  After /OPER, default
-    // snomask already includes SNO_NETWORK (SNO_DEFAULT in client.h),
-    // but be explicit to immunize against config drift.
-    oper.send(`MODE ${nick} +s 1024`);
-    await new Promise(r => setTimeout(r, 200));
-    oper.clearRawBuffer();
+  /** The lines matching `re` that `container` logged since `sinceIso`. */
+  function logLines(container: string, sinceIso: string, re: RegExp): string[] {
+    const r = spawnSync('docker', ['logs', '--since', sinceIso, container],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return `${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').filter(l => re.test(l));
   }
 
-  /** Inspect every collected line on every witness; fail loudly if canary fires. */
-  function assertNoCanaryFired(scenario: string, witnesses: RawSocketClient[]) {
+  /** The convert-in-place debug lines `container` logged since `sinceIso`. */
+  function convertLines(container: string, sinceIso: string): string[] {
+    return logLines(container, sinceIso, CONVERT_PATTERN);
+  }
+
+  /** Fail if either fork server converted a client in place since `sinceIso`. */
+  function assertNoConvert(scenario: string, sinceIso: string) {
     const hits: string[] = [];
-    for (const w of witnesses) {
-      const lines = (w as any).getUnconsumedLines?.() ?? [];
-      for (const l of lines as string[]) {
-        if (CANARY_PATTERN.test(l)) hits.push(l);
-      }
-      // Drop scenario's lines so the next scenario starts clean.
-      (w as any).clearRawBuffer?.();
+    for (const c of CONTAINERS) {
+      for (const l of convertLines(c, sinceIso)) hits.push(`${c}: ${l}`);
     }
     if (hits.length > 0) {
       throw new Error(
-        `Canary fired during scenario "${scenario}". ` +
-        `BX C convert-in-place is reachable through this wire path — ` +
-        `investigate trigger + apply mitigation in bounce_alias_create. ` +
-        `Hits:\n${hits.join('\n')}`,
+        `Convert-in-place ran during scenario "${scenario}": an everyday flow ` +
+        `introduced by N a client a BX C then named.  Hits:\n${hits.join('\n')}`,
       );
     }
   }
@@ -122,48 +108,23 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       return;
     }
 
-    // Two witness opers — one on each server.  The canary lives in
-    // bounce_alias_create which runs on the receive side of BX C, so
-    // depending on which server emitted the BX C, the canary will fire
-    // on the OTHER server.  We need an opmask listener on both.
-    const witnessPrimaryNick = uniqueNick('cwp');
-    const witnessPrimary = await createOperClient(witnessPrimaryNick);
-    opers.push(witnessPrimary);
-    await subscribeNetwork(witnessPrimary, witnessPrimaryNick);
-
-    // Leaf-side witness — connect raw + oper up.  createOperClient is
-    // hardwired to PRIMARY_SERVER, so for the leaf we hand-roll a raw
-    // socket and rely on /OPER with the same shared O:line credentials.
-    const witnessLeaf = new RawSocketClient();
-    await witnessLeaf.connect(leafHost, leafPort);
-    await witnessLeaf.capLs();
-    witnessLeaf.capEnd();
-    const witnessLeafNick = uniqueNick('cwl');
-    witnessLeaf.register(witnessLeafNick);
-    await witnessLeaf.waitForLine(/001/, 8000);
-    await new Promise(r => setTimeout(r, 500));
-    witnessLeaf.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
-    try { await witnessLeaf.waitForLine(/381/, 5000); }
-    catch { /* keep going — non-opered witness still parses notices it does see */ }
-    witnessLeaf.send(`MODE ${witnessLeafNick} +s 1024`);
-    await new Promise(r => setTimeout(r, 200));
-    witnessLeaf.clearRawBuffer();
-    opers.push(witnessLeaf);
-
-    const witnesses = [witnessPrimary, witnessLeaf];
+    // The debug log is read per scenario from its own start (one second
+    // back: docker's --since is at second resolution).
+    const since = (): string => new Date(Date.now() - 1000).toISOString();
 
     // ---- Scenario A: single-server local primary attach ----------------
     // Plain SASL'd bouncer client on testnet.  bounce_setup_local_alias
     // sees no existing primary → becomes primary itself.  No BX C
     // emitted; convert-branch unreachable.  Sanity probe.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cba');
       const c = await createSaslBouncerClient(acct.account, acct.password, { nick });
       clients.push(c.client);
       await new Promise(r => setTimeout(r, 800));
-      assertNoCanaryFired('A: single-server local primary attach', witnesses);
+      assertNoConvert('A: single-server local primary attach', sinceIso);
       try { await bouncerDisableHold(c.client); } catch { /* ignore */ }
       c.client.close();
       clients.splice(clients.indexOf(c.client), 1);
@@ -175,6 +136,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
     // reconnects on same server — bounce_revive picks up the held ghost.
     // No BX C emitted; convert-branch unreachable.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cbb');
@@ -187,7 +149,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       const c2 = await createSaslBouncerClient(acct.account, acct.password, { nick });
       clients.push(c2.client);
       await new Promise(r => setTimeout(r, 800));
-      assertNoCanaryFired('B: hold + reconnect revive', witnesses);
+      assertNoConvert('B: hold + reconnect revive', sinceIso);
       try { await bouncerDisableHold(c2.client); } catch { /* ignore */ }
       c2.client.close();
       clients.splice(clients.indexOf(c2.client), 1);
@@ -199,6 +161,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
     // testnet's bounce_alias_create runs.  If burst raced ahead of BS A
     // and N'd the alias before BX C arrived, convert-in-place fires.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cbc');
@@ -210,7 +173,11 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       });
       clients.push(alias.client);
       await new Promise(r => setTimeout(r, 1500));
-      assertNoCanaryFired('C: cross-server alias attach', witnesses);
+      // Not vacuous: the hub's debug log is read, and it shows the BX C
+      // this scenario sent through bounce_alias_create.
+      expect(logLines('nefarious', sinceIso, /BX C: processing alias=/).length,
+        "the hub's debug log shows the leaf alias's BX C").toBeGreaterThan(0);
+      assertNoConvert('C: cross-server alias attach', sinceIso);
       try { await bouncerDisableHold(primary.client); } catch { /* ignore */ }
       alias.client.close();
       primary.client.close();
@@ -226,6 +193,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
     // leaf.  Leaf's bounce_alias_create receives BX C for a numeric leaf
     // has never N'd → convert-branch unreachable.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cbd');
@@ -237,7 +205,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       const testnetAlias = await createSaslBouncerClient(acct.account, acct.password, { nick });
       clients.push(testnetAlias.client);
       await new Promise(r => setTimeout(r, 1500));
-      assertNoCanaryFired('D: leaf-first attach', witnesses);
+      assertNoConvert('D: leaf-first attach', sinceIso);
       try { await bouncerDisableHold(leafPrimary.client); } catch { /* ignore */ }
       testnetAlias.client.close();
       leafPrimary.client.close();
@@ -253,6 +221,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
     // but the flow churns through bounce_promote_alias paths that have
     // historically had collisions with BX C re-emission.  Cover it.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cbe');
@@ -264,11 +233,11 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
       });
       clients.push(alias.client);
       await new Promise(r => setTimeout(r, 1500));
-      primary.client.send('QUIT :primary leaving for canary test');
+      primary.client.send('QUIT :primary leaving for the convert-in-place check');
       primary.client.close();
       clients.splice(clients.indexOf(primary.client), 1);
       await new Promise(r => setTimeout(r, 2500));
-      assertNoCanaryFired('E: primary clean QUIT → cross-server promote', witnesses);
+      assertNoConvert('E: primary clean QUIT → cross-server promote', sinceIso);
       try { await bouncerDisableHold(alias.client); } catch { /* ignore */ }
       alias.client.close();
       clients.splice(clients.indexOf(alias.client), 1);
@@ -281,6 +250,7 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
     // BX-ordering race that could leave a stale N visible to the alias's
     // home server when its own BX C echoes back.
     {
+      const sinceIso = since();
       const acct = await getTestAccount();
       poolAccounts.push(acct.account);
       const nick = uniqueNick('cbf');
@@ -297,37 +267,11 @@ describe('Bouncer BX C convert-in-place canary (SNO_NETWORK)', () => {
         clients.splice(clients.indexOf(alias.client), 1);
         await new Promise(r => setTimeout(r, 600));
       }
-      assertNoCanaryFired('F: rapid alias churn (BX C/BX X cycles)', witnesses);
+      assertNoConvert('F: rapid alias churn (BX C/BX X cycles)', sinceIso);
       try { await bouncerDisableHold(primary.client); } catch { /* ignore */ }
       primary.client.close();
       clients.splice(clients.indexOf(primary.client), 1);
       await new Promise(r => setTimeout(r, 500));
     }
-
-    // Final sweep — concatenate everything observed and pretty-print
-    // the line count from each witness so we can eyeball that the
-    // witnesses were actually receiving snotice traffic during the
-    // suite (otherwise a quiet pass could be a witness mis-subscribe).
-    const summary = witnesses.map((w, i) => {
-      const lines = ((w as any).allLines ?? []) as string[];
-      const noticeCount = lines.filter(l => / NOTICE /.test(l)).length;
-      return `  witness[${i}]: total=${lines.length} notices=${noticeCount}`;
-    }).join('\n');
-    console.log(`Canary suite quiet across all scenarios. Witness traffic:\n${summary}`);
-    // Sanity: at least one witness should have observed *some* snotice
-    // (net.junction, etc.).  If both were silent the test is hollow —
-    // emit a warning rather than fail (the witness might be opered but
-    // the link could have already settled before subscription).
-    const anyNotice = witnesses.some(w => {
-      const lines = ((w as any).allLines ?? []) as string[];
-      return lines.some(l => / NOTICE /.test(l));
-    });
-    if (!anyNotice) {
-      console.warn(
-        'No NOTICE traffic observed on either witness — possible witness ' +
-        'subscription gap.  Inspect MODE +s handling.',
-      );
-    }
-    expect(true).toBe(true);
   }, 60_000);
 });

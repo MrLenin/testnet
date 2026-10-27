@@ -483,7 +483,7 @@ describe('bouncer: only the server holding a session ends it', () => {
   }, 300_000);
 
   it('one session held on both servers under two nicks: when one copy goes live the other yields to it', async (ctx) => {
-    const { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost, xDrop } =
+    const { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost } =
       await bothHeld(ctx, 'rv');
     const { host: leafHost, port: leafPort } = leafAddress();
 
@@ -508,6 +508,8 @@ describe('bouncer: only the server holding a session ends it', () => {
     const slotLines = await waitParsedServerLines(SLOT.container, sinceIso,
       ls => quitsOf(ls, hubGhost).length > 0, 10_000);
     expect(quitsOf(slotLines, hubGhost), 'the slot heard one Q from X').toHaveLength(1);
+    // The yield's BX X toward the leaf is the only signal the leaf gets.
+    expect(await whoisServer(leafOper, X), 'the leaf has no X').toBeNull();
     expect(await whoisServer(hubOper, X), 'the hub has no X').toBeNull();
     expect(await whoisServer(slotObs, X), 'the slot has no X').toBeNull();
     const hubY = await check(hubOper, Y);
@@ -537,14 +539,15 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(await waitSessionState(hubOper, Y, /HOLDING/), "the hub's record follows: held").toMatch(/HOLDING/);
     expect(sessionSlot(await check(hubOper, Y)), "with the leaf's ghost in its slot").toBe(leafGhost);
 
-    // Past the hold X's ghost had: nothing of the hub's runs out under
-    // another server's primary.
-    const waitMs = xDrop + 75_000 - Date.now();
-    if (waitMs > 0) await sleep(waitMs);
-    expect(keepLines('nefarious', sess), 'no hold-expiry KEEP on the hub').toEqual([]);
+    // Nothing of the hub's runs out under another server's primary: the
+    // hub runs no hold timer for the leaf's held copy (CHECK prints a
+    // "Hold expires::" line only while one runs), and its log has no
+    // hold-expiry KEEP for the session.
     const hubAfter = await check(hubOper, Y);
     expect(hubAfter.rawLines.find(l => /Session state::/.test(l)) ?? '', "the hub's record still follows").toMatch(/HOLDING/);
+    expect(hubAfter.rawLines.filter(l => /Hold expires::/.test(l)), 'the hub runs no hold timer for it').toEqual([]);
     expect(sessionSlot(hubAfter), "with the leaf's ghost in its slot").toBe(leafGhost);
+    expect(keepLines('nefarious', sess), 'no hold-expiry KEEP on the hub').toEqual([]);
     expect(await whoisServer(slotObs, Y), 'the slot places Y on the leaf').toBe(LEAF_NAME);
   }, 300_000);
 });
