@@ -102,10 +102,16 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  *    another server, attaches and is promoted by the BX C session move;
  *  - a restart restores held ghosts with no devices; a split prunes the
  *    devices behind the departing server.
- * And every fork server of the network runs this rule (W3 ships as one
- * push; a pre-W3 peer announces no hold mark). So the cases cannot be
- * re-derived on another route, and are kept, skipped, for their reasons
- * (each case says what it needed). The burst code they covered still runs
+ * The state is made on the session's holder, from the holder's own
+ * disconnect, and every subject retired here is holder-side code: a peer
+ * on another version (prod F2 is not deployed in lockstep with F1) does
+ * not bring it back. The first three cases cannot be re-derived on
+ * another route. The last one can: a pair kept apart still forms from
+ * two logins on the hub and the leaf within one round trip (accepted,
+ * user 2026-10-27), and injected link latency (netem) makes that
+ * reproducible; its re-announce also reaches the BX C re-file receiver.
+ * W3 Task 12 owns that harness. All four are kept, skipped, for their
+ * reasons (each case says what it needed). The burst code they covered still runs
  * for a HOLDING session's aliases within that tick, and skips another
  * copy's devices (session_alias_is_own); the re-file and the re-announce
  * keep their CMocka (bouncer_wire_cmocka known_alias_*,
@@ -771,7 +777,9 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   // P1 dropped with A2 live). Now P1's drop hands the session to A2, and at
   // the relink the two live sessions converge on one id. Two sessions are
   // still kept apart when both are made outside a burst within one round
-  // trip (accepted, user 2026-10-27), which the bed cannot time. One made
+  // trip (accepted, user 2026-10-27): reachable in prod, and re-derivable
+  // with injected link latency (netem), which W3 Task 12 owns -- without
+  // it the bed cannot time the two logins. One made
   // outside a burst while the other was live (a +b login) is kept apart
   // only by the server that had the other first, and the peer it then
   // re-announces to already mirrors its session: nothing new is filed.

@@ -50,12 +50,14 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * slot, X3 behind it) hangs off the hub. A user's session has its primary
  * on the hub and a second device attached as its alias, on the hub or on
  * the leaf. Every way the primary goes -- a QUIT, a socket that died (EOF,
- * a read error, a sendQ overflow) or a WebSocket close -- goes through one
+ * a read error, a sendQ overflow), a ping timeout or a WebSocket close --
+ * goes through one
  * rule (bounce_promote_or_hold):
  *  - a live device on the same server takes over at once (BX P); the old
  *    primary's channels are left silently, so nobody sees a QUIT;
- *  - else one on another server takes over at the next tick, after a hold
- *    that lets a line already on its way (that device's own exit) land;
+ *  - else one on another server takes over at the next tick, after a
+ *    hold (a BX X for it that the server has already read is seen first;
+ *    one still on the wire can cross the BX P -- narrowed, not closed);
  *  - only with no device does the hold preference decide: hold, or exit.
  *
  * Before the fix a dead socket (EOF, sendQ overflow) held the session even
@@ -64,8 +66,14 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * with hold off a QUIT exited the primary and left its device in the
  * session without a primary (an alias no WHOIS or channel saw).
  *
+ * A hold keeps the comment the exit would have used ("Quit: <text>" after
+ * the channel rules), never the raw QUIT text: a hold that ends with
+ * nothing to take over leaves with it.
+ *
  * The sendQ overflow is acted on at check_pings' next sweep (the class
  * ping interval, 90 s on the bed), so those cases wait up to two minutes.
+ * The ping-timeout case waits out two ping intervals and runs only with
+ * RUN_PING_TIMEOUT_TESTS=1.
  * The hold preference is turned off per session (BOUNCER SET SESSION <id>
  * HOLD off): turning the account's hold off ends the session at once.
  *
@@ -75,6 +83,9 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * reconnects on its own every 30 s, so its container is stopped while this
  * file runs (started again at the end).
  */
+
+/** The ping-timeout case waits out two ping intervals (~3-4 min): opt in. */
+const RUN_PING_TIMEOUT = process.env.RUN_PING_TIMEOUT_TESTS === '1';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const STALL = path.resolve(HERE, '../helpers/stall_reader.py');
@@ -180,6 +191,16 @@ async function heardFrom(from: RawSocketClient, obs: RawSocketClient, chan: stri
   } catch {
     return null;
   }
+}
+
+/** The lines of the hub's user log (ircd-user.log) that contain every one of `parts`. */
+function hubUserLog(parts: string[]): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', 'nefarious', 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => parts.every(p => l.includes(p)));
 }
 
 /** Send `BOUNCER <args>` from `c`; the NOTE/FAIL it got. */
@@ -621,6 +642,70 @@ describe('bouncer: a dead socket promotes like a clean QUIT; a QUIT promotes wit
     expect((await tryCheck(leafOp, X))?.primary?.numeric, "the leaf's X is C").toBe(cNum);
     await noDrift(hubOp, leafOp, 'after the promote');
   }, 240_000);
+
+  it('a held QUIT keeps the comment the QUIT would have left with, never its raw text', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const { hubOp, leafOp } = await opers();
+    const X = uniqueNick('dk');
+
+    // P on the hub, hold on, no other device: its QUIT holds the session.
+    // The hold keeps the QUIT's reason; a hold that ends with nothing to
+    // take over (hold off, the device elsewhere gone before the next tick)
+    // leaves with it, so it must be the comment the QUIT would have used
+    // ("Quit: ..."), not text the user chose to look like a KILL.
+    const rp = await createSaslBouncerClient(account, password, { nick: X });
+    const p = rp.client;
+    bouncers.push(p);
+    expect(rp.nick, 'P registered as X').toBe(X);
+    expect(await bouncerEnableHold(p)).toBe(true);
+    p.send('QUIT :Killed (x)');
+    bouncers.splice(bouncers.indexOf(p), 1);
+
+    let st: CheckBouncerState | null = null;
+    for (let i = 0; i < 10 && !/HOLDING/.test(stateOf(st)); i++) {
+      await sleep(500);
+      st = await tryCheck(hubOp, X);
+    }
+    expect(stateOf(st), 'the QUIT holds the session').toMatch(/HOLDING/);
+    const last = /Last disconnect::\s*(.*)$/.exec(st?.rawLines.find(l => /Last disconnect::/.test(l)) ?? '')?.[1]?.trim();
+    expect(last, "the hold keeps the QUIT's own comment").toBe('Quit: Killed (x)');
+    await noDrift(hubOp, leafOp, 'with X held');
+  }, 120_000);
+
+  (RUN_PING_TIMEOUT ? it : it.skip)('a primary that pings out hands the session to its device on the same server', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const { hubOp, leafOp } = await opers();
+    const quiet = uniqueChannel('w3dz');
+    const observer = await channelClient(quiet);
+    clients.push(observer);
+
+    // P on the hub (hold on), in the channel, then answers nothing: no
+    // flood, so its socket stays writable and it pings out (two ping
+    // intervals, 90 s each on the bed). C attaches on the hub.
+    const { proc, nick: X } = await stallReader(uniqueNick('dzv'), quiet, account, password);
+    procs.push(proc);
+    await sleep(500);
+    const rc = await createSaslBouncerClient(account, password, { nick: uniqueNick('dzc') });
+    const c = rc.client;
+    bouncers.push(c);
+    expect(await liveCount(c, 2), "C attached to P's session (live=2)").toBe(2);
+    const sess = (await bouncerInfo(c))?.sessionId ?? '';
+    const cNum = await aliasOn(hubOp, X, HUB_NAME);
+    expect(cNum, "C is the session's alias on the hub").toMatch(NUMERIC);
+
+    const mObs = observer.allParsedLines.length;
+    const mC = c.allParsedLines.length;
+    const st = await untilPromotedOrHeld(hubOp, X, cNum, 130,
+      () => quitOf(observer.allParsedLines.slice(mObs), X) !== undefined);
+    expect(quitOf(observer.allParsedLines.slice(mObs), X)?.raw, 'no QUIT: the session carries on').toBeUndefined();
+    expect(st?.primary?.numeric, "C is the session's primary").toBe(cNum);
+    expect(stateOf(st), 'the session is live').toMatch(/ACTIVE/);
+    expect(hubUserLog([`${X} (${account}) left (Ping timeout)`, `took over session ${sess}`]),
+      'the ping timeout went through the disconnect rule').toHaveLength(1);
+    expect(closedOrKilled(c, mC), 'C is not closed').toEqual([]);
+    expect(await heardFrom(c, observer, quiet, `dz-c-${cNum}`), 'the observer hears C as X').toBe(X);
+    await noDrift(hubOp, leafOp, 'after the promote');
+  }, 360_000);
 
   it('a primary with hold off and no other device whose socket drops ends the session', async (ctx) => {
     const { account, password } = await twoServers(ctx);

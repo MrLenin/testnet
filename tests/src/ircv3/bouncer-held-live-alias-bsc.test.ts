@@ -84,9 +84,14 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * and a held ghost of ours with a live device of its own copy lasts one
  * event-loop tick at most, by any route (a later login revives the ghost,
  * or elsewhere takes the session by the BX C session move; a restart
- * restores ghosts with no devices; every fork server runs the rule). So
- * BS C never meets such a session at a burst, and the pair is never kept
- * apart there. The retire rule they guard (held = a held ghost and no live
+ * restores ghosts with no devices). The state is made on its holder, from
+ * the holder's own disconnect, so a peer on another version (prod F2 is
+ * not deployed in lockstep) does not bring it back. So BS C never meets
+ * such a session at a burst. Case 1 cannot be re-derived on another
+ * route. Case 2's kept-apart pair can: two logins on the hub and the leaf
+ * within one round trip still form one (accepted, user 2026-10-27), and
+ * injected link latency (netem) makes that reproducible; W3 Task 12 owns
+ * that harness. The retire rule they guard (held = a held ghost and no live
  * device of its own copy) keeps its CMocka (bouncer_converge_cmocka) and
  * the one predicate the N time and BS C share (bounce_session_held). The
  * third case does not depend on the state and stays.
@@ -301,6 +306,8 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
   // outside a burst (a +b login while the other server's session is live,
   // the third case) leaves the server with the newer session mirroring the
   // older one, so the re-announce at the newer one's end brings it nothing.
+  // Two logins within one round trip still form the pair this case needs;
+  // re-derive it with injected link latency (netem, W3 Task 12).
   it.skip("after the hub's kept-apart session ends, a fresh hub login attaches to the leaf's session, and a hub connection leaving never moves the leaf's record off its primary", async (ctx) => {
     if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
       console.warn('SKIPPED: needs the leaf and the slot');
