@@ -28,7 +28,11 @@ import {
   lastNick,
   linkPresent,
   waitLink,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
   type CheckBouncerState,
+  type CountedMember,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 
@@ -63,6 +67,12 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * again, and its own socket is told of the rename by the nick it had. Its
  * face leaves the slot with one QUIT, so X3 drops it too; the older face
  * stays on both.
+ *
+ * Through all of it the client counters (LUSERS, MAP) follow the roles:
+ * after the merge both servers count the two connections exactly as before
+ * the split (the older the hub's live primary, the newer the leaf's alias),
+ * and a KILL from the side that keeps its primary ends the session with
+ * every count back where it was before the account connected.
  *
  * The bed's multi profile also links hub2 (an older third fork server)
  * to the hub; the prod graph has two fork servers, so each case takes
@@ -125,6 +135,15 @@ function killsOf(lines: string[], numerics: string[]): string[] {
 function quitsOf(lines: string[], numeric: string): string[] {
   const re = new RegExp(`^(?:@\\S+ )?${reEscape(numeric)} Q(?: |$)`);
   return lines.filter(l => re.test(l));
+}
+
+/** Poll WHOIS from `op` until no server has `nick` (~10 s); true when it is gone. */
+async function nickGone(op: RawSocketClient, nick: string): Promise<boolean> {
+  for (let i = 0; i < 20; i++) {
+    if ((await whoisServer(op, nick)) === null) return true;
+    await sleep(500);
+  }
+  return false;
 }
 
 /** Wait until `c` answers a PING (it is connected and registered). */
@@ -557,6 +576,12 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     clients.push(slotObs);
     const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
     clients.push(leafOper);
+    const o3 = await createOperClient();
+    clients.push(o3 as unknown as RawSocketClient);
+    // Both servers' counters before the account connects: the observers
+    // above stay connected to the end, and nothing else comes or goes.
+    const hubZ0 = await stableCounters(hubOper);
+    const leafZ0 = await stableCounters(leafOper);
 
     // P on the hub (hold on); A attaches on the leaf as its alias.
     const rp = await createSaslBouncerClient(account, password, { nick: X });
@@ -579,6 +604,13 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     const pNum = (await check(hubOper, X)).primary?.numeric ?? '';
     expect(pNum, "P's numeric").toMatch(NUMERIC);
     ghosts.push({ on: 'hub', nick: X }, { on: 'leaf', nick: Y });
+
+    // Before the split: P the hub's live primary, A the leaf's alias.
+    const roles: CountedMember[] = [{ role: 'live', home: HUB_NAME }, { role: 'alias', home: LEAF_NAME }];
+    const hubBefore = expectedCounters(hubZ0, HUB_NAME, roles);
+    expect.soft(await settledCounters(hubOper, hubBefore), "the hub's counters before the split").toEqual(hubBefore);
+    const leafBefore = expectedCounters(leafZ0, LEAF_NAME, roles);
+    expect.soft(await settledCounters(leafOper, leafBefore), "the leaf's counters before the split").toEqual(leafBefore);
 
     // A split: the leaf promotes A (P left with the hub), and A takes
     // another nick there. One session, live on both sides, under two nicks.
@@ -632,6 +664,14 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     expect(info?.sessionId, 'one session').toBe(sess);
     expect(info?.live, 'two live devices').toBe(2);
 
+    // The same roles as before the split, so the same counters on both
+    // servers: the leaf promoted A at the split and demoted it again at
+    // the merge; the hub converted the A the leaf's N introduced into an
+    // alias.
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await settledCounters(hubOper, hubBefore), "the hub's counters after the merge").toEqual(hubBefore);
+    expect.soft(await settledCounters(leafOper, leafBefore), "the leaf's counters after the merge").toEqual(leafBefore);
+
     // The legacy side: the slot learned Y at the relink (the hub relays the
     // leaf's N), and the face the merge converts leaves it with one QUIT --
     // never a BX P naming two numerics it knows, which it would apply by
@@ -644,9 +684,16 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     expect(killsOf(slotLines, [pNum, aNum]), 'no KILL reached the slot').toEqual([]);
     expect(await whoisServer(slotObs, Y), 'the slot has no Y').toBeNull();
     expect(await whoisServer(slotObs, X), 'the slot places X on the hub').toBe(HUB_NAME);
-    const o3 = await createOperClient();
-    clients.push(o3 as unknown as RawSocketClient);
     expect(await x3Numnick(o3, Y), "X3's numnick for Y").toBeNull();
     expect(await x3Numnick(o3, X), "X3 holds P's numeric for X").toBe(pNum);
+
+    // A KILL from the keeper's side (the hub, P's server) ends the session:
+    // P and its alias A leave, and each count they held is released once.
+    hubOper.send(`KILL ${X} :counters after the merge`);
+    expect(await nickGone(hubOper, X), 'the hub has no X').toBe(true);
+    expect(await nickGone(leafOper, X), 'the leaf has no X').toBe(true);
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
+    expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
   }, 300_000);
 });

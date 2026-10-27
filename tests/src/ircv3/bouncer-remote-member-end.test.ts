@@ -28,7 +28,12 @@ import {
   waitParsedServerLines,
   HUB_NAME,
   SLOT,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
   type CheckBouncerState,
+  type Counters,
+  type CountedMember,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 import { IRC_OPER } from '../helpers/x3-client';
@@ -64,6 +69,12 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * copy. Before the BS A guard each server's record took the other's ghost
  * at the relink, so neither hold ever ended anything (only the holder ends
  * a session) and both ghosts held their nicks for good.
+ *
+ * When one copy goes live the other yields to it; the client counters
+ * (LUSERS, MAP) then count the yielded ghost nowhere -- not on its own
+ * server, and not on the other, which learned it by N and is told it left
+ * by BX X -- and a KILL from the side that kept its copy ends the session
+ * with every count back where it was before the account connected.
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
  * the hub; the prod graph has two fork servers, so each case takes hub2 off
@@ -135,6 +146,15 @@ function keepLines(container: 'nefarious' | 'nefarious2', sess: string): string[
       { encoding: 'utf8' });
   } catch { /* grep found nothing */ }
   return out.split('\n').filter(l => /not ending it here/.test(l));
+}
+
+/** Poll WHOIS from `op` until no server has `nick` (~10 s); true when it is gone. */
+async function nickGone(op: RawSocketClient, nick: string): Promise<boolean> {
+  for (let i = 0; i < 20; i++) {
+    if ((await whoisServer(op, nick)) === null) return true;
+    await sleep(500);
+  }
+  return false;
 }
 
 /** Send `BOUNCER <args>` from `c`; the NOTE/FAIL it got. */
@@ -357,12 +377,14 @@ describe('bouncer: only the server holding a session ends it', () => {
    * short (the leaf's the default): P1 on the hub as X, A its alias on the
    * leaf; a split; the leaf promotes A, which takes Y, and A's socket
    * drops (the leaf holds Y); then P1's socket drops (the hub holds X);
-   * the relink. `xDrop` is when P1's socket dropped.
+   * the relink. `xDrop` is when P1's socket dropped; `hubZ0` / `leafZ0`
+   * are the servers' counters before the account connected.
    */
   async function bothHeld(ctx: { skip: () => void }, tag: string): Promise<{
     account: string; password: string; X: string; Y: string; sess: string;
     hubOper: RawSocketClient; leafOper: RawSocketClient; slotObs: RawSocketClient;
     hubGhost: string; leafGhost: string; xDrop: number;
+    hubZ0: Counters; leafZ0: Counters;
   }> {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick(`${tag}x`);
@@ -385,6 +407,9 @@ describe('bouncer: only the server holding a session ends it', () => {
     hubOper.send('GET BOUNCER_SESSION_HOLD');
     expect(await hubOper.waitForLine(/ 284 .*BOUNCER_SESSION_HOLD/, 8000), "the hub's hold is short")
       .toMatch(new RegExp(`: ${SHORT_HOLD_SECS}$`));
+    // The observers above stay connected to the end.
+    const hubZ0 = await stableCounters(hubOper);
+    const leafZ0 = await stableCounters(leafOper);
 
     // P1 on the hub (hold on); A attaches on the leaf as its alias.
     const r1 = await createSaslBouncerClient(account, password, { nick: X });
@@ -435,7 +460,7 @@ describe('bouncer: only the server holding a session ends it', () => {
       if (hub2WasLinked) await dropHub2(hubOper);
     });
     await sleep(2000);
-    return { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost, xDrop };
+    return { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost, xDrop, hubZ0, leafZ0 };
   }
 
   it('one session held on both servers under two nicks: the first hold to run out ends only its own copy', async (ctx) => {
@@ -483,7 +508,7 @@ describe('bouncer: only the server holding a session ends it', () => {
   }, 300_000);
 
   it('one session held on both servers under two nicks: when one copy goes live the other yields to it', async (ctx) => {
-    const { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost } =
+    const { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost, hubZ0, leafZ0 } =
       await bothHeld(ctx, 'rv');
     const { host: leafHost, port: leafPort } = leafAddress();
 
@@ -517,6 +542,15 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(sessionSlot(hubY), "the hub's record has Y in its slot").toBe(leafGhost);
     expect(await checkSessionId(hubOper, Y), 'under the session id').toBe(sess);
 
+    // The counters: Y, live on the leaf, is the session's one connection;
+    // the yielded ghost X is counted on neither server.
+    if (hub2WasLinked) await dropHub2(hubOper);
+    const yLive: CountedMember[] = [{ role: 'live', home: LEAF_NAME }];
+    const hubYield = expectedCounters(hubZ0, HUB_NAME, yLive);
+    expect.soft(await settledCounters(hubOper, hubYield), "the hub's counters after the yield").toEqual(hubYield);
+    const leafYield = expectedCounters(leafZ0, LEAF_NAME, yLive);
+    expect.soft(await settledCounters(leafOper, leafYield), "the leaf's counters after the yield").toEqual(leafYield);
+
     // A new connection on the hub attaches as Y's alias.
     const rc = await createSaslBouncerClient(account, password, { nick: uniqueNick('rz') });
     const c = rc.client;
@@ -549,5 +583,23 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(sessionSlot(hubAfter), "with the leaf's ghost in its slot").toBe(leafGhost);
     expect(keepLines('nefarious', sess), 'no hold-expiry KEEP on the hub').toEqual([]);
     expect(await whoisServer(slotObs, Y), 'the slot places Y on the leaf').toBe(LEAF_NAME);
+
+    // The counters: Y held on the leaf, C its alias on the hub.
+    if (hub2WasLinked) await dropHub2(hubOper);
+    const yHeld: CountedMember[] = [{ role: 'held', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }];
+    const hubHeld = expectedCounters(hubZ0, HUB_NAME, yHeld);
+    expect.soft(await settledCounters(hubOper, hubHeld), "the hub's counters with Y held").toEqual(hubHeld);
+    const leafHeld = expectedCounters(leafZ0, LEAF_NAME, yHeld);
+    expect.soft(await settledCounters(leafOper, leafHeld), "the leaf's counters with Y held").toEqual(leafHeld);
+
+    // A KILL from the keeper's side (the leaf, which holds Y) ends the
+    // session: Y's ghost and C leave, the hub hears of the ghost by BX X,
+    // and each count is released once on both servers.
+    leafOper.send(`KILL ${Y} :counters after the yield`);
+    expect(await nickGone(leafOper, Y), 'the leaf has no Y').toBe(true);
+    expect(await nickGone(hubOper, Y), 'the hub has no Y').toBe(true);
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
+    expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
   }, 300_000);
 });

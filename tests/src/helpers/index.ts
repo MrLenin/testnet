@@ -314,3 +314,13 @@ export {
   closedOrKilled,
   lastNick,
 } from './topology.js';
+
+export {
+  // Client counters (LUSERS, MAP) and what an account's connections add
+  readCounters,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
+  type Counters,
+  type CountedMember,
+} from './counters.js';
