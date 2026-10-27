@@ -320,7 +320,16 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     expect(closedOrKilled(c, mC), 'C survives the split').toEqual([]);
   }, 300_000);
 
-  it('after a same-nick merge, the leaf keeps its record of the session through the next split', async (ctx) => {
+  // Re-derived for W3 Task 10 (2026-10-27). The case used to reach "the
+  // leaf's live primary holds a record the hub made" through a same-nick
+  // merge: the hub's session held with A2, a hub device, live (P1's socket
+  // dropped), then handed to P3, a newer login of the nick on the leaf, by
+  // the session move. A dropped socket now hands the session to a live
+  // device at once (bounce_promote_or_hold), so that held state no longer
+  // exists. The record reaches the same shape by the commonest route there
+  // is: its primary on the hub QUITs and the hub promotes its device on the
+  // leaf (BX P).
+  it('after the session moves to the leaf by a promote, the leaf keeps its record of the session through the next split', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('sm');
     const { host: leafHost, port: leafPort } = leafAddress();
@@ -331,85 +340,85 @@ describe('bouncer: a split promotes the sessions whose primary left', () => {
     const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
     clients.push(leafOper);
 
-    // P1 on the hub, hold on; A2 attaches as its alias; P1's socket drops:
-    // held, with A2 live.
-    const r1 = await createSaslBouncerClient(account, password, { nick: X });
-    const p1 = r1.client;
-    bouncers.push(p1);
-    expect(r1.nick, 'P1 registered as X').toBe(X);
-    expect(await bouncerEnableHold(p1)).toBe(true);
-    ghosts.push({ on: 'hub', nick: X });
-    await sleep(1500);
-    const r2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('sn') });
-    const a2 = r2.client;
-    bouncers.push(a2);
+    // P on the hub, hold on (the session is the hub's); A attaches on the
+    // leaf as its alias.
+    const rp = await createSaslBouncerClient(account, password, { nick: X });
+    const p = rp.client;
+    bouncers.push(p);
+    expect(rp.nick, 'P registered as X').toBe(X);
+    expect(await bouncerEnableHold(p)).toBe(true);
+    const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(sess, "the session's id").not.toBe('');
+    const ra = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('sn') });
+    const a = ra.client;
+    bouncers.push(a);
     let live = 0;
     for (let i = 0; i < 10 && live < 2; i++) {
-      live = (await bouncerInfo(p1))?.live ?? 0;
+      live = (await bouncerInfo(p))?.live ?? 0;
       if (live < 2) await sleep(500);
     }
-    expect(live, "A2 attached to P1's session (live=2)").toBe(2);
-    p1.close();
-    bouncers.splice(bouncers.indexOf(p1), 1);
-    let state = '';
-    for (let i = 0; i < 10 && state !== 'holding'; i++) {
-      await sleep(500);
-      state = (await bouncerInfo(a2))?.state ?? '';
-    }
-    expect(state, 'the hub session holds with A2 live').toBe('holding');
-    const a2Num = (await check(hubOper, X)).aliases.find(al => al.server === HUB_NAME)?.numeric ?? '';
-    expect(a2Num, "A2 is the hub session's alias").toMatch(NUMERIC);
+    expect(live, "A attached to P's session on the leaf (live=2)").toBe(2);
+    const aNum = (await check(hubOper, X)).aliases.find(al => al.server === LEAF_NAME)?.numeric ?? '';
+    expect(aNum, "A is the session's alias on the leaf").toMatch(NUMERIC);
 
-    // A split; P3 on the leaf takes X (a newer nick than the ghost's), in a
-    // session of its own. At the relink the leaf merges P3 into the hub's
-    // session and the hub hands the session to P3: P3 is the primary on
-    // both servers, A2 its alias.
-    let p3!: RawSocketClient;
-    let p3Num = '';
-    await acrossASplit(hubOper, LEAF_NAME, async () => {
-      await sleep(1500);
-      const r3 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: X });
-      p3 = r3.client;
-      bouncers.push(p3);
-      expect(r3.nick, 'P3 registered as X on the leaf').toBe(X);
-      expect(await bouncerEnableHold(p3)).toBe(true);
-      p3Num = (await check(leafOper, X)).primary?.numeric ?? '';
-      expect(p3Num, "P3 is the leaf session's primary").toMatch(NUMERIC);
-      if (hub2WasLinked) await dropHub2(hubOper);
-    });
-    await sleep(5000);
-    if (hub2WasLinked) await dropHub2(hubOper);
-    const merged = await check(leafOper, X);
-    expect(merged.primary?.numeric, "the leaf's X is P3").toBe(p3Num);
-    expect(sessionSlot(merged), "the leaf's record has P3 in its primary slot").toBe(p3Num);
-    expect((await check(hubOper, X)).primary?.numeric, "the hub's X is P3").toBe(p3Num);
+    // P QUITs: the hub promotes A (BX P). The session's primary is now a
+    // live client of the leaf, in a record the hub made.
+    p.send('QUIT :the session moves to the leaf');
+    bouncers.splice(bouncers.indexOf(p), 1);
+    let where: string | null = null;
+    for (let i = 0; i < 10 && where !== LEAF_NAME; i++) {
+      await sleep(500);
+      where = await whoisServer(leafOper, X);
+    }
+    expect(where, 'the hub promoted A: X is on the leaf').toBe(LEAF_NAME);
+    const moved = await check(leafOper, X);
+    expect(moved.primary?.numeric, "the leaf's X is A").toBe(aNum);
+    expect(sessionSlot(moved), "the leaf's record has A in its primary slot").toBe(aNum);
+    expect(sessionSlot(await check(hubOper, X)), "the hub's record has A in its primary slot").toBe(aNum);
     ghosts.push({ on: 'leaf', nick: X });
 
-    // The next split: P3 is a live client of the leaf, so the leaf keeps
-    // its record of the session (P3 stays its primary, and holdable); the
-    // hub promotes A2, whose primary left.
-    const m3 = p3.allParsedLines.length;
-    const m2 = a2.allParsedLines.length;
+    // C attaches on the hub: an alias of A, local to the hub.
+    const rc = await createSaslBouncerClient(account, password, { nick: uniqueNick('so') });
+    const c = rc.client;
+    bouncers.push(c);
+    live = 0;
+    for (let i = 0; i < 10 && live < 2; i++) {
+      live = (await bouncerInfo(a))?.live ?? 0;
+      if (live < 2) await sleep(500);
+    }
+    expect(live, 'C attached on the hub (live=2)').toBe(2);
+    const cNum = (await check(hubOper, X)).aliases.find(al => al.server === HUB_NAME)?.numeric ?? '';
+    expect(cNum, "C is the session's alias on the hub").toMatch(NUMERIC);
+    ghosts.push({ on: 'hub', nick: X });
+
+    // The next split: A is a live client of the leaf, so the leaf keeps
+    // its record of the session (A stays its primary, and holdable); the
+    // hub promotes C, whose primary left.
+    const mA = a.allParsedLines.length;
+    const mC = c.allParsedLines.length;
     await acrossASplit(hubOper, LEAF_NAME, async () => {
       await sleep(2000);
       const leafState = await check(leafOper, X);
       expect(leafState.rawLines.find(l => /Session state::/.test(l)) ?? '',
         'the leaf keeps its record of the session').toMatch(/ACTIVE/);
-      expect(sessionSlot(leafState), 'P3 is still its primary').toBe(p3Num);
-      expect((await bouncerInfo(p3))?.state, "P3's session is live").toBe('active');
-      expect(await whoisServer(hubOper, X), 'the hub promoted A2').toBe(HUB_NAME);
-      expect(sessionSlot(await check(hubOper, X)), "the hub's record has A2 in its primary slot").toBe(a2Num);
+      expect(sessionSlot(leafState), 'A is still its primary').toBe(aNum);
+      expect((await bouncerInfo(a))?.state, "A's session is live").toBe('active');
+      expect((await bouncerInfo(a))?.sessionId, 'under the session id').toBe(sess);
+      expect(await whoisServer(hubOper, X), 'the hub promoted C').toBe(HUB_NAME);
+      expect(sessionSlot(await check(hubOper, X)), "the hub's record has C in its primary slot").toBe(cNum);
 
-      // P3's socket drops: the leaf holds the session.
-      disconnectAbruptly(p3);
-      bouncers.splice(bouncers.indexOf(p3), 1);
-      expect(await waitSessionState(leafOper, X, /HOLDING/), "P3's socket dropped: the leaf holds the session")
+      // A's socket drops: the leaf holds the session (C, on the other side
+      // of the split, is no device of the leaf's copy now).
+      disconnectAbruptly(a);
+      bouncers.splice(bouncers.indexOf(a), 1);
+      expect(await waitSessionState(leafOper, X, /HOLDING/), "A's socket dropped: the leaf holds the session")
         .toMatch(/HOLDING/);
-      expect(sessionSlot(await check(leafOper, X)), "the leaf's record has P3's ghost in its primary slot").toBe(p3Num);
+      expect(sessionSlot(await check(leafOper, X)), "the leaf's record has A's ghost in its primary slot").toBe(aNum);
       if (hub2WasLinked) await dropHub2(hubOper);
     });
-    expect(closedOrKilled(a2, m2), 'A2 survives').toEqual([]);
-    expect(closedOrKilled(p3, m3).filter(l => /Killed/.test(l)), 'P3 was never killed').toEqual([]);
+    expect(closedOrKilled(c, mC), 'C survives').toEqual([]);
+    expect(closedOrKilled(a, mA).filter(l => /Killed/.test(l)), 'A was never killed').toEqual([]);
   }, 300_000);
 
   it('an alias promoted at a split meets its old primary at the relink: one face, nobody killed', async (ctx) => {

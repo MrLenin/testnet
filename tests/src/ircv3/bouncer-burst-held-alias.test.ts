@@ -88,6 +88,28 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * on its own every 30 s, and a link burst it starts holds back the hub's
  * burst toward the leaf, so its container is stopped while this file runs
  * (started again at the end); each case also checks it is absent.
+ *
+ * RETIRED (W3 Task 10, 2026-10-27): the state every case starts from no
+ * longer exists. Each builds its held session by dropping the primary's
+ * socket while a second device of the session is live on the same server.
+ * A dead socket now goes through the disconnect rule a QUIT does
+ * (bounce_promote_or_hold; D3): that device takes the session over at
+ * once, and nothing is held. A held ghost of ours with a live device of
+ * its own copy lasts one event-loop tick at most, by every route:
+ *  - the primary's socket dies or it QUITs: a device here is promoted at
+ *    once, one on another server at the next tick (hold on or off);
+ *  - a login that comes after the hold revives the ghost here, or, on
+ *    another server, attaches and is promoted by the BX C session move;
+ *  - a restart restores held ghosts with no devices; a split prunes the
+ *    devices behind the departing server.
+ * And every fork server of the network runs this rule (W3 ships as one
+ * push; a pre-W3 peer announces no hold mark). So the cases cannot be
+ * re-derived on another route, and are kept, skipped, for their reasons
+ * (each case says what it needed). The burst code they covered still runs
+ * for a HOLDING session's aliases within that tick, and skips another
+ * copy's devices (session_alias_is_own); the re-file and the re-announce
+ * keep their CMocka (bouncer_wire_cmocka known_alias_*,
+ * bouncer_converge_cmocka bsx_reannounce_needs_every_fact).
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 /** The hub's hold while the plan's case runs: long enough for the relink
@@ -221,7 +243,8 @@ async function renick(c: RawSocketClient, nick: string): Promise<void> {
   await c.waitForLine(new RegExp(` NICK :?${reEscape(nick)}`, 'i'), 8000);
 }
 
-describe('bouncer: the link burst announces a held session\'s live aliases', () => {
+// RETIRED: see the end of the header above (W3 Task 10).
+describe.skip('bouncer: the link burst announces a held session\'s live aliases', () => {
   const clients: RawSocketClient[] = [];
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
@@ -354,6 +377,10 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     return live;
   }
 
+  // RETIRED (W3 Task 10): needs P1 held on the hub with A2, a hub device,
+  // live through a relink and until the hold runs out. P1's dropped socket
+  // now hands the session to A2 at once: the relink finds A2 a live
+  // primary, and no device is left for a hold-expiry promote to take.
   it("the burst announces a held session's live alias: its lines reach the leaf, and its promote at the hold's end is not KILLed there", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('ba');
@@ -481,6 +508,12 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
   }, 360_000);
 
+  // RETIRED (W3 Task 10): needs the hub's copy held with C, a hub device,
+  // live, so that at the relink it yields to the leaf's A and announces C
+  // again. P1's dropped socket now hands the hub's copy to C at once: the
+  // relink meets two live copies of one id under two nicks, the case
+  // bouncer-squit-promote-by-location covers ("an alias promoted at a
+  // split takes another nick, then meets its old primary").
   it('a known alias is re-filed under the primary its session now follows, and its replica takes that nick', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bd');
@@ -582,6 +615,14 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
   }, 300_000);
 
+  // RETIRED (W3 Task 10): needs one session held on both servers, the
+  // hub's copy with its device C live. P's dropped socket now hands the
+  // hub's copy to C at once, so the hub's copy is live, and the leaf's
+  // held copy yields to it at the relink (bouncer-same-session-live-wins).
+  // A held copy whose roster lists only another copy's device needs the
+  // other copy held with that device live, which nothing produces. (The
+  // precondition assertion asked for here, that the leaf learned C before
+  // its expiry, goes with the case.)
   it("a copy held on the leaf whose only live device is the hub's ends at its hold's end: that device is never moved under the leaf's nick", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bn');
@@ -725,6 +766,15 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
   }, 480_000);
 
+  // RETIRED (W3 Task 10): needs a pair of sessions kept apart at a link
+  // burst, which only a held copy with a live device produced (the hub's
+  // P1 dropped with A2 live). Now P1's drop hands the session to A2, and at
+  // the relink the two live sessions converge on one id. Two sessions are
+  // still kept apart when both are made outside a burst within one round
+  // trip (accepted, user 2026-10-27), which the bed cannot time. One made
+  // outside a burst while the other was live (a +b login) is kept apart
+  // only by the server that had the other first, and the peer it then
+  // re-announces to already mirrors its session: nothing new is filed.
   it("the re-announce after a kept-apart session ends carries the session's aliases: the peer files them under the primary's nick", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bh');

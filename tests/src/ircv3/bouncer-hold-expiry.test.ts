@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
   RawSocketClient,
   uniqueNick,
@@ -28,6 +29,15 @@ import { runCheck } from '../helpers/check-parser.js';
  * disconnect+revive within the default 4h hold window (timer never
  * fires).
  *
+ * Since W3 Task 10 (2026-10-27) the with-alias path is not reached from a
+ * dropped socket: a primary's dropped socket hands the session to a live
+ * alias at once, as a QUIT does (bounce_promote_or_hold), so no hold is
+ * taken and no timer is left to promote. A held ghost of ours with a live
+ * alias of its own copy lasts one event-loop tick at most (an alias on
+ * another server is promoted at the next tick), so the expiry's promote
+ * has no route left in; the second case now asserts the promote at the
+ * drop, and that nothing was held.
+ *
  * This file gates itself behind RUN_HOLD_EXPIRY_TESTS=1 because the
  * test mechanism is to SET FEAT_BOUNCER_SESSION_HOLD short network-
  * wide for the file's lifetime — concurrent bouncer tests that
@@ -45,6 +55,16 @@ const RUN = process.env.RUN_HOLD_EXPIRY_TESTS === '1';
  * waiting for expiry doesn't bloat the test runtime.  */
 const SHORT_HOLD_SECS = 2;
 const DEFAULT_HOLD_SECS = 14400;
+
+/** The lines of the hub's user log (ircd-user.log) that contain every one of `parts`. */
+function hubUserLog(parts: string[]): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', 'nefarious', 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => parts.every(p => l.includes(p)));
+}
 
 async function setHoldSeconds(oper: RawSocketClient, secs: number): Promise<void> {
   oper.send(`SET BOUNCER_SESSION_HOLD ${secs}`);
@@ -121,7 +141,7 @@ async function setHoldSeconds(oper: RawSocketClient, secs: number): Promise<void
       ).toBe(false);
     }, 60_000);
 
-    it('with-alias path: alias promoted, ghost exits when hold timer fires', async () => {
+    it('with-alias path (re-derived, W3 Task 10): the alias takes over at the drop, and nothing is held for the timer', async () => {
       const { account, password, fromPool } = await getTestAccount();
       if (fromPool) poolAccounts.push(account);
       const primaryNick = uniqueNick('hexp');
@@ -148,14 +168,21 @@ async function setHoldSeconds(oper: RawSocketClient, secs: number): Promise<void
       const sessidBefore = before.primary!.sessid;
       const aliasNumericBefore = before.aliases[0].numeric;
 
-      // Drop the primary; the alias remains.  Hold timer arms for the
-      // primary's ghost; expiry will fire bounce_promote_alias because
-      // hs_alias_count > 0.
+      // Drop the primary; the alias remains.  The drop itself promotes
+      // the alias (the disconnect rule a QUIT follows): no hold is taken,
+      // so no hold timer arms.  (Before W3 Task 10 the ghost was held and
+      // the expiry promoted the alias.)
       disconnectAbruptly(primary.client);
       const idx = clients.indexOf(primary.client);
       if (idx >= 0) clients.splice(idx, 1);
 
       await new Promise(r => setTimeout(r, (SHORT_HOLD_SECS + 2) * 1000));
+
+      // The hub logged the promote at the drop, and never held the primary.
+      expect(hubUserLog([`${primaryNick} (${account}) left`, `took over session ${sessidBefore}`]),
+        'the hub promoted the alias at the drop').toHaveLength(1);
+      expect(hubUserLog([`hold for ${account} (${primaryNick})`]),
+        'the hub never held the primary').toEqual([]);
 
       // The surviving alias's TCP socket must still be alive.  This is
       // the most important assertion — invariant #12 says aliases

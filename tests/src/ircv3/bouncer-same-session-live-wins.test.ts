@@ -399,7 +399,19 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(killsOf(leafLines, [aNum]), 'the leaf got no KILL of A').toEqual([]);
   }, 300_000);
 
-  it("the held ghost's own live alias follows the live primary: renamed to its nick, filed under it", async (ctx) => {
+  // RETIRED (W3 Task 10, 2026-10-27): needs the hub's copy held with its
+  // own device C live (P1's socket dropped with C attached) when it yields
+  // at the relink. A dropped socket now goes through the disconnect rule a
+  // QUIT does (bounce_promote_or_hold): C takes the hub's copy over at
+  // once, and a held ghost of ours with a live device of its own copy
+  // lasts one event-loop tick at most, by any route (a later login revives
+  // the ghost, or elsewhere takes the session by the BX C session move; a
+  // restart restores ghosts with no devices). The same steps now meet two
+  // live copies of one id under two nicks at the relink, which
+  // bouncer-squit-promote-by-location covers ("an alias promoted at a
+  // split takes another nick, then meets its old primary"). The rename of
+  // the aliases a yield re-points has no other way in on two servers.
+  it.skip("the held ghost's own live alias follows the live primary: renamed to its nick, filed under it", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('la');
     const Y = uniqueNick('lb');

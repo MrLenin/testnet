@@ -67,7 +67,9 @@ const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
  *    it yields, its live devices following the incoming primary). When
  *    the ghost keeps, the login demoted into its session is then handed
  *    the session (an alias attaching to a held ghost is promoted). Nothing
- *    ends a device.
+ *    ends a device. RETIRED (W3 Task 10): that ghost no longer exists --
+ *    a dropped primary's live device takes the session over at once --
+ *    so these two cases are skipped; see each.
  *
  * Before the fix the classic collision decided every one of these and
  * KILLed a live user, or (one session held on both sides) each server
@@ -730,7 +732,16 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(quitsOf(slotLines, gNum), 'no Q from G reached the slot').toEqual([]);
   }, 240_000);
 
-  it('a held ghost with a live device meets a newer login of the nick: the login joins its session, nobody is killed', async (ctx) => {
+  // RETIRED (W3 Task 10): needs the hub's ghost held with A2, a hub
+  // device, live at the relink (a ,Hp ghost). A dropped socket now goes
+  // through the disconnect rule a QUIT does: P1's drop hands the session to
+  // A2 at once, and a held ghost of ours with a live device of its own
+  // copy lasts one tick at most, by any route (a later login revives the
+  // ghost or, elsewhere, takes the session by the BX C session move; a
+  // restart restores ghosts with no devices). The same steps now meet two
+  // live primaries of one nick (A2 older, P3 newer, two sessions): the
+  // same-nick merge (D.2), as bouncer-split-merge-legacy-swap covers it.
+  it.skip('a held ghost with a live device meets a newer login of the nick: the login joins its session, nobody is killed', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('ha');
     const chan = uniqueChannel('w3ha');
@@ -907,7 +918,13 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     bouncers.splice(bouncers.indexOf(a2), 1);
   }, 240_000);
 
-  it('a held ghost with a live device whose nick is newer yields: its device follows the older login', async (ctx) => {
+  // RETIRED (W3 Task 10): needs the hub's ghost held with A2 live under
+  // the newer nick at the relink. P1's dropped socket now hands the session
+  // to A2 at once (see the case above), so the relink meets two live
+  // primaries of one nick, the older (P3) keeping: the same-nick merge the
+  // hub loses, which bouncer-split-merge-legacy-swap covers (one BX P of
+  // the hub's face to the leaf user on the slot, no Q, no KILL).
+  it.skip('a held ghost with a live device whose nick is newer yields: its device follows the older login', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('hy');
     const { host: leafHost, port: leafPort } = leafAddress();

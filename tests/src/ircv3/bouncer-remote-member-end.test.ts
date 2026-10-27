@@ -567,6 +567,21 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(cRow?.primaryNumeric, "the hub files C as Y's alias").toBe(leafGhost);
     expect(lastNick(c).toLowerCase(), 'C carries Y').toBe(Y.toLowerCase());
 
+    // C leaves first. (Re-derived for W3 Task 10: a primary's dropped
+    // socket now hands the session to a live device of it, here C on the
+    // hub, at the next tick, as a QUIT does; with C attached Y's drop would
+    // not leave the leaf holding. The state this tail is about -- the leaf
+    // holds, the hub follows its held copy -- is the one a drop with no
+    // live device leaves.)
+    c.send('QUIT :remote-member-end: C leaves before Y drops');
+    bouncers.splice(bouncers.indexOf(c), 1);
+    live = 2;
+    for (let i = 0; i < 10 && live !== 1; i++) {
+      await sleep(500);
+      live = (await bouncerInfo(y))?.live ?? 0;
+    }
+    expect(live, 'C left: Y is the live connection (live=1)').toBe(1);
+
     // Y's socket drops again: the leaf holds the session, and the hub's
     // record follows the leaf's held copy (its BS D: the slot is not the
     // hub's own client).
@@ -586,17 +601,17 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(keepLines('nefarious', sess), 'no hold-expiry KEEP on the hub').toEqual([]);
     expect(await whoisServer(slotObs, Y), 'the slot places Y on the leaf').toBe(LEAF_NAME);
 
-    // The counters: Y held on the leaf, C its alias on the hub.
+    // The counters: Y held on the leaf.
     if (hub2WasLinked) await dropHub2(hubOper);
-    const yHeld: CountedMember[] = [{ role: 'held', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }];
+    const yHeld: CountedMember[] = [{ role: 'held', home: LEAF_NAME }];
     const hubHeld = expectedCounters(hubZ0, HUB_NAME, yHeld);
     expect.soft(await settledCounters(hubOper, hubHeld), "the hub's counters with Y held").toEqual(hubHeld);
     const leafHeld = expectedCounters(leafZ0, LEAF_NAME, yHeld);
     expect.soft(await settledCounters(leafOper, leafHeld), "the leaf's counters with Y held").toEqual(leafHeld);
 
     // A KILL from the keeper's side (the leaf, which holds Y) ends the
-    // session: Y's ghost and C leave, the hub hears of the ghost by BX X,
-    // and each count is released once on both servers.
+    // session: Y's ghost leaves, the hub hears of it by BX X, and each
+    // count is released once on both servers.
     leafOper.send(`KILL ${Y} :counters after the yield`);
     expect(await nickGone(leafOper, Y), 'the leaf has no Y').toBe(true);
     expect(await nickGone(hubOper, Y), 'the hub has no Y').toBe(true);
