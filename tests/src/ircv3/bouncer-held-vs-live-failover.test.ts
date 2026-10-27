@@ -733,6 +733,7 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
   it('a held ghost with a live device meets a newer login of the nick: the login joins its session, nobody is killed', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('ha');
+    const chan = uniqueChannel('w3ha');
     const { host: leafHost, port: leafPort } = leafAddress();
 
     const hubOper = await ircOper();
@@ -751,6 +752,9 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(r1.nick, 'P1 registered as X').toBe(X);
     expect(await bouncerEnableHold(p1)).toBe(true);
     ghosts.push({ on: 'hub', nick: X });
+    // In a channel, which A2 then shares.
+    p1.send(`JOIN ${chan}`);
+    await p1.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
     await sleep(1500);
     const r2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('hb') });
     const a2 = r2.client;
@@ -842,12 +846,22 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     // Neither server files a device of anyone else.
     expect(leafState.aliases.filter(al => al.numeric !== a2Num && al.numeric !== p3Num).map(al => al.numeric),
       'the leaf files no other device').toEqual([]);
-    // The P1 burst gap, stated: the hub never tells the leaf about A2, the
-    // live alias of its held session (a held session's aliases are not in
-    // the burst, and nothing announces A2 when P3 becomes the primary).
-    // The P1 burst-gap fix turns this round.
-    expect(leafState.aliases.map(al => al.numeric),
-      "P1 burst gap (open): the leaf has not been told of the hub's live alias A2").not.toContain(a2Num);
+    // The link burst told the leaf of A2, the live alias of the hub's held
+    // session (BX C naming the ghost); the leaf files it in the record
+    // that follows the hub's session, and the session move's BX P points it
+    // at P3.
+    const a2Row = leafState.aliases.find(al => al.numeric === a2Num);
+    expect(a2Row?.primaryNumeric, "the leaf was told of the hub's live alias A2: P3's alias there").toBe(p3Num);
+    // A2's lines reach the leaf: an alias of a primary on another server
+    // speaks under its own numeric toward that server, which must know it.
+    const leafObs = await channelObserver(leafHost, leafPort, chan);
+    clients.push(leafObs);
+    await sleep(1500);    // its JOIN reaches the hub first
+    a2.send(`PRIVMSG ${chan} :held-live-a2-${a2Num}`);
+    const heard = await leafObs.waitForParsedLine(
+      m => m.command === 'PRIVMSG' && (m.params[m.params.length - 1] ?? '') === `held-live-a2-${a2Num}`, 8000)
+      .catch(() => null);
+    expect(heard?.source?.nick ?? null, "a leaf user hears A2 (as X)").toBe(X);
 
     // The slot: no KILL, no Q of either, and P3 never introduced.
     const slotLines = parsedServerLines(SLOT.container, sinceIso);
@@ -870,7 +884,6 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
 
     // A leaf oper KILLs it: the leaf ends its record and stays up (a client
     // both in the primary slot and on the roster would be exited twice).
-    const mA2 = a2.allParsedLines.length;
     leafOper.send(`KILL ${X} :w3 held-vs-live kill`);
     await sleep(3000);
     leafOper.send('PING :leaf-alive');
@@ -882,14 +895,16 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(await whoisServer(hubOper, X), 'X is gone from the hub').toBeNull();
     expect(await whoisServer(leafOper, X), 'X is gone from the leaf').toBeNull();
     expect(await whoisServer(slotObs, X), 'X is gone from the slot').toBeNull();
-    // Stated, not fixed here: a KILL by an oper of the victim's own server
-    // reaches the hub only as the leaf's BS X (now naming the one session
-    // id both records carry) and the ghost's BX X; and BS X does not end a
-    // session's local aliases on the server that receives it. So A2, the
-    // hub's alias, stays connected without a primary. A BS X that ends
-    // local aliases turns this round.
-    expect(closedOrKilled(a2, mA2),
-      "open (BS X keeps local aliases): A2 outlives a KILL on the leaf").toEqual([]);
+    // The KILL ends the whole session (#12): the leaf knows A2 (the link
+    // burst told it), so its session teardown exits A2 too, and the hub
+    // closes it on the BX X -- its socket, with no ERROR line (a BX X for
+    // an alias of ours closes the connection), so A2 stops answering.
+    a2.send('PING :after-leaf-kill');
+    const a2Pong = await a2.waitForParsedLine(
+      m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === 'after-leaf-kill', 5000)
+      .catch(() => null);
+    expect(a2Pong, "the KILL on the leaf ends A2, the hub's alias, too").toBeNull();
+    bouncers.splice(bouncers.indexOf(a2), 1);
   }, 240_000);
 
   it('a held ghost with a live device whose nick is newer yields: its device follows the older login', async (ctx) => {
