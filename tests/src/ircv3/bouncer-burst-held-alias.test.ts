@@ -1,4 +1,5 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -30,6 +31,8 @@ import {
   waitLink,
   recountDrift,
   NO_DRIFT,
+  createOperClient,
+  x3Numnick,
   type CheckBouncerState,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
@@ -72,10 +75,19 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  *    filed it nowhere (the id was kept apart), files it into its new
  *    record of the session, under the primary's current nick.
  *
+ *  - Another copy's device is never promoted: one session held on both
+ *    servers under two nicks, the hub's copy with a live device. The leaf
+ *    learns the device from the burst, but when the leaf's hold runs out
+ *    first its copy ends (BS X, its ghost's Q); it does not move the
+ *    session onto the hub's device under the leaf's nick. The hub's own
+ *    expiry later promotes it, under the hub's nick, everywhere.
+ *
  * Every case asserts BOUNCER STATUS's counter recount on both servers (no
  * drift). The bed's multi profile also links hub2 (an older third fork
- * server) to the hub; the prod graph has two fork servers, so each case
- * takes hub2 off while it runs.
+ * server) to the hub; the prod graph has two fork servers. hub2 reconnects
+ * on its own every 30 s, and a link burst it starts holds back the hub's
+ * burst toward the leaf, so its container is stopped while this file runs
+ * (started again at the end); each case also checks it is absent.
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 /** The hub's hold while the plan's case runs: long enough for the relink
@@ -83,6 +95,8 @@ const HUB2_NAME = 'hub2.fractalrealities.net';
  * from this base: about 60-80 s for a session of two connections). */
 const SHORT_HOLD_SECS = 60;
 const DEFAULT_HOLD_SECS = 14400;
+/** hub2's container. */
+const HUB2_CONTAINER = 'nefarious3';
 
 /** SQUIT hub2 from the hub when it is linked; true when it was. */
 async function dropHub2(oper: RawSocketClient): Promise<boolean> {
@@ -183,6 +197,24 @@ function killsOf(lines: string[], numerics: string[]): string[] {
   return lines.filter(l => re.test(l));
 }
 
+/** Set `oper`'s server's BOUNCER_SESSION_HOLD and read it back. */
+async function setHold(oper: RawSocketClient, secs: number): Promise<string> {
+  oper.send(`SET BOUNCER_SESSION_HOLD ${secs}`);
+  oper.clearRawBuffer();
+  oper.send('GET BOUNCER_SESSION_HOLD');
+  return oper.waitForLine(/ 284 .*BOUNCER_SESSION_HOLD/, 8000).catch(() => '');
+}
+
+/** The lines of a fork server's user log (ircd-user.log) that contain every one of `parts`. */
+function userLogLines(container: 'nefarious' | 'nefarious2', parts: string[]): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', container, 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => parts.every(p => l.includes(p)));
+}
+
 /** Rename `c` to `nick` and wait for its echo. */
 async function renick(c: RawSocketClient, nick: string): Promise<void> {
   c.send(`NICK ${nick}`);
@@ -197,6 +229,30 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
   const accounts: { account: string; password: string }[] = [];
   let hub2WasLinked = false;
   let hubHoldShort = false;
+  let leafHoldShort = false;
+  let hub2Stopped = false;
+
+  beforeAll(() => {
+    try {
+      const running = execFileSync('docker', ['inspect', '-f', '{{.State.Running}}', HUB2_CONTAINER],
+        { encoding: 'utf8' }).trim();
+      if (running === 'true') {
+        execFileSync('docker', ['stop', HUB2_CONTAINER], { encoding: 'utf8' });
+        hub2Stopped = true;
+      }
+    } catch (err) {
+      console.warn(`could not stop hub2 (${HUB2_CONTAINER}): ${(err as Error).message}`);
+    }
+  }, 60_000);
+
+  afterAll(() => {
+    if (!hub2Stopped) return;
+    try {
+      execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
+    } catch (err) {
+      console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
+    }
+  }, 60_000);
 
   afterEach(async () => {
     for (const c of bouncers) {
@@ -207,24 +263,25 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
       try { c.close(); } catch { /* closed */ }
     }
     await restoreLinks([LEAF_NAME, SLOT_NAME]);
-    if (hubHoldShort) {
+    for (const [short, where] of [[hubHoldShort, 'hub'], [leafHoldShort, 'leaf']] as const) {
+      if (!short) continue;
       try {
-        const op = await ircOper();
+        const op = where === 'hub'
+          ? await ircOper()
+          : (await createLeafOperClient(leafAddress().host, leafAddress().port)) as unknown as RawSocketClient;
         for (let i = 0; i < 3; i++) {
-          op.send(`SET BOUNCER_SESSION_HOLD ${DEFAULT_HOLD_SECS}`);
-          op.clearRawBuffer();
-          op.send('GET BOUNCER_SESSION_HOLD');
-          const got = await op.waitForLine(/ 284 .*BOUNCER_SESSION_HOLD/, 8000).catch(() => '');
+          const got = await setHold(op, DEFAULT_HOLD_SECS);
           if (new RegExp(`: ${DEFAULT_HOLD_SECS}$`).test(got)) break;
-          if (i === 2) console.warn(`the hub's BOUNCER_SESSION_HOLD is not back at ${DEFAULT_HOLD_SECS}: ${got}`);
+          if (i === 2) console.warn(`the ${where}'s BOUNCER_SESSION_HOLD is not back at ${DEFAULT_HOLD_SECS}: ${got}`);
         }
         op.send('QUIT');
         op.close();
       } catch (err) {
-        console.warn(`could not reset the hub's BOUNCER_SESSION_HOLD: ${(err as Error).message}`);
+        console.warn(`could not reset the ${where}'s BOUNCER_SESSION_HOLD: ${(err as Error).message}`);
       }
-      hubHoldShort = false;
     }
+    hubHoldShort = false;
+    leafHoldShort = false;
     if (ghosts.length > 0) {
       await sleep(1000);
       let hubOp: RawSocketClient | null = null;
@@ -314,10 +371,7 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
 
     // The hub's hold is short, so the case can wait for it to run out.
     hubHoldShort = true;
-    hubOper.send(`SET BOUNCER_SESSION_HOLD ${SHORT_HOLD_SECS}`);
-    hubOper.clearRawBuffer();
-    hubOper.send('GET BOUNCER_SESSION_HOLD');
-    expect(await hubOper.waitForLine(/ 284 .*BOUNCER_SESSION_HOLD/, 8000), "the hub's hold is short")
+    expect(await setHold(hubOper, SHORT_HOLD_SECS), "the hub's hold is short")
       .toMatch(new RegExp(`: ${SHORT_HOLD_SECS}$`));
 
     // P1 on the hub (hold on, in the channel); A2 attaches on the hub as
@@ -400,6 +454,7 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
       }
     }
     expect(hubPrimary, "the hub promoted A2 when its hold ran out").toBe(a2Num);
+    expect(await linkPresent(hubOper, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
     await sleep(2000);
     let leafPrimary = '';
     for (let i = 0; i < 5 && leafPrimary !== a2Num; i++) {
@@ -491,13 +546,16 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     await sleep(5000);
 
     // The relink: the hub's burst announced C as the ghost's alias, then
-    // the hub's held copy yielded to A and announced C as A's alias. (The
-    // first is soft: a burst the hub holds back until after the yield
-    // announces C as A's alias only.)
+    // the hub's held copy yielded to A and announced C as A's alias. (With
+    // hub2 off nothing holds the hub's burst back past the yield.)
+    expect(await linkPresent(hubOper, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
     const leafWire = parsedServerLines('nefarious2', sinceIso);
     const bxc = bxcOf(leafWire, cNum).map(bxcPrimary);
-    expect.soft(bxc[0], "the leaf was told of C first as the ghost's alias (the burst)").toBe(ghostNum);
+    expect(bxc[0], "the leaf was told of C first as the ghost's alias (the burst)").toBe(ghostNum);
     expect(bxc[bxc.length - 1], "and last as A's (the yield)").toBe(aNum);
+    // So the second BX C named an alias the leaf knew: it re-filed it.
+    expect(userLogLines('nefarious2', [`re-files alias ${cNum} `, `as an alias of ${aNum} `, ` in ${sess}`]),
+      "the leaf's log names the re-file of C under A").toHaveLength(1);
 
     // C, the hub's device, follows A: renamed to Y (its own socket told).
     expect(closedOrKilled(c, mC), 'C is not closed').toEqual([]);
@@ -523,6 +581,149 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
     expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
   }, 300_000);
+
+  it("a copy held on the leaf whose only live device is the hub's ends at its hold's end: that device is never moved under the leaf's nick", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const X = uniqueNick('bn');
+    const Y = uniqueNick('bo');
+    const chan = uniqueChannel('w3bn');
+    const { host: leafHost, port: leafPort } = leafAddress();
+    // The leaf's hold runs out well before the hub's.
+    const LEAF_HOLD_SECS = 45;
+    const HUB_HOLD_SECS = 90;
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    hubHoldShort = true;
+    leafHoldShort = true;
+    expect(await setHold(hubOper, HUB_HOLD_SECS), "the hub's hold is short").toMatch(new RegExp(`: ${HUB_HOLD_SECS}$`));
+    expect(await setHold(leafOper, LEAF_HOLD_SECS), "the leaf's hold is shorter").toMatch(new RegExp(`: ${LEAF_HOLD_SECS}$`));
+
+    // P on the hub (hold on, in the channel), A its alias on the leaf, C a
+    // second alias on the hub.
+    const r1 = await createSaslBouncerClient(account, password, { nick: X });
+    const p1 = r1.client;
+    bouncers.push(p1);
+    expect(r1.nick, 'P registered as X').toBe(X);
+    expect(await bouncerEnableHold(p1)).toBe(true);
+    ghosts.push({ on: 'hub', nick: X }, { on: 'leaf', nick: Y });
+    const sess = (await bouncerInfo(p1))?.sessionId ?? '';
+    p1.send(`JOIN ${chan}`);
+    await p1.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    await sleep(1000);
+    const ra = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('bp') });
+    const a = ra.client;
+    bouncers.push(a);
+    expect(await liveCount(p1, 2), 'A attached on the leaf (live=2)').toBe(2);
+    const rc = await createSaslBouncerClient(account, password, { nick: uniqueNick('bq') });
+    const c = rc.client;
+    bouncers.push(c);
+    expect(await liveCount(p1, 3), 'C attached on the hub (live=3)').toBe(3);
+    const cNum = (await check(hubOper, X)).aliases.find(al => al.server === HUB_NAME)?.numeric ?? '';
+    expect(cNum, "C is the hub session's local alias").toMatch(NUMERIC);
+
+    // A split: the leaf promotes A, which takes Y, and A's socket drops (the
+    // leaf holds the session as Y); P's socket drops (the hub holds it as
+    // X, C live). One session, held on both servers under two nicks.
+    let hubGhost = '';
+    let leafGhost = '';
+    let mC = 0;
+    let sinceIso = '';
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      let where: string | null = null;
+      for (let i = 0; i < 10 && where !== LEAF_NAME; i++) {
+        where = await whoisServer(leafOper, X);
+        if (where !== LEAF_NAME) await sleep(500);
+      }
+      expect(where, 'the leaf promoted A').toBe(LEAF_NAME);
+      await renick(a, Y);
+      disconnectAbruptly(a);
+      bouncers.splice(bouncers.indexOf(a), 1);
+      expect(await waitSessionState(leafOper, Y, /HOLDING/), 'the leaf holds the session as Y').toMatch(/HOLDING/);
+      leafGhost = (await check(leafOper, Y)).primary?.numeric ?? '';
+      expect(leafGhost, "the leaf's ghost").toMatch(NUMERIC);
+      disconnectAbruptly(p1);
+      bouncers.splice(bouncers.indexOf(p1), 1);
+      expect(await waitSessionState(hubOper, X, /HOLDING/), 'the hub holds the session as X, C live').toMatch(/HOLDING/);
+      hubGhost = (await check(hubOper, X)).primary?.numeric ?? '';
+      expect(hubGhost, "the hub's ghost").toMatch(NUMERIC);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      mC = c.allParsedLines.length;
+      sinceIso = new Date().toISOString();
+    });
+    await sleep(3000);
+    expect(await sessionState(leafOper, Y), "the leaf's copy still holds (the relink came first)").toMatch(/HOLDING/);
+
+    // The leaf's hold runs out: Y leaves.
+    let leafY: string | null = '?';
+    for (let i = 0; i < 30 && leafY !== null; i++) {
+      await sleep(5000);
+      try {
+        leafY = await whoisServer(leafOper, Y);
+      } catch {
+        leafY = '?'; // no answer in time (a purge stall): ask again
+      }
+    }
+    expect(leafY, "the leaf's ghost Y left when its hold ran out").toBeNull();
+    await sleep(2000);
+    expect(await linkPresent(hubOper, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
+
+    // Its copy ended there: no server was told to make C the face of the
+    // leaf's ghost, and C is not KILLed.
+    const bxpYC = new RegExp(`^(?:@\\S+ )?\\S+ BX P ${reEscape(leafGhost)} ${reEscape(cNum)} `);
+    for (const ctr of ['nefarious', 'nefarious2', 'nefarious-upstream'] as const) {
+      expect(parsedServerLines(ctr, sinceIso).filter(l => bxpYC.test(l)),
+        `no BX P of the leaf's ghost to C reached ${ctr}`).toEqual([]);
+    }
+    expect(closedOrKilled(c, mC), 'C is not closed').toEqual([]);
+    expect(await answers(c, 'leaf-end-c'), 'C answers').toBe(true);
+    // The slot holds the hub's X and no Y.
+    expect(await whoisServer(slotObs, X), 'the slot places X on the hub').toBe(HUB_NAME);
+    expect(await whoisServer(slotObs, Y), 'the slot has no Y').toBeNull();
+    // The hub's copy is untouched: its ghost holds X, C its alias.
+    const hubX = await check(hubOper, X);
+    expect(hubX.primary?.numeric, "the hub's X is still its held ghost").toBe(hubGhost);
+    expect(hubX.aliases.find(al => al.numeric === cNum)?.primaryNumeric, "C is still the ghost's alias")
+      .toBe(hubGhost);
+    expect(await checkSessionId(hubOper, X), 'under the session id').toBe(sess);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the leaf's end").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the leaf's end").toEqual(NO_DRIFT);
+
+    // The hub's hold runs out: it promotes C, its own device, under X.
+    let hubPrimary = '';
+    for (let i = 0; i < 40 && hubPrimary !== cNum; i++) {
+      await sleep(5000);
+      try {
+        hubPrimary = (await check(hubOper, X)).primary?.numeric ?? '';
+      } catch {
+        hubPrimary = ''; // no answer in time (a purge stall): ask again
+      }
+    }
+    expect(hubPrimary, 'the hub promoted C when its hold ran out').toBe(cNum);
+    await sleep(2000);
+    expect(lastNick(c).toLowerCase(), 'C carries X').toBe(X.toLowerCase());
+    expect(await whoisServer(hubOper, X), 'the hub places X on itself').toBe(HUB_NAME);
+    expect(await whoisServer(leafOper, X), 'the leaf places X on the hub').toBe(HUB_NAME);
+    expect(await whoisServer(slotObs, X), 'the slot places X on the hub').toBe(HUB_NAME);
+    expect(await whoisServer(leafOper, Y), 'the leaf has no Y').toBeNull();
+    expect(await whoisServer(slotObs, Y), 'the slot has no Y').toBeNull();
+    const o3 = await createOperClient();
+    clients.push(o3 as unknown as RawSocketClient);
+    expect(await x3Numnick(o3, X), "X3 holds C's numeric for X").toBe(cNum);
+    expect(closedOrKilled(c, mC), 'C is never closed').toEqual([]);
+    expect(await answers(c, 'hub-end-c'), 'C answers').toBe(true);
+    for (const ctr of ['nefarious', 'nefarious2', 'nefarious-upstream'] as const) {
+      expect(killsOf(parsedServerLines(ctr, sinceIso), [cNum]), `no KILL of C reached ${ctr}`).toEqual([]);
+    }
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the promote").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
+  }, 480_000);
 
   it("the re-announce after a kept-apart session ends carries the session's aliases: the peer files them under the primary's nick", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
@@ -595,6 +796,7 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     await sleep(1500);
 
     // The hub's session ends (a KILL of its held ghost ends it, A2 too).
+    expect(await linkPresent(hubOper, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
     const sinceIso = new Date().toISOString();
     const mA2 = a2.allParsedLines.length;
     hubOper.send(`KILL ${X} :burst-held-alias: end the hub's session`);
