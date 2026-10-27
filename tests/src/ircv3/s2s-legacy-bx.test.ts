@@ -34,9 +34,9 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * evilnet/nefarious2 comparison link, port 6671) received BX C, BX U
  * (cc=/ta=/kcid=/caps=/aw=/la=), BX X, BX N and BX V lines its own
  * handler never acts on -- bytes spent for nothing, and in the BX X
- * case, a destroy token with no legacy-side effect at all since the
- * slot already cleaned the client up via the paired BX P it also
- * receives.
+ * case, a destroy token with no legacy-side effect at all: the slot
+ * never knew an alias (aliases are introduced by BX C alone), and a
+ * face it knew leaves it with a Q.
  *
  * invariant #10 (bouncer-architecture skill): the alias->primary egress
  * rewrite in sendcmdto_serv_butone()/_v3() is preserved verbatim by this

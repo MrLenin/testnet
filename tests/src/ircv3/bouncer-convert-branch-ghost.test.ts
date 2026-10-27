@@ -205,6 +205,10 @@ describe('Bouncer BX C convert-in-place: never reached by the everyday flows', (
       const testnetAlias = await createSaslBouncerClient(acct.account, acct.password, { nick });
       clients.push(testnetAlias.client);
       await new Promise(r => setTimeout(r, 1500));
+      // Not vacuous on the leaf either: its debug log is read, and it shows
+      // the hub alias's BX C this scenario sent it.
+      expect(logLines('nefarious2', sinceIso, /BX C: processing alias=/).length,
+        "the leaf's debug log shows the hub alias's BX C").toBeGreaterThan(0);
       assertNoConvert('D: leaf-first attach', sinceIso);
       try { await bouncerDisableHold(leafPrimary.client); } catch { /* ignore */ }
       testnetAlias.client.close();
