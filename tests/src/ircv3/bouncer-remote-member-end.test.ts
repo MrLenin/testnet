@@ -328,7 +328,10 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(info1?.state, 'P1 is in no session').toBe('none');
     expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
     expect(await whoisServer(leafOper, X), 'the leaf still places X on the hub').toBe(HUB_NAME);
-    expect(p1Num, "P1's numeric").toMatch(NUMERIC);
+    p1.send('PING :rme-p1-carries-on');
+    expect((await p1.waitForParsedLine(m => m.command === 'PONG'
+      && (m.params[m.params.length - 1] ?? '') === 'rme-p1-carries-on', 8000).catch(() => null)) !== null,
+    'P1 answers').toBe(true);
   }, 240_000);
 
   it("a same-account oper on the leaf ends a session the hub holds as a ghost: the end goes to the hub, which ends it -- the ghost leaves", async (ctx) => {
@@ -374,6 +377,7 @@ describe('bouncer: only the server holding a session ends it', () => {
     L.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await L.waitForLine(/ 381 /, 8000);
     const mL = L.allParsedLines.length;
+    const sinceIso = new Date(Date.now() - 1000).toISOString();
     expect(await bouncerCmd(L, `DISCONNECT ${sess}`), 'the leaf took the DISCONNECT').toMatch(/SESSION_DISCONNECTED/);
 
     // The hub holds the session as a ghost: the end goes there, and the
@@ -384,7 +388,10 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(await sessionState(hubOper, X), "the hub's record is gone").toBe('');
     expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
     expect(closedOrKilled(L, mL), 'L, which asked, is not closed').toEqual([]);
-    expect(ghostNum, "the hub's ghost").toMatch(NUMERIC);
+    // It left as a user does: the slot, which knew it by N, heard its QUIT.
+    const slotLines = await waitParsedServerLines(SLOT.container, sinceIso,
+      ls => quitsOf(ls, ghostNum).length > 0, 10_000);
+    expect(quitsOf(slotLines, ghostNum), "the slot heard the ghost's QUIT").toHaveLength(1);
   }, 240_000);
 
   /**

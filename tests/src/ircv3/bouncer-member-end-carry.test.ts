@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import tls from 'node:tls';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -84,8 +85,11 @@ const HUB_CONTAINER = 'nefarious';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NETEM = path.resolve(HERE, '../../../scripts/netem-link.sh');
 
-/** Where a leaf-local Kill block goes: an include the leaf's ircd.conf
- * reads (empty on the bed; gitsync is off), so a REHASH applies it. */
+/** Where the case's Kill block goes: an include every fork server's
+ * ircd.conf reads (empty on the bed; gitsync is off).  It sits on a volume
+ * the hub shares, so the block is not leaf-local by itself: only the leaf
+ * is REHASHed, and the case asserts that the hub ended the session because
+ * the leaf asked it to (its BS E), not by a K-line of its own. */
 const LEAF_KILL_INCLUDE = '/home/nefarious/ircd/gitsync/gitsync.conf';
 
 /** Clear every delay on both fork servers (never leave one behind). */
@@ -181,6 +185,51 @@ async function reply(c: RawSocketClient, line: string, done: (raw: string) => bo
   }
 }
 
+/** A TLS connection to the hub's Bouncer-class port (6697, a class that
+ * enforces persistence) that logs in with SASL PLAIN. */
+async function tlsSaslClient(account: string, password: string, nick: string): Promise<{
+  sock: tls.TLSSocket; send: (l: string) => void; lines: string[];
+  waitFor: (re: RegExp, from?: number, ms?: number) => Promise<string>;
+}> {
+  const lines: string[] = [];
+  let buf = '';
+  const sock = tls.connect({ host: '127.0.0.1', port: 6697, rejectUnauthorized: false });
+  const send = (l: string): void => { sock.write(l + '\r\n'); };
+  sock.on('data', d => {
+    buf += d.toString();
+    let i: number;
+    while ((i = buf.indexOf('\r\n')) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      if (line.startsWith('PING')) { send('PONG' + line.slice(4)); continue; }
+      lines.push(line);
+    }
+  });
+  sock.on('error', () => { /* closed under us */ });
+  await new Promise<void>((res, rej) => { sock.once('secureConnect', () => res()); sock.once('error', rej); });
+  const waitFor = async (re: RegExp, from = 0, ms = 10_000): Promise<string> => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const hit = lines.slice(from).find(l => re.test(l));
+      if (hit) return hit;
+      await sleep(100);
+    }
+    throw new Error(`timed out waiting for ${re}; since ${from}: ${JSON.stringify(lines.slice(from))}`);
+  };
+  send('CAP REQ :sasl');
+  send(`NICK ${nick}`);
+  send(`USER ${nick} 0 * :w3t12b enforced`);
+  await waitFor(/ CAP .* ACK /);
+  send('AUTHENTICATE PLAIN');
+  await waitFor(/^AUTHENTICATE/);
+  send('AUTHENTICATE ' + Buffer.from(`${account}\0${account}\0${password}`).toString('base64'));
+  await waitFor(/ 903 /);
+  send('CAP END');
+  await waitFor(/ 001 /, 0, 15_000);
+  await sleep(1000);
+  return { sock, send, lines, waitFor };
+}
+
 /** A SASL client of `account` registered with realname `gecos` (createSaslBouncerClient's steps). */
 async function saslWithRealname(account: string, password: string, nick: string, gecos: string,
   host = PRIMARY_SERVER.host, port = PRIMARY_SERVER.port): Promise<RawSocketClient> {
@@ -204,6 +253,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
   const accounts: { account: string; password: string }[] = [];
+  const tlsSocks: tls.TLSSocket[] = [];
   let hub2Stopped = false;
   let leafKill = false;
 
@@ -261,6 +311,10 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       try { c.send('QUIT'); } catch { /* gone */ }
       try { c.close(); } catch { /* closed */ }
     }
+    for (const t of tlsSocks) {
+      try { t.write('QUIT\r\n'); t.end(); } catch { /* gone */ }
+    }
+    tlsSocks.length = 0;
     await sleep(1000);
     // Leave the pool account with no session on either server.
     for (const a of accounts) {
@@ -506,13 +560,14 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     await noDrift(ops.hubOp, ops.leafOp, 'after the ORESET');
   }, 120_000);
 
-  it("a leaf-local K-line of the leaf's device ends the whole session: the hub ends it, its primary with the ban's reason", async (ctx) => {
+  it("a K-line on the leaf of the leaf's device ends the whole session: the hub ends it, its primary with the ban's reason", async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const ops = await opers();
     const sinceIso = new Date(Date.now() - 1000).toISOString();
     // P's realname is unique; A, its device on the leaf, takes it. A
-    // Kill block on the leaf by that realname matches A alone (every bed
-    // client shares one IP, so a G- or Z-line cannot single a device out).
+    // Kill block by that realname, applied by a REHASH of the leaf only,
+    // matches A alone there (every bed client shares one IP, so a G- or
+    // Z-line cannot single a device out).
     const gecos = `w3t12b ban ${uniqueNick('rn')}`;
     const { p, c, a, X, sess, pNum } = await threeDevices(account, password, ops.hubOp, gecos);
 
@@ -524,7 +579,11 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     ops.leafOp.send('REHASH');
     expect(await errorLine(a, mA, 8000), 'A, the leaf\'s device, was K-lined').toMatch(/K-lined/);
     expect(await errorLine(p, mP, 6000), 'P, the primary on the hub, ended with the ban\'s reason').toMatch(/K-lined/);
-    expect(await errorLine(c, mC, 6000), "C, the hub's device, ended with the session").toMatch(/ERROR/);
+    expect(await errorLine(c, mC, 6000), "C, the hub's device, ended with the ban's reason").toMatch(/K-lined/);
+    // The hub ended it because the leaf carried the end to it, not by a
+    // K-line of its own.
+    expect(userLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (reset): it ends here`]).length,
+      'the hub ended the session at the leaf\'s request').toBeGreaterThan(0);
     bouncers.length = 0;
     await sleep(1500);
     expect(await whoisServer(ops.hubOp, X), 'X is gone from the hub').toBeNull();
@@ -541,7 +600,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
   it('after a deauth the devices stay until their primary leaves, and do not follow its nick (the accepted limbo)', async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const ops = await opers();
-    const { p, c, a, X, sess } = await threeDevices(account, password, ops.hubOp);
+    const { p, c, a, sess } = await threeDevices(account, password, ops.hubOp);
 
     // The deauth (an account disable: connections stay, the session goes).
     expect(await postWebhook(accountDisabledEvent(account), 'nefarious')).toBe(200);
@@ -574,7 +633,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     await sleep(1500);
     expect(await whoisServer(ops.hubOp, Y), 'Y is gone from the hub').toBeNull();
     expect(await whoisServer(ops.leafOp, Y), 'Y is gone from the leaf').toBeNull();
-    expect(await whoisServer(ops.slotOp, X), 'X is gone from the slot').toBeNull();
+    expect(await whoisServer(ops.slotOp, Y), 'Y is gone from the slot').toBeNull();
     await noDrift(ops.hubOp, ops.leafOp, 'after the primary left');
   }, 120_000);
   /** The session id `op`'s CHECK shows for the client `nick` itself ('' when none, or no such nick). */
@@ -695,5 +754,50 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect((await bouncerInfo(p))?.state, 'P is in no session').toBe('none');
     await noRecords(ops.hubOp, ops.leafOp, sess, 'after the hold-off');
     await noDrift(ops.hubOp, ops.leafOp, 'after the hold-off');
+  }, 120_000);
+  it("PERSISTENCE DETACH from the leaf's device of a session the hub holds for an enforcing class: the hub refuses it, as its own command would be", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    // P on the hub's Bouncer-class port: a class that enforces persistence,
+    // so the hub's record is enforced (a DETACH there is refused).
+    const X = uniqueNick('mt');
+    const p = await tlsSaslClient(account, password, X);
+    tlsSocks.push(p.sock);
+    let sess = '';
+    for (let i = 0; i < 10 && !sess; i++) {
+      const mark = p.lines.length;
+      p.send('BOUNCER INFO');
+      const line = await p.waitFor(/state=/, mark, 5000).catch(() => '');
+      sess = /session=(\S+)/.exec(line)?.[1] ?? '';
+      if (!sess) {
+        p.send('BOUNCER SET HOLD on');
+        await sleep(500);
+      }
+    }
+    expect(sess, "P's session on the hub").not.toBe('');
+    // A on the leaf's plain port (not enforcing) attaches as P's device.
+    const ra = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('mu') });
+    const a = ra.client;
+    bouncers.push(a);
+    expect(await liveCount(a, 2), 'A attached on the leaf (live=2)').toBe(2);
+
+    const mA = a.allParsedLines.length;
+    const mP = p.lines.length;
+    // The leaf's copy is not enforced, so it takes the DETACH and sends the
+    // end to the hub, which refuses it.
+    expect(await reply(a, 'PERSISTENCE DETACH', r => / PERSISTENCE DETACH /.test(r) || / FAIL PERSISTENCE /.test(r)),
+      'the leaf took the DETACH').toMatch(/PERSISTENCE DETACH OK/);
+    await sleep(3000);
+    expect(closedOrKilled(a, mA), 'A is not closed').toEqual([]);
+    expect(await answers(a, 'me-enf-a'), 'A answers').toBe(true);
+    expect(p.lines.slice(mP).filter(l => /^ERROR/.test(l)), 'P is not closed').toEqual([]);
+    expect(await sessionRows(ops.hubOp, sess), "the hub's record stands").not.toEqual([]);
+    expect(await sessionRows(ops.leafOp, sess), "the leaf's record stands").not.toEqual([]);
+    expect(await liveCount(a, 2), 'the session still has both connections').toBe(2);
+    expect(userLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (detach): refused`]).length,
+      'the hub refused the end').toBeGreaterThan(0);
+    await noDrift(ops.hubOp, ops.leafOp, 'after the refused DETACH');
   }, 120_000);
 });
