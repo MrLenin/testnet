@@ -183,6 +183,20 @@ function userLog(container: string, parts: string[]): string[] {
   return out.split('\n').filter(l => parts.every(p => l.includes(p)));
 }
 
+/** The idents an oper's CHECK nick!*@* lists for every client named `nick` (primaries and aliases), sorted. */
+async function identsOf(op: RawSocketClient, nick: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send(`CHECK ${nick}!*@*`);
+  // "Matching records found:: <n>" then RPL_ENDOFCHECK (291); no match is ERR_SEARCHNOMATCH (292).
+  await op.waitForParsedLine(m => m.command === '291' || m.command === '292', 8000);
+  const re = new RegExp(`^\\d+\\s+${reEscape(nick)}\\s+(\\S+)\\s+\\S+$`, 'i');
+  return op.allParsedLines.slice(mark)
+    .map(m => re.exec((m.params[m.params.length - 1] ?? '').trim())?.[1])
+    .filter((s): s is string => s !== undefined)
+    .sort();
+}
+
 /** Poll BOUNCER INFO on `c` until its session reports `live` connections (~10 s); the last count. */
 async function waitLive(c: RawSocketClient, live: number): Promise<number> {
   let n = 0;
@@ -625,6 +639,10 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
    * Now A2 follows P1 as well: its socket is told of the rename by the
    * nick it had (":B!... NICK A"), it is filed as P1's alias on both
    * servers, and a NICK of P1 reaches it (lockstep).
+   *
+   * W3 12c-2a: P2 and A2 also take P1's face (its ident, A) on both
+   * servers -- before, the leaf kept P2's (B) for both and the hub kept it
+   * for A2 -- and each, having chghost, is told by the ident it had.
    */
   it("the demoted primary's own device follows the survivor: told of the rename, filed as its alias on both servers, and in lockstep after", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
@@ -661,13 +679,14 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
     let mA = 0;
     await acrossASplit(hubOper, LEAF_NAME, async () => {
       await sleep(1500);   // P2's nick is the newer (lastnick has 1 s resolution)
-      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: B });
+      const r2 = await createSaslBouncerClient(account, password,
+        { host: leafHost, port: leafPort, nick: B, extraCaps: ['chghost'] });
       p2 = r2.client;
       bouncers.push(p2);
       expect(r2.nick, 'P2 registered as B on the leaf').toBe(B);
       expect(await bouncerEnableHold(p2)).toBe(true);
       const ra = await createSaslBouncerClient(account, password,
-        { host: leafHost, port: leafPort, nick: uniqueNick('dm') });
+        { host: leafHost, port: leafPort, nick: uniqueNick('dm'), extraCaps: ['chghost'] });
       a2 = ra.client;
       bouncers.push(a2);
       expect(await waitLive(p2, 2), "A2 attached to P2's session").toBe(2);
@@ -677,6 +696,7 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
       a2Num = st.aliases.find(al => al.locality === 'local')?.numeric ?? '';
       expect(a2Num, "A2 is P2's alias on the leaf").toMatch(NUMERIC);
       expect(lastNick(a2).toLowerCase(), 'A2 carries B').toBe(B.toLowerCase());
+      expect(await identsOf(leafOper, B), "P2 and A2 carry P2's ident").toEqual([B, B]);
       if (hub2WasLinked) await dropHub2(hubOper);
       m1 = p1.allParsedLines.length;
       m2 = p2.allParsedLines.length;
@@ -711,6 +731,21 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
         .toBe(p1Num);
       expect.soft(st.aliases.find(al => al.numeric === a2Num)?.nick?.toLowerCase(), `the ${name}'s A2 carries A`)
         .toBe(A.toLowerCase());
+    }
+
+    // The face (W3 12c-2a, the alias core): every connection named A
+    // carries P1's ident (A) on both servers. P2 and A2 are each told once,
+    // after the rename, under the ident they had (":A!B@host CHGHOST A host").
+    expect.soft(await identsOf(leafOper, A), "the leaf's every A carries P1's ident").toEqual([A, A, A]);
+    expect.soft(await identsOf(hubOper, A), "the hub's every A carries P1's ident").toEqual([A, A, A]);
+    const chghost = new RegExp(`^(?:@\\S+ )?:${reEscape(A)}!${reEscape(B)}@\\S+ CHGHOST ${reEscape(A)} \\S+$`, 'i');
+    for (const [who, c, mark] of [['P2', p2, m2], ['A2', a2, mA]] as const) {
+      const told = c.allParsedLines.slice(mark).filter(m => m.command === 'CHGHOST').map(m => m.raw);
+      expect.soft(told, `${who} was told of its new ident once`).toHaveLength(1);
+      expect.soft(told[0] ?? '', `${who}'s CHGHOST names the ident it had`).toMatch(chghost);
+      // The rename first, then the face.
+      const lines = c.allParsedLines.slice(mark).map(m => m.command);
+      expect.soft(lines.indexOf('NICK'), `${who} hears the rename before the CHGHOST`).toBeLessThan(lines.indexOf('CHGHOST'));
     }
 
     // Lockstep: P1's nick change reaches both devices.

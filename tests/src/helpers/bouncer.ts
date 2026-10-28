@@ -74,6 +74,10 @@ export async function createSaslBouncerClient(
     extraCaps?: string[];
     host?: string;
     port?: number;
+    /** USER ident (default: the nick). */
+    user?: string;
+    /** Realname (default: "Test User"). */
+    realname?: string;
   } = {}
 ): Promise<BouncerClientResult> {
   const {
@@ -81,6 +85,8 @@ export async function createSaslBouncerClient(
     extraCaps = [],
     host = PRIMARY_SERVER.host,
     port = PRIMARY_SERVER.port,
+    user,
+    realname,
   } = options;
 
   const client = await createRawSocketClient(host, port);
@@ -95,7 +101,7 @@ export async function createSaslBouncerClient(
   }
 
   client.capEnd();
-  client.register(nick);
+  client.register(nick, user, realname);
   /* The actual nick we end up with may differ from `nick` if the server
    * revived a HOLDING ghost for this account (the ghost's nick wins —
    * the bouncer is what owns identity once the session exists).  Read

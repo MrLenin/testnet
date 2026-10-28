@@ -117,6 +117,54 @@ async function answers(c: RawSocketClient, token: string): Promise<boolean> {
   }
 }
 
+/** NAMES `chan` as `c` sees it: the member tokens ("@nick", "nick"), sorted. */
+async function names(c: RawSocketClient, chan: string): Promise<string[]> {
+  c.clearRawBuffer();
+  const mark = c.allParsedLines.length;
+  c.send(`NAMES ${chan}`);
+  await c.waitForParsedLine(m => m.command === '366', 8000);
+  return c.allParsedLines.slice(mark).filter(m => m.command === '353')
+    .flatMap(m => (m.params[m.params.length - 1] ?? '').split(' ').filter(Boolean))
+    .sort();
+}
+
+/**
+ * The member rows of an oper's CHECK `chan` for `nick`: '~' for an alias
+ * membership, '@' or '+' for a real one with that status, ' ' for a plain
+ * one (RPL_CHANUSER: "<oplvl> <clones><zombie><status><nick> (...)").
+ */
+async function chanRows(op: RawSocketClient, chan: string, nick: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send(`CHECK ${chan}`);
+  await op.waitForParsedLine(m => /Total users::/.test(m.params[m.params.length - 1] ?? ''), 8000);
+  const re = new RegExp(`([~@%+ ])${reEscape(nick)} \\(`, 'i');
+  return op.allParsedLines.slice(mark).filter(m => m.command === '287')
+    .map(m => re.exec(m.params[m.params.length - 1] ?? '')?.[1])
+    .filter((s): s is string => s !== undefined)
+    .sort();
+}
+
+/** The idents an oper's CHECK nick!*@* lists for every client named `nick` (primaries and aliases). */
+async function identsOf(op: RawSocketClient, nick: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send(`CHECK ${nick}!*@*`);
+  // "Matching records found:: <n>" then RPL_ENDOFCHECK (291); no match is ERR_SEARCHNOMATCH.
+  await op.waitForParsedLine(m => m.command === '291' || m.command === '292', 8000);
+  const re = new RegExp(`^\\d+\\s+${reEscape(nick)}\\s+(\\S+)\\s+\\S+$`, 'i');
+  return op.allParsedLines.slice(mark)
+    .map(m => re.exec((m.params[m.params.length - 1] ?? '').trim())?.[1])
+    .filter((s): s is string => s !== undefined)
+    .sort();
+}
+
+/** The P10 lines among `lines` that name `numeric` as their source or as a word. */
+function naming(lines: string[], numeric: string): string[] {
+  const re = new RegExp(`(?:^| |:)${reEscape(numeric)}(?: |$)`);
+  return lines.filter(l => re.test(l.replace(/^@\S+ /, '')));
+}
+
 describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
   const clients: RawSocketClient[] = [];
   const bouncers: RawSocketClient[] = [];
@@ -291,6 +339,13 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
    * it as P2's alias, its PRIVMSG reaches the slot under P2's face, and,
    * when P2 quits, A1 -- the session's most recently active device -- is
    * promoted with no QUIT on the slot.
+   *
+   * W3 12c-2a: the slot renumbers P1's face to P2 in the channel P1 was
+   * in, with its op. The hub and the leaf hold the same (P2 a real member
+   * with P1's op, P1 and A1 alias members of it), so A1, promoted later,
+   * is a real member everywhere too. P1 and A1 take P2's face (its ident)
+   * on both servers, and a device with chghost is told. After the swap
+   * nothing on the slot names P1 or A1 until P2 leaves.
    */
   it("the losing primary's own device follows the winner: the leaf files it, its lines reach the slot, and it is promoted when the winner quits", async (ctx) => {
     if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
@@ -303,6 +358,9 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     const { account, password } = acc;
 
     const X = uniqueNick('sd');
+    // P1's and P2's idents differ: the face P1 and A1 take is visible.
+    const U1 = `u1${X.slice(-5)}`;
+    const U2 = `u2${X.slice(-5)}`;
     const chan = uniqueChannel('w3sd');
     const { host: leafHost, port: leafPort } = leafAddress();
 
@@ -334,7 +392,8 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
 
     await acrossASplit(hubOper, LEAF_NAME, async () => {
       // P2 on the leaf first: its nick TS is the older one.
-      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: X });
+      const r2 = await createSaslBouncerClient(account, password,
+        { host: leafHost, port: leafPort, nick: X, user: U2 });
       p2 = r2.client;
       bouncers.push(p2);
       expect(r2.nick, 'P2 registered as X on the leaf').toBe(X);
@@ -344,7 +403,7 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
 
       // lastnick has 1 s resolution: start P1 well over a second later.
       await sleep(1500);
-      const r1 = await createSaslBouncerClient(account, password, { nick: X });
+      const r1 = await createSaslBouncerClient(account, password, { nick: X, user: U1, extraCaps: ['chghost'] });
       p1 = r1.client;
       bouncers.push(p1);
       expect(r1.nick, 'P1 registered as X on the hub').toBe(X);
@@ -353,7 +412,7 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect(p1num, "P1 is the hub session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
 
       // A1, a second login on the hub: P1's device.
-      const ra = await createSaslBouncerClient(account, password, { nick: uniqueNick('se') });
+      const ra = await createSaslBouncerClient(account, password, { nick: uniqueNick('se'), extraCaps: ['chghost'] });
       a1 = ra.client;
       bouncers.push(a1);
       await sleep(1000);
@@ -361,10 +420,15 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       a1num = hubSt.aliases.find(al => al.locality === 'local')?.numeric ?? '';
       expect(a1num, "A1 is the hub session's local alias").toMatch(/^[A-Za-z0-9[\]]{5}$/);
       expect(lastNick(a1).toLowerCase(), 'A1 carries X').toBe(X.toLowerCase());
+      expect(await identsOf(hubOper, X), 'P1 and A1 carry P1\'s ident').toEqual([U1, U1]);
 
+      // P1 joins a channel of the slot's and is opped there.
       p1.send(`JOIN ${chan}`);
       await slotObs.waitForLine(new RegExp(`^(?:@\\S+ )?:${reEscape(X)}!\\S+ JOIN :?${reEscape(chan)}`, 'i'), 8000);
+      slotObs.send(`MODE ${chan} +o ${X}`);
+      await p1.waitForLine(new RegExp(` MODE ${reEscape(chan)} \\+o ${reEscape(X)}`, 'i'), 8000);
       await sleep(500);
+      expect(await names(slotObs, chan), 'the slot lists X opped').toContain(`@${X}`);
 
       if (hub2WasLinked) await dropHub2(hubOper);
 
@@ -395,6 +459,33 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect(leafSt.aliases.find(al => al.numeric === p1num)?.primaryNumeric, 'the leaf files P1 as P2\'s alias').toBe(p2num);
     expect.soft(leafSt.aliases.find(al => al.numeric === a1num)?.primaryNumeric, 'the leaf files A1 as P2\'s alias').toBe(p2num);
 
+    // The channel (W3 12c-2a): every server holds what the slot holds after
+    // the renumber -- X, opped. On the hub and the leaf X is P2, a real
+    // member with P1's op; P1 and A1 are its alias members.
+    const slotNames = await names(slotObs, chan);
+    expect(slotNames, 'the slot still lists X opped').toContain(`@${X}`);
+    expect.soft(await names(hubOper, chan), "the hub's NAMES match the slot's").toEqual(slotNames);
+    expect.soft(await names(leafOper, chan), "the leaf's NAMES match the slot's").toEqual(slotNames);
+    expect.soft(await chanRows(hubOper, chan, X), "the hub: P2 opped, P1 and A1 its alias members")
+      .toEqual(['@', '~', '~']);
+    expect.soft(await chanRows(leafOper, chan, X), "the leaf: P2 opped, P1 and A1 its alias members")
+      .toEqual(['@', '~', '~']);
+    // P2's own client is told it is in the channel.
+    expect.soft(p2.allParsedLines.slice(m2).some(m => m.command === 'JOIN'
+      && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase()), 'P2 was told it is in the channel').toBe(true);
+    expect.soft(await names(p2, chan), "P2's NAMES match the slot's").toEqual(slotNames);
+
+    // The face (W3 12c-2a, the alias core): P1 and A1 carry P2's ident on
+    // both servers, and each, having chghost, is told by the ident it had.
+    expect.soft(await identsOf(hubOper, X), "the hub's every X carries P2's ident").toEqual([U2, U2, U2]);
+    expect.soft(await identsOf(leafOper, X), "the leaf's every X carries P2's ident").toEqual([U2, U2, U2]);
+    const chghost = new RegExp(`^(?:@\\S+ )?:${reEscape(X)}!${reEscape(U1)}@\\S+ CHGHOST ${reEscape(U2)} \\S+$`, 'i');
+    for (const [who, c, mark] of [['P1', p1, m1], ['A1', a1, mA]] as const) {
+      const told = c.allParsedLines.slice(mark).filter(m => m.command === 'CHGHOST').map(m => m.raw);
+      expect.soft(told, `${who} was told of its new ident once`).toHaveLength(1);
+      expect.soft(told[0] ?? '', `${who}'s CHGHOST names the ident it had`).toMatch(chghost);
+    }
+
     // A1's line reaches the slot, under the face the slot holds for X.
     const marker = `w3sd-${Date.now()}`;
     a1.send(`PRIVMSG ${chan} :${marker}`);
@@ -419,6 +510,14 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
 
+    // Nothing on the slot names P1's or A1's numeric after the swap: no Q
+    // for either, and no line from A1 (its lines go out under P2's face).
+    const quiet = parsedServerLines(SLOT.container, sinceIso);
+    const swapAt = quiet.findIndex(l => bxP.test(l));
+    expect(swapAt, 'the swap is in the slot log').toBeGreaterThanOrEqual(0);
+    expect.soft(naming(quiet.slice(swapAt + 1), p1num), "nothing names P1's numeric on the slot after the swap").toEqual([]);
+    expect.soft(naming(quiet.slice(swapAt + 1), a1num), "nothing names A1's numeric on the slot after the swap").toEqual([]);
+
     // P2 quits: the leaf promotes the session's most recently active
     // device, A1 (it just spoke), and the slot renumbers X to it -- no QUIT.
     const obs2 = slotObs.allParsedLines.length;
@@ -440,10 +539,200 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       .filter(m => m.command === 'QUIT' && m.source?.nick?.toLowerCase() === X.toLowerCase())
       .map(m => m.raw);
     expect(gone, `the slot kept X in ${chan}`).toEqual([]);
+    // A1, promoted, is a real member of the channel, with the op, on all
+    // three; P1 stays its alias member.
+    const slotP = await names(slotObs, chan);
+    expect(slotP, 'the slot lists X opped after the promote').toContain(`@${X}`);
+    expect.soft(await names(hubOper, chan), "the hub's NAMES match the slot's after the promote").toEqual(slotP);
+    expect.soft(await names(leafOper, chan), "the leaf's NAMES match the slot's after the promote").toEqual(slotP);
+    expect.soft(await chanRows(hubOper, chan, X), 'the hub: A1 opped, P1 its alias member').toEqual(['@', '~']);
+    expect.soft(await chanRows(leafOper, chan, X), 'the leaf: A1 opped, P1 its alias member').toEqual(['@', '~']);
+    expect.soft(await names(a1, chan), "A1's NAMES match the slot's").toEqual(slotP);
     if (hub2WasLinked) await dropHub2(hubOper);
     expect.soft(await recountDrift(hubOper), "the hub's recount after the promote").toEqual(NO_DRIFT);
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
     const promoted: CountedMember[] = [{ role: 'live', home: HUB_NAME }, { role: 'alias', home: HUB_NAME }];
+    const hubP = expectedCounters(hubZ0, HUB_NAME, promoted);
+    expect.soft(await settledCounters(hubOper, hubP), "the hub's counters after the promote").toEqual(hubP);
+    const leafP = expectedCounters(leafZ0, LEAF_NAME, promoted);
+    expect.soft(await settledCounters(leafOper, leafP), "the leaf's counters after the promote").toEqual(leafP);
+  }, 300_000);
+  /**
+   * The other direction (W3 12c-2a): the leaf loses the same-nick merge.
+   *
+   * P2 logs in on the hub during a leaf split (the older nick); P1 and its
+   * device A1 log in on the leaf (newer), and P1 joins a channel of the
+   * leaf's, opped. At the relink the leaf demotes P1 into an alias of P2.
+   * The slot never knew P1 or its channel. Before 12c-2a nobody held the
+   * session in that channel but the leaf, as alias-only memberships of P1
+   * and A1: P2 joined it nowhere, and A1, promoted later, stayed an alias
+   * member on the leaf.
+   *
+   * Now the session's primary is a member of every channel P1 was in, with
+   * P1's op, on every server: the leaf converts P1's memberships into P2's,
+   * and the network learns it the way a device's own JOIN tells it (a J
+   * from the device toward P2's server, which joins its own P2 and relays
+   * it on to the slot), with a server MODE for the op. P1 and A1 stay its
+   * alias members; A1, promoted later, is a real member everywhere.
+   */
+  it('the leaf losing a same-nick merge: its primary\'s channel becomes the survivor\'s on every server, with its op', async (ctx) => {
+    if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+      console.warn('SKIPPED: needs the prod graph -- the slot (6671) or the leaf is not reachable');
+      ctx.skip();
+    }
+
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    const { account, password } = acc;
+
+    const X = uniqueNick('sr');
+    const U1 = `u1${X.slice(-5)}`;
+    const U2 = `u2${X.slice(-5)}`;
+    const chan = uniqueChannel('w3sr');
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    const hubZ0 = await stableCounters(hubOper);
+    const leafZ0 = await stableCounters(leafOper);
+
+    let p1!: RawSocketClient;
+    let p2!: RawSocketClient;
+    let a1!: RawSocketClient;
+    let p1num = '';
+    let p2num = '';
+    let a1num = '';
+    let m1 = 0;
+    let m2 = 0;
+    let mA = 0;
+    let sinceIso = '';
+
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      // P2 on the hub first: its nick TS is the older one.
+      const r2 = await createSaslBouncerClient(account, password, { nick: X, user: U2 });
+      p2 = r2.client;
+      bouncers.push(p2);
+      expect(r2.nick, 'P2 registered as X on the hub').toBe(X);
+      expect(await bouncerEnableHold(p2)).toBe(true);
+      p2num = (await check(hubOper, X)).primary?.numeric ?? '';
+      expect(p2num, "P2 is the hub session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+
+      await sleep(1500);
+      const r1 = await createSaslBouncerClient(account, password,
+        { host: leafHost, port: leafPort, nick: X, user: U1, extraCaps: ['chghost'] });
+      p1 = r1.client;
+      bouncers.push(p1);
+      expect(r1.nick, 'P1 registered as X on the leaf').toBe(X);
+      expect(await bouncerEnableHold(p1)).toBe(true);
+      p1num = (await check(leafOper, X)).primary?.numeric ?? '';
+      expect(p1num, "P1 is the leaf session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+      const ra = await createSaslBouncerClient(account, password,
+        { host: leafHost, port: leafPort, nick: uniqueNick('ss'), extraCaps: ['chghost'] });
+      a1 = ra.client;
+      bouncers.push(a1);
+      await sleep(1000);
+      a1num = (await check(leafOper, X)).aliases.find(al => al.locality === 'local')?.numeric ?? '';
+      expect(a1num, "A1 is the leaf session's local alias").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+
+      // A channel of the leaf's: the oper makes it, P1 joins and is opped.
+      leafOper.send(`JOIN ${chan}`);
+      await leafOper.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+      p1.send(`JOIN ${chan}`);
+      await leafOper.waitForLine(new RegExp(`^(?:@\\S+ )?:${reEscape(X)}!\\S+ JOIN :?${reEscape(chan)}`, 'i'), 8000);
+      leafOper.send(`MODE ${chan} +o ${X}`);
+      await p1.waitForLine(new RegExp(` MODE ${reEscape(chan)} \\+o ${reEscape(X)}`, 'i'), 8000);
+      await sleep(500);
+      expect(await chanRows(leafOper, chan, X), 'P1 opped, A1 its alias member').toEqual(['@', '~']);
+
+      if (hub2WasLinked) await dropHub2(hubOper);
+      m1 = p1.allParsedLines.length;
+      m2 = p2.allParsedLines.length;
+      mA = a1.allParsedLines.length;
+      sinceIso = new Date().toISOString();
+    });                   // relink: the leaf's D.2 finds P1 newer -> P1 becomes P2's alias
+    await sleep(5000);
+
+    expect(closedOrKilled(p1, m1), 'P1 survives').toEqual([]);
+    expect(closedOrKilled(p2, m2), 'P2 survives').toEqual([]);
+    expect(closedOrKilled(a1, mA), 'A1 survives').toEqual([]);
+    for (const [name, op] of [['hub', hubOper], ['leaf', leafOper]] as const) {
+      const st = await check(op, X);
+      expect(st.primary?.numeric, `the ${name}'s X is P2`).toBe(p2num);
+      expect(st.aliases.find(al => al.numeric === p1num)?.primaryNumeric, `the ${name} files P1 as P2's alias`).toBe(p2num);
+      expect.soft(st.aliases.find(al => al.numeric === a1num)?.primaryNumeric, `the ${name} files A1 as P2's alias`).toBe(p2num);
+    }
+
+    // The channel: X, opped, on all three. On the fork servers X is P2, a
+    // real member; P1 and A1 its alias members.
+    const slotNames = await names(slotObs, chan);
+    expect.soft(slotNames, 'the slot lists X opped').toContain(`@${X}`);
+    expect.soft(await names(hubOper, chan), "the hub's NAMES match the slot's").toEqual(slotNames);
+    expect.soft(await names(leafOper, chan), "the leaf's NAMES match the slot's").toEqual(slotNames);
+    expect.soft(await chanRows(hubOper, chan, X), 'the hub: P2 opped, P1 and A1 its alias members').toEqual(['@', '~', '~']);
+    expect.soft(await chanRows(leafOper, chan, X), 'the leaf: P2 opped, P1 and A1 its alias members').toEqual(['@', '~', '~']);
+    // P2's own client is told it is in the channel.
+    expect.soft(p2.allParsedLines.slice(m2).some(m => m.command === 'JOIN'
+      && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase()), 'P2 was told it is in the channel').toBe(true);
+    expect.soft(await names(p2, chan), "P2's NAMES match the slot's").toEqual(slotNames);
+
+    // The face: P1 and A1 carry P2's ident on both servers; each is told.
+    expect.soft(await identsOf(hubOper, X), "the hub's every X carries P2's ident").toEqual([U2, U2, U2]);
+    expect.soft(await identsOf(leafOper, X), "the leaf's every X carries P2's ident").toEqual([U2, U2, U2]);
+    const chghost = new RegExp(`^(?:@\\S+ )?:${reEscape(X)}!${reEscape(U1)}@\\S+ CHGHOST ${reEscape(U2)} \\S+$`, 'i');
+    for (const [who, c, mark] of [['P1', p1, m1], ['A1', a1, mA]] as const) {
+      const told = c.allParsedLines.slice(mark).filter(m => m.command === 'CHGHOST').map(m => m.raw);
+      expect.soft(told, `${who} was told of its new ident once`).toHaveLength(1);
+      expect.soft(told[0] ?? '', `${who}'s CHGHOST names the ident it had`).toMatch(chghost);
+    }
+
+    // Nothing KILLs or quits P2 on the slot, and the slot never hears P1 or A1.
+    const kill = new RegExp(`^(?:@\\S+ )?\\S+ D ${reEscape(p2num)}(?: |$)`);
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    expect(slotLines.filter(l => kill.test(l)), 'no KILL of P2 reached the slot').toEqual([]);
+    expect.soft(naming(slotLines, p1num), 'the slot never hears P1').toEqual([]);
+    expect.soft(naming(slotLines, a1num), 'the slot never hears A1').toEqual([]);
+
+    // The counters follow the roles; the conversion moved no client count.
+    if (hub2WasLinked) await dropHub2(hubOper);
+    const merged: CountedMember[] = [
+      { role: 'live', home: HUB_NAME }, { role: 'alias', home: LEAF_NAME }, { role: 'alias', home: LEAF_NAME }];
+    const hubMerged = expectedCounters(hubZ0, HUB_NAME, merged);
+    expect.soft(await settledCounters(hubOper, hubMerged), "the hub's counters after the merge").toEqual(hubMerged);
+    const leafMerged = expectedCounters(leafZ0, LEAF_NAME, merged);
+    expect.soft(await settledCounters(leafOper, leafMerged), "the leaf's counters after the merge").toEqual(leafMerged);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
+
+    // A1 speaks (the most active device), then P2 quits: A1 is promoted,
+    // and is a real member of the channel, with the op, everywhere.
+    a1.send(`PRIVMSG ${chan} :w3sr-${Date.now()}`);
+    await sleep(1000);
+    const mA2 = a1.allParsedLines.length;
+    p2.send('QUIT :w3 12c-2a winner leaves');
+    bouncers.splice(bouncers.indexOf(p2), 1);
+    let prim = '';
+    for (let i = 0; i < 30 && prim !== a1num; i++) {
+      await sleep(500);
+      prim = (await check(leafOper, X)).primary?.numeric ?? '';
+    }
+    expect(prim, "A1 is the leaf's primary for X").toBe(a1num);
+    expect((await check(hubOper, X)).primary?.numeric, "the hub's X is A1").toBe(a1num);
+    expect(closedOrKilled(a1, mA2), 'A1 survives the promote').toEqual([]);
+    const slotP = await names(slotObs, chan);
+    expect.soft(slotP, 'the slot lists X opped after the promote').toContain(`@${X}`);
+    expect.soft(await names(hubOper, chan), "the hub's NAMES match the slot's after the promote").toEqual(slotP);
+    expect.soft(await names(leafOper, chan), "the leaf's NAMES match the slot's after the promote").toEqual(slotP);
+    expect.soft(await chanRows(hubOper, chan, X), 'the hub: A1 opped, P1 its alias member').toEqual(['@', '~']);
+    expect.soft(await chanRows(leafOper, chan, X), 'the leaf: A1 opped, P1 its alias member').toEqual(['@', '~']);
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the promote").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
+    const promoted: CountedMember[] = [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: LEAF_NAME }];
     const hubP = expectedCounters(hubZ0, HUB_NAME, promoted);
     expect.soft(await settledCounters(hubOper, hubP), "the hub's counters after the promote").toEqual(hubP);
     const leafP = expectedCounters(leafZ0, LEAF_NAME, promoted);
