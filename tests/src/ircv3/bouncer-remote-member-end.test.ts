@@ -54,15 +54,19 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * and nothing of ours: the holder ends the session (its KILL path, its
  * hold timer, its own user's command).
  *
- * Interim, until a member's end is carried to the holder (W3 Task 12): a
- * member on another server who ends the session (BOUNCER DISCONNECT, hold
- * off, MODE -b, PERSISTENCE OFF / DETACH) ends only its own server's
- * record; the holder's record, and its primary, carry on. KILL and account
- * deauth are not affected: they reach the holder by their own paths.
+ * A member (or an oper) on another server who ends the session (BOUNCER
+ * DISCONNECT, hold off, MODE -b, PERSISTENCE OFF / DETACH, RESET, ORESET)
+ * sends the end to the holder, which ends it: every device of the session
+ * goes with it, on every server; a live primary carries on outside it
+ * (RESET and ORESET take it too), and a held ghost leaves. KILL and account
+ * deauth are not affected: they reach the holder by their own paths. (The
+ * other ends are in bouncer-member-end-carry.)
  *
- * Before the guard the BS X destroyed the holder's record too: a live
+ * Before the BS X guard the BS X destroyed the holder's record too: a live
  * primary carried on in no session, and a held ghost held the nick with no
- * session and no timer left to end it.
+ * session and no timer left to end it. With the guard and no carry, the
+ * end stopped at the member's own server: the holder's record, its primary
+ * and its devices carried on.
  *
  * One session can be held on both servers at once, under two nicks (a
  * split, the alias promoted there takes another nick, then both sockets
@@ -268,7 +272,7 @@ describe('bouncer: only the server holding a session ends it', () => {
     return { account: acc.account, password: acc.password };
   }
 
-  it("a member on the leaf turns hold off: the hub's record and its live primary carry on (interim, until the end is carried to the holder)", async (ctx) => {
+  it("a member on the leaf turns hold off: the hub, which holds the session, ends it -- the leaf's device with it; the primary carries on outside it", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('rm');
     const { host: leafHost, port: leafPort } = leafAddress();
@@ -304,24 +308,30 @@ describe('bouncer: only the server holding a session ends it', () => {
 
     // A, on the leaf, ends the session: it turns hold off.
     expect(await bouncerCmd(a, 'SET HOLD off'), 'the leaf turned hold off').toMatch(/SETTINGS_UPDATED/);
-    await sleep(2000);
 
-    // The hub holds the session (its primary is P1, live there): its record
-    // carries on, and so does P1 in it.
-    const hubX = await check(hubOper, X);
-    expect(hubX.rawLines.find(l => /Session state::/.test(l)) ?? '', "the hub's record carries on").toMatch(/ACTIVE/);
-    expect(sessionSlot(hubX), 'with P1 in its primary slot').toBe(p1Num);
-    const info1 = await bouncerInfo(p1);
-    expect(info1?.state, "P1's session is live").toBe('active');
-    expect(info1?.sessionId, 'under its id').toBe(sess);
-    expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
-    // Interim: the leaf ended only its own record; A stays connected. A
-    // member's end reaching the holder is W3 Task 12's.
+    // The hub holds the session (its primary is P1, live there): the end
+    // goes there, and the hub ends it. Its BS X ends the session's device
+    // on the leaf -- A, which asked: a device cannot carry on outside a
+    // session.
+    let errA = '';
+    for (let i = 0; i < 30 && !errA; i++) {
+      errA = closedOrKilled(a, mA).find(l => /^ERROR/.test(l)) ?? '';
+      if (!errA) await sleep(200);
+    }
+    expect(errA, "A, the leaf's device, ended with the session").toMatch(/Bouncer session ended/);
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(1000);
+    // P1 carries on, outside the session.
+    expect(await sessionState(hubOper, X), "the hub's record is gone").toBe('');
     expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
-    expect(closedOrKilled(a, mA), 'A is not closed').toEqual([]);
+    const info1 = await bouncerInfo(p1);
+    expect(info1?.state, 'P1 is in no session').toBe('none');
+    expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
+    expect(await whoisServer(leafOper, X), 'the leaf still places X on the hub').toBe(HUB_NAME);
+    expect(p1Num, "P1's numeric").toMatch(NUMERIC);
   }, 240_000);
 
-  it("a same-account login on the leaf ends a session the hub holds as a ghost: the hub keeps its record (its own hold ends it)", async (ctx) => {
+  it("a same-account oper on the leaf ends a session the hub holds as a ghost: the end goes to the hub, which ends it -- the ghost leaves", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('rg');
     const { host: leafHost, port: leafPort } = leafAddress();
@@ -363,15 +373,18 @@ describe('bouncer: only the server holding a session ends it', () => {
     await sleep(1000);
     L.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await L.waitForLine(/ 381 /, 8000);
-    expect(await bouncerCmd(L, `DISCONNECT ${sess}`), 'the leaf ended its record').toMatch(/SESSION_DISCONNECTED/);
-    await sleep(2000);
+    const mL = L.allParsedLines.length;
+    expect(await bouncerCmd(L, `DISCONNECT ${sess}`), 'the leaf took the DISCONNECT').toMatch(/SESSION_DISCONNECTED/);
 
-    // The hub holds the session as a ghost: its record carries on, with
-    // the ghost in its primary slot, until its own hold ends it.
-    const hubX = await check(hubOper, X);
-    expect(hubX.rawLines.find(l => /Session state::/.test(l)) ?? '', "the hub keeps its record").toMatch(/HOLDING/);
-    expect(sessionSlot(hubX), 'with its ghost in the primary slot').toBe(ghostNum);
+    // The hub holds the session as a ghost: the end goes there, and the
+    // hub ends it. A ghost has no connection to carry on with: it leaves
+    // (no session and no timer would be left to end it).
+    expect(await nickGone(hubOper, X), "the hub's ghost left").toBe(true);
+    expect(await nickGone(leafOper, X), 'the leaf has no X').toBe(true);
+    expect(await sessionState(hubOper, X), "the hub's record is gone").toBe('');
     expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
+    expect(closedOrKilled(L, mL), 'L, which asked, is not closed').toEqual([]);
+    expect(ghostNum, "the hub's ghost").toMatch(NUMERIC);
   }, 240_000);
 
   /**
@@ -466,7 +479,7 @@ describe('bouncer: only the server holding a session ends it', () => {
   }
 
   it('one session held on both servers under two nicks: the first hold to run out ends only its own copy', async (ctx) => {
-    const { X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost } = await bothHeld(ctx, 'rh');
+    const { account, password, X, Y, sess, hubOper, leafOper, slotObs, hubGhost, leafGhost } = await bothHeld(ctx, 'rh');
 
     // After the relink each server's record keeps its own ghost in its
     // primary slot: the peer's burst BS A names the peer's ghost, which is
@@ -491,12 +504,16 @@ describe('bouncer: only the server holding a session ends it', () => {
     }
     expect(hubWhere, "the hub's ghost left when its hold ran out").toBeNull();
     await sleep(2000);
-    // INTERIM: the hub ends its whole record at its expiry instead of
-    // keeping a replica of the leaf's held copy; with two nicks, the
-    // both-held state converges only when one copy goes live (next case)
-    // or its hold runs out, never at the relink.
-    expect(await sessionState(hubOper, X),
-      "interim (the expiry ends the hub's record; it keeps no replica of the leaf's held copy): the hub's record is gone").toBe('');
+    // The hub's expiry ends its own copy (its BS X). The leaf keeps its
+    // copy, and announces it to the hub again: the hub had no copy of the
+    // leaf's while its own stood under the same id, and with none a login
+    // on the hub would start a session of its own beside the leaf's.
+    expect(await sessionState(hubOper, X), "the hub's record of its own ghost is gone").toBe('');
+    const hubMirror = await check(hubOper, Y);
+    expect(hubMirror.rawLines.find(l => /Session state::/.test(l)) ?? '',
+      "the hub mirrors the leaf's held copy").toMatch(/HOLDING/);
+    expect(sessionSlot(hubMirror), "with the leaf's ghost in its slot").toBe(leafGhost);
+    expect(await checkSessionId(hubOper, Y), 'under the session id').toBe(sess);
 
     // The leaf holds the session: its record carries on, with its own
     // ghost in the primary slot, until its own hold ends it.
@@ -507,6 +524,17 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(await whoisServer(hubOper, Y), 'the hub places Y on the leaf').toBe(LEAF_NAME);
     expect(await whoisServer(slotObs, X), 'the slot has no X').toBeNull();
     expect(await whoisServer(slotObs, Y), 'the slot places Y on the leaf').toBe(LEAF_NAME);
+
+    // A login on the hub joins the leaf's session (the hub mirrors it): it
+    // does not start one of its own.
+    const rz = await createSaslBouncerClient(account, password, { nick: uniqueNick('rj') });
+    bouncers.push(rz.client);
+    let zSess = '';
+    for (let i = 0; i < 10 && zSess !== sess; i++) {
+      zSess = (await bouncerInfo(rz.client))?.sessionId ?? '';
+      if (zSess !== sess) await sleep(500);
+    }
+    expect(zSess, "a login on the hub joins the leaf's session").toBe(sess);
   }, 300_000);
 
   it('one session held on both servers under two nicks: when one copy goes live the other yields to it', async (ctx) => {

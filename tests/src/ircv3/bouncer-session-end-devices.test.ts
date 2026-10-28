@@ -62,8 +62,9 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  *    ended") before it closes; or by its BS X, which now ends the
  *    session's devices there (they used to stay, with no session).
  *  - A device whose primary goes with no session end reaching it (after a
- *    deauth, after the hold was turned off) is found by the orphan sweep
- *    within a few seconds and leaves with "Bouncer session ended".
+ *    deauth) is found by the orphan sweep within a few seconds and leaves
+ *    with "Bouncer session ended". The hold turned off ends every device of
+ *    the session at once, the holder's own too.
  *  - Bans and other enforcement end the whole session (user, 2026-10-27);
  *    connection faults hand it to another device (Excess Flood).
  *  - A promote that crosses its device's own exit (user, 2026-10-27:
@@ -458,12 +459,11 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
   // The plan's case (P on the hub sets hold off, then QUITs: A gets ERROR
   // "Bouncer session ended" within 5 s), re-derived under the disconnect
   // rule: a QUIT now promotes a device whatever the preference, so the
-  // orphan sweep is reached only once the session is gone and its primary
-  // then leaves. BOUNCER SET HOLD off ends the session at once: its BS X
-  // ends the leaf's device A then and there; C, a device on the hub, is
-  // kept with the primary (the session's end keeps the clients there), and
-  // has no primary once P quits -- the orphan sweep ends it.
-  it("the plan's case: hold off ends the session -- the leaf's device at once, the hub's when the primary quits", async (ctx) => {
+  // session is ended by the hold-off itself. BOUNCER SET HOLD off ends it
+  // at once, on the holder: every device with it -- its BS X ends the
+  // leaf's device A, and the hub ends C, its own device (a device cannot
+  // carry on outside a session); the primary carries on outside it.
+  it("the plan's case: hold off ends the session -- every device at once, the hub's own too; the primary carries on", async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const ops = await opers();
     const chan = uniqueChannel('w3se');
@@ -483,19 +483,19 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const errA = await errorLine(a, mA, 6000);
     expect(errA, "A, the leaf's device, got an ERROR naming the session's end").toMatch(/Bouncer session ended/);
     bouncers.splice(bouncers.indexOf(a), 1);
-    // INTERIM tripwire, owned by W3 Task 12b: the holder's own end keeps
-    // its same-server devices today (bounce_end_session_keep_clients); 12b
-    // ends them with the session and flips these two lines.
-    expect(closedOrKilled(c, mC), 'C, on the hub, is kept with the primary (interim, 12b)').toEqual([]);
-    expect(await answers(c, 'se-plan-c1'), 'C answers').toBe(true);
+    // The holder's own device ends with the session too.
+    const errC = await errorLine(c, mC, 6000);
+    expect(errC, "C, the hub's device, got an ERROR naming the session's end").toMatch(/Bouncer session ended/);
+    bouncers.splice(bouncers.indexOf(c), 1);
+    expect(userLog('nefarious', [`session ${sess}`, cNum.slice(2), 'ends with it']).length,
+      'the hub ended C with the session').toBeGreaterThan(0);
+    // The primary carries on, outside the session.
+    expect(await answers(p, 'se-plan-p1'), 'P answers').toBe(true);
+    expect((await bouncerInfo(p))?.state, 'P is in no session').toBe('none');
 
     p.send('QUIT :w3 t12a plan');
     bouncers.splice(bouncers.indexOf(p), 1);
-    const errC = await errorLine(c, mC, 6000);
-    expect(errC, 'C got an ERROR naming the session\'s end within 5 s of the QUIT').toMatch(/Bouncer session ended/);
-    bouncers.splice(bouncers.indexOf(c), 1);
-    expect(userLog('nefarious', ['had no primary and its session', 'it leaves', cNum.slice(2)]).length,
-      "the hub's orphan sweep ended C").toBeGreaterThan(0);
+    await sleep(1500);
     await goneEverywhere(ops, X, sess, 'after the quit');
     await noDrift(ops.hubOp, ops.leafOp, 'after the quit');
   }, 120_000);
