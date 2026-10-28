@@ -129,6 +129,24 @@ function sessionSlot(st: CheckBouncerState): string | undefined {
   return line ? line.trim().split(/\s+/)[3] : undefined;
 }
 
+/** The session id of the record CHECK -b printed ("BouncerSession:: <sessid> ..."), or ''. */
+function recordId(st: CheckBouncerState): string {
+  const line = st.rawLines.find(l => /^BouncerSession::/.test(l));
+  return line ? line.trim().split(/\s+/)[1] : '';
+}
+
+/** Whether `op`'s server has a record of session `sessid` (BOUNCER LISTSESSIONS *):
+ * a reading that does not depend on a nick being there to CHECK. */
+async function hasRecord(op: RawSocketClient, sessid: string): Promise<boolean> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send('BOUNCER LISTSESSIONS *');
+  await op.waitForParsedLine(m => m.command === '782', 10_000);
+  const rows = op.allParsedLines.slice(mark).filter(m => m.command === '780');
+  op.clearRawBuffer();
+  return rows.some(m => m.raw.includes(sessid));
+}
+
 /** Poll sessionState() until it matches `re` (up to ~15 s); the last reading. */
 async function waitSessionState(op: RawSocketClient, nick: string, re: RegExp): Promise<string> {
   let s = '';
@@ -890,6 +908,8 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
     expect(await waitSessionState(leafOper, X, /HOLDING/), "P3's socket dropped: the leaf holds the session")
       .toMatch(/HOLDING/);
     const heldState = await check(leafOper, X);
+    const leafRecord = recordId(heldState);
+    expect(leafRecord, "the leaf's record's id (CHECK)").not.toBe('');
     expect(sessionSlot(heldState), "the leaf's record still has P3's ghost in its primary slot").toBe(p3Num);
     expect(heldState.aliases.map(al => al.numeric), 'and not on its roster').not.toContain(p3Num);
 
@@ -902,7 +922,9 @@ describe('bouncer: same-nick held vs live resolves at N time', () => {
       m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === 'leaf-alive', 8000)).command,
     'the leaf is still up').toBe('PONG');
     expect(await linkPresent(hubOper, LEAF_NAME, 8000), 'the leaf is still linked').toBe(true);
-    expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
+    // By the record's id, not by the nick: CHECK of a vanished nick reads
+    // the same as a deleted record.
+    expect(await hasRecord(leafOper, leafRecord), "the leaf's record is gone").toBe(false);
     expect(await whoisServer(hubOper, X), 'X is gone from the hub').toBeNull();
     expect(await whoisServer(leafOper, X), 'X is gone from the leaf').toBeNull();
     expect(await whoisServer(slotObs, X), 'X is gone from the slot').toBeNull();
