@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import * as tls from 'node:tls';
 import {
   RawSocketClient,
   getTestAccount,
@@ -33,6 +34,9 @@ import {
   expectedCounters,
   recountDrift,
   NO_DRIFT,
+  connectClient,
+  PRIMARY_SERVER,
+  SECONDARY_SERVER,
   type CheckBouncerState,
   type CountedMember,
 } from '../helpers/index.js';
@@ -137,7 +141,9 @@ async function chanRows(op: RawSocketClient, chan: string, nick: string): Promis
   op.clearRawBuffer();
   const mark = op.allParsedLines.length;
   op.send(`CHECK ${chan}`);
-  await op.waitForParsedLine(m => /Total users::/.test(m.params[m.params.length - 1] ?? ''), 8000);
+  // "Total users::" closes a channel's report; no such channel is ERR_SEARCHNOMATCH (292).
+  await op.waitForParsedLine(m => /Total users::/.test(m.params[m.params.length - 1] ?? '')
+    || m.command === '292', 8000);
   const re = new RegExp(`([~@%+ ])${reEscape(nick)} \\(`, 'i');
   return op.allParsedLines.slice(mark).filter(m => m.command === '287')
     .map(m => re.exec(m.params[m.params.length - 1] ?? '')?.[1])
@@ -159,10 +165,72 @@ async function identsOf(op: RawSocketClient, nick: string): Promise<string[]> {
     .sort();
 }
 
-/** The P10 lines among `lines` that name `numeric` as their source or as a word. */
+/**
+ * The P10 lines among `lines` that name `numeric` as their source or as a
+ * word -- also inside a BURST member list ("NUM,NUM2", "NUM:o").
+ */
 function naming(lines: string[], numeric: string): string[] {
-  const re = new RegExp(`(?:^| |:)${reEscape(numeric)}(?: |$)`);
+  const re = new RegExp(`(?:^| |:|,)${reEscape(numeric)}(?: |$|,|:)`);
   return lines.filter(l => re.test(l.replace(/^@\S+ /, '')));
+}
+
+/** An oper's MODE #chan as `op` sees it: the 324 reply's mode string and parameters. */
+async function modeOf(op: RawSocketClient, chan: string): Promise<string> {
+  op.clearRawBuffer();
+  op.send(`MODE ${chan}`);
+  const r = await op.waitForParsedLine(m => m.command === '324' || m.command === '403', 8000);
+  return r.command === '324' ? r.params.slice(2).join(' ') : '(no channel)';
+}
+
+/** The numeric a JOIN of `chan` by `c` (no key) is answered with: 475, 473, ... or 'JOIN'. */
+async function joinAnswer(c: RawSocketClient, chan: string): Promise<string> {
+  c.clearRawBuffer();
+  c.send(`JOIN ${chan}`);
+  const r = await c.waitForParsedLine(m => (m.command === 'JOIN'
+    && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase())
+    || (/^4\d\d$/.test(m.command) && (m.params[1] ?? '').toLowerCase() === chan.toLowerCase()), 8000);
+  return r.command;
+}
+
+/** A TLS connection to the hub (6697) logged in with SASL PLAIN as `nick`. */
+async function tlsSaslClient(account: string, password: string, nick: string, user: string) {
+  const lines: string[] = [];
+  let buf = '';
+  const sock = tls.connect({ host: '127.0.0.1', port: 6697, rejectUnauthorized: false });
+  const send = (l: string): void => { sock.write(l + '\r\n'); };
+  sock.on('data', d => {
+    buf += d.toString();
+    let i: number;
+    while ((i = buf.indexOf('\r\n')) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 2);
+      if (line.startsWith('PING')) { send('PONG' + line.slice(4)); continue; }
+      lines.push(line);
+    }
+  });
+  sock.on('error', () => { /* closed by the test */ });
+  await new Promise<void>((res, rej) => { sock.once('secureConnect', () => res()); sock.once('error', rej); });
+  const waitFor = async (re: RegExp, from = 0, ms = 10_000): Promise<string> => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const hit = lines.slice(from).find(l => re.test(l));
+      if (hit) return hit;
+      await sleep(100);
+    }
+    throw new Error(`timed out waiting for ${re}; since ${from}: ${JSON.stringify(lines.slice(from))}`);
+  };
+  send('CAP REQ :sasl');
+  send(`NICK ${nick}`);
+  send(`USER ${user} 0 * :tls face`);
+  await waitFor(/ CAP .* ACK /);
+  send('AUTHENTICATE PLAIN');
+  await waitFor(/^AUTHENTICATE/);
+  send('AUTHENTICATE ' + Buffer.from(`${account}\0${account}\0${password}`).toString('base64'));
+  await waitFor(/ 903 /);
+  send('CAP END');
+  await waitFor(/ 001 /, 0, 15_000);
+  await sleep(1000);
+  return { sock, send, lines, waitFor };
 }
 
 describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
@@ -737,5 +805,205 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(await settledCounters(hubOper, hubP), "the hub's counters after the promote").toEqual(hubP);
     const leafP = expectedCounters(leafZ0, LEAF_NAME, promoted);
     expect.soft(await settledCounters(leafOper, leafP), "the leaf's counters after the promote").toEqual(leafP);
+  }, 300_000);
+  /**
+   * A channel only the losing face is in keeps its modes on every server
+   * (W3 12c-2a fix round 1, Important 1).
+   *
+   * The survivor's server learns the channel from the loser's burst with
+   * no member it knows (the face's N was refused), so it holds the channel
+   * empty. The swap's JOIN of the survivor into an empty channel used to
+   * wipe its modes there (the zannel rule in ms_join): key, invite-only,
+   * +nt gone on that server alone. Now a memberless BURST at the channel's
+   * TS follows the JOIN and puts them back. Both directions.
+   */
+  for (const dir of ['hub', 'leaf'] as const) {
+    it(`a channel only the losing face is in keeps its modes and key on every server (the ${dir} loses)`, async (ctx) => {
+      if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+        console.warn('SKIPPED: needs the prod graph -- the slot (6671) or the leaf is not reachable');
+        ctx.skip();
+      }
+      const acc = await getTestAccount();
+      if (acc.fromPool) pool.push(acc.account);
+      const { account, password } = acc;
+      const X = uniqueNick(dir === 'hub' ? 'sk' : 'sl');
+      const chan = uniqueChannel('w3sk');
+      const key = `k${X.slice(-5)}`;
+      const { host: leafHost, port: leafPort } = leafAddress();
+      const loserOn = dir === 'hub' ? PRIMARY_SERVER : SECONDARY_SERVER;
+      const winnerOn = dir === 'hub' ? SECONDARY_SERVER : PRIMARY_SERVER;
+
+      const hubOper = await ircOper();
+      clients.push(hubOper);
+      hub2WasLinked = await dropHub2(hubOper);
+      const slotObs = await ircOper(SLOT.host, SLOT.port);
+      clients.push(slotObs);
+      const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+      clients.push(leafOper);
+      const loserOp = dir === 'hub' ? hubOper : leafOper;
+
+      let p1!: RawSocketClient;
+      let p2!: RawSocketClient;
+      let m1 = 0;
+      let m2 = 0;
+      let before = '';
+      await acrossASplit(hubOper, LEAF_NAME, async () => {
+        const r2 = await createSaslBouncerClient(account, password,
+          { host: winnerOn.host, port: winnerOn.port, nick: X });
+        p2 = r2.client;
+        bouncers.push(p2);
+        expect(r2.nick, 'P2 registered as X').toBe(X);
+        expect(await bouncerEnableHold(p2)).toBe(true);
+        await sleep(1500);
+        const r1 = await createSaslBouncerClient(account, password,
+          { host: loserOn.host, port: loserOn.port, nick: X });
+        p1 = r1.client;
+        bouncers.push(p1);
+        expect(r1.nick, 'P1 registered as X').toBe(X);
+        expect(await bouncerEnableHold(p1)).toBe(true);
+        // P1 makes the channel, alone, and locks it.
+        p1.send(`JOIN ${chan}`);
+        await p1.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+        p1.send(`MODE ${chan} +ik ${key}`);
+        await p1.waitForLine(new RegExp(` MODE ${reEscape(chan)} \\+ik ${reEscape(key)}`, 'i'), 8000);
+        before = await modeOf(loserOp, chan);
+        expect(before, 'the channel is +iknt with its key').toMatch(new RegExp(`^\\+\\S*i\\S*k\\S* ${reEscape(key)}$`));
+        if (hub2WasLinked) await dropHub2(hubOper);
+        m1 = p1.allParsedLines.length;
+        m2 = p2.allParsedLines.length;
+      });
+      await sleep(5000);
+      expect(closedOrKilled(p1, m1), 'P1 survives').toEqual([]);
+      expect(closedOrKilled(p2, m2), 'P2 survives').toEqual([]);
+
+      // Every server holds the modes and the key it had before the swap.
+      expect.soft(await modeOf(hubOper, chan), "the hub's modes").toBe(before);
+      expect.soft(await modeOf(leafOper, chan), "the leaf's modes").toBe(before);
+      expect.soft(await modeOf(slotObs, chan), "the slot's modes").toBe(before);
+      expect.soft(await chanRows(hubOper, chan, X), 'the hub: P2 opped, P1 its alias member').toEqual(['@', '~']);
+      expect.soft(await chanRows(leafOper, chan, X), 'the leaf: P2 opped, P1 its alias member').toEqual(['@', '~']);
+      expect.soft(await names(slotObs, chan), 'the slot lists X opped').toContain(`@${X}`);
+      // The key holds: a user of the survivor's server without it is refused.
+      const outsider = await connectClient(winnerOn, 'sko', []);
+      clients.push(outsider);
+      expect.soft(await joinAnswer(outsider, chan), "an outsider on the survivor's server without the key").toBe('475');
+
+      // A message to the channel's ops (NOTICE @#chan: WALLCHOPS) from the
+      // survivor's side reaches P1, the loser's face -- now an opped alias
+      // member on its own server, with no other device there (review
+      // minor 8: the survivor's server routes it by P1's replica, which
+      // the JOIN filed before the MODE opped the survivor).
+      if (dir === 'hub') {
+        // (P2, opped there, opens the invite-only lock for the leaf's oper.)
+        p2.send(`MODE ${chan} -i`);
+        await p2.waitForLine(new RegExp(` MODE ${reEscape(chan)} -i`, 'i'), 8000);
+        leafOper.send(`JOIN ${chan} ${key}`);
+        await leafOper.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+        const marker = `w3sk-${Date.now()}`;
+        const m1s = p1.allParsedLines.length;
+        leafOper.send(`NOTICE @${chan} :${marker}`);
+        let got = false;
+        for (let i = 0; i < 20 && !got; i++) {
+          got = p1.allParsedLines.slice(m1s).some(m => (m.raw ?? '').includes(marker));
+          if (!got) await sleep(250);
+        }
+        expect.soft(got, "P1 got the leaf's NOTICE @#chan").toBe(true);
+      }
+      if (hub2WasLinked) await dropHub2(hubOper);
+      expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
+      expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+    }, 300_000);
+  }
+
+  /**
+   * A channel the survivor may not join stays the loser's alone -- and the
+   * loser's face leaves it everywhere (W3 12c-2a fix round 1, Important 2).
+   *
+   * P1, on TLS on the hub, made a +Z channel during the split; P2, the
+   * survivor, is plaintext on the leaf. The slot holds the renumbered
+   * face (P2's numeric now) in the channel. The swap does not hand a
+   * plaintext survivor a TLS-only channel: the face leaves it with the
+   * netjoin's Net Rider KICK, the one outcome every server agrees on.
+   */
+  it('a +Z channel of the losing face is not handed to a plaintext survivor: the face leaves it everywhere by a Net Rider KICK', async (ctx) => {
+    if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+      console.warn('SKIPPED: needs the prod graph -- the slot (6671) or the leaf is not reachable');
+      ctx.skip();
+    }
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    const { account, password } = acc;
+    const X = uniqueNick('sz');
+    const chan = uniqueChannel('w3sz');
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+
+    let p2!: RawSocketClient;
+    const face: { p1?: Awaited<ReturnType<typeof tlsSaslClient>> } = {};
+    let p2num = '';
+    let m1 = 0;
+    let m2 = 0;
+    let sinceIso = '';
+    try {
+      await acrossASplit(hubOper, LEAF_NAME, async () => {
+        // P2, plaintext, on the leaf first (the older nick).
+        const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: X });
+        p2 = r2.client;
+        bouncers.push(p2);
+        expect(await bouncerEnableHold(p2)).toBe(true);
+        p2num = (await check(leafOper, X)).primary?.numeric ?? '';
+        expect(p2num, "P2 is the leaf's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+        await sleep(1500);
+        // P1 on TLS on the hub makes a TLS-only channel.
+        const p1 = await tlsSaslClient(account, password, X, `z${X.slice(-5)}`);
+        face.p1 = p1;
+        expect(p1.lines.some(l => / 001 /.test(l) && l.split(' ')[2] === X), 'P1 registered as X').toBe(true);
+        p1.send('BOUNCER SET HOLD on');
+        await sleep(1500);
+        p1.send(`JOIN ${chan}`);
+        await p1.waitFor(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'));
+        p1.send(`MODE ${chan} +Z`);
+        await p1.waitFor(new RegExp(` MODE ${reEscape(chan)} \\+Z`, 'i'));
+        expect(await names(slotObs, chan), 'the slot lists X in the channel').toContain(`@${X}`);
+        if (hub2WasLinked) await dropHub2(hubOper);
+        m1 = p1.lines.length;
+        m2 = p2.allParsedLines.length;
+        sinceIso = new Date().toISOString();
+      });
+      await sleep(5000);
+      expect(closedOrKilled(p2, m2), 'P2 survives').toEqual([]);
+
+      // Nobody holds the survivor in the channel.
+      expect.soft(await chanRows(hubOper, chan, X), 'the hub has X in it in no form').toEqual([]);
+      expect.soft(await chanRows(leafOper, chan, X), 'the leaf has X in it in no form').toEqual([]);
+      expect.soft(await names(slotObs, chan), 'the slot no longer lists X').not.toContain(`@${X}`);
+      expect.soft(await names(slotObs, chan), 'the slot no longer lists X').not.toContain(X);
+      expect.soft(p2.allParsedLines.slice(m2).some(m => m.command === 'JOIN'
+        && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase()), 'P2 was not joined').toBe(false);
+      // The slot heard one Net Rider KICK of the renumbered face.
+      const kick = new RegExp(`^(?:@\\S+ )?\\S+ K ${reEscape(chan)} ${reEscape(p2num)} :Net Rider$`, 'i');
+      const slotLines = await waitParsedServerLines(SLOT.container, sinceIso, ls => ls.some(l => kick.test(l)), 8000);
+      expect.soft(slotLines.filter(l => kick.test(l)), 'one Net Rider KICK reached the slot').toHaveLength(1);
+      // P1, the face, was told it left the channel.
+      const p1lines = face.p1?.lines.slice(m1) ?? [];
+      expect.soft(p1lines.some(l => new RegExp(` KICK ${reEscape(chan)} \\S+ :Net Rider`, 'i').test(l)),
+        'P1 was told of the KICK').toBe(true);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
+      expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+    } finally {
+      const c = face.p1;
+      if (c) {
+        try { c.send('BOUNCER SET HOLD off'); c.send('QUIT'); } catch { /* gone */ }
+        try { c.sock.destroy(); } catch { /* gone */ }
+      }
+    }
   }, 300_000);
 });
