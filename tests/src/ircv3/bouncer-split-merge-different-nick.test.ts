@@ -37,6 +37,7 @@ import {
   type CountedMember,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { execFileSync } from 'node:child_process';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -170,6 +171,16 @@ async function nickGone(op: RawSocketClient, nick: string): Promise<boolean> {
     await sleep(500);
   }
   return false;
+}
+
+/** The lines of a server's user log (ircd-user.log) that contain every one of `parts`. */
+function userLog(container: string, parts: string[]): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', container, 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => parts.every(p => l.includes(p)));
 }
 
 /** Poll BOUNCER INFO on `c` until its session reports `live` connections (~10 s); the last count. */
@@ -599,5 +610,184 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
     if (hub2WasLinked) await dropHub2(hubOper);
     expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
     expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+  }, 300_000);
+
+  /**
+   * Every device of the demoted primary moves with it (W3 12c-1, T12-2).
+   *
+   * Case 1's merge, with a device: during the split a second login on the
+   * leaf (A2) attaches to P2's session as its alias. At the relink the
+   * leaf demotes P2, the newer primary, into an alias of P1. Before T12-2
+   * only P2 followed P1: A2 stayed an alias of P2 -- now itself an alias --
+   * under the nick B nobody else carries, and P1's later nick changes
+   * never reached it (the lockstep follows a device's own primary).
+   *
+   * Now A2 follows P1 as well: its socket is told of the rename by the
+   * nick it had (":B!... NICK A"), it is filed as P1's alias on both
+   * servers, and a NICK of P1 reaches it (lockstep).
+   */
+  it("the demoted primary's own device follows the survivor: told of the rename, filed as its alias on both servers, and in lockstep after", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const A = uniqueNick('dj');
+    const B = uniqueNick('dk');
+    const N3 = uniqueNick('dl');
+    const { host: leafHost, port: leafPort } = leafAddress();
+
+    const hubOper = await ircOper();
+    clients.push(hubOper);
+    hub2WasLinked = await dropHub2(hubOper);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    const hubZ0 = await stableCounters(hubOper);
+    const leafZ0 = await stableCounters(leafOper);
+
+    // P1 on the hub (hold on, nick A).
+    const r1 = await createSaslBouncerClient(account, password, { nick: A });
+    const p1 = r1.client;
+    bouncers.push(p1);
+    expect(r1.nick, 'P1 registered as A on the hub').toBe(A);
+    expect(await bouncerEnableHold(p1)).toBe(true);
+    const p1Num = (await check(hubOper, A)).primary?.numeric ?? '';
+    expect(p1Num, "P1's numeric").toMatch(NUMERIC);
+    ghosts.push({ on: 'hub', nick: A }, { on: 'leaf', nick: B }, { on: 'hub', nick: N3 });
+
+    // A split: P2 on the leaf (hold on, nick B, the newer) and its device A2.
+    let p2!: RawSocketClient;
+    let a2!: RawSocketClient;
+    let p2Num = '';
+    let a2Num = '';
+    let m1 = 0;
+    let m2 = 0;
+    let mA = 0;
+    await acrossASplit(hubOper, LEAF_NAME, async () => {
+      await sleep(1500);   // P2's nick is the newer (lastnick has 1 s resolution)
+      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: B });
+      p2 = r2.client;
+      bouncers.push(p2);
+      expect(r2.nick, 'P2 registered as B on the leaf').toBe(B);
+      expect(await bouncerEnableHold(p2)).toBe(true);
+      const ra = await createSaslBouncerClient(account, password,
+        { host: leafHost, port: leafPort, nick: uniqueNick('dm') });
+      a2 = ra.client;
+      bouncers.push(a2);
+      expect(await waitLive(p2, 2), "A2 attached to P2's session").toBe(2);
+      const st = await check(leafOper, B);
+      p2Num = st.primary?.numeric ?? '';
+      expect(p2Num, "P2 is the leaf session's primary").toMatch(NUMERIC);
+      a2Num = st.aliases.find(al => al.locality === 'local')?.numeric ?? '';
+      expect(a2Num, "A2 is P2's alias on the leaf").toMatch(NUMERIC);
+      expect(lastNick(a2).toLowerCase(), 'A2 carries B').toBe(B.toLowerCase());
+      if (hub2WasLinked) await dropHub2(hubOper);
+      m1 = p1.allParsedLines.length;
+      m2 = p2.allParsedLines.length;
+      mA = a2.allParsedLines.length;
+    });
+    await sleep(5000);
+
+    // The merge: P2 and A2 each take A, each told once, by the nick it had.
+    expect(lastNick(p2).toLowerCase(), 'P2 took A').toBe(A.toLowerCase());
+    const toldP2 = p2.allParsedLines.slice(m2).filter(m => m.command === 'NICK');
+    expect(toldP2.map(m => m.raw), 'P2 was told of one rename').toHaveLength(1);
+    const toldA2 = a2.allParsedLines.slice(mA).filter(m => m.command === 'NICK');
+    expect.soft(toldA2.map(m => m.raw), 'A2 was told of one rename').toHaveLength(1);
+    expect.soft(toldA2[0]?.raw ?? '', 'by the nick it had').toMatch(new RegExp(`^(?:@\\S+ )?:${reEscape(B)}!\\S+ NICK :?${reEscape(A)}$`, 'i'));
+    expect.soft(lastNick(a2).toLowerCase(), 'A2 took A').toBe(A.toLowerCase());
+    expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
+    expect(closedOrKilled(p2, m2), 'P2 is not closed').toEqual([]);
+    expect(closedOrKilled(a2, mA), 'A2 is not closed').toEqual([]);
+    const sess = (await bouncerInfo(p1))?.sessionId ?? '';
+    expect((await bouncerInfo(p2))?.sessionId, 'P2 is in the one session').toBe(sess);
+    expect((await bouncerInfo(a2))?.sessionId, 'A2 is in the one session').toBe(sess);
+    expect(await waitLive(p1, 3), 'three live connections').toBe(3);
+
+    // Both servers: P1 in the primary slot, P2 and A2 its aliases.
+    for (const [name, op] of [['hub', hubOper], ['leaf', leafOper]] as const) {
+      const st = await check(op, A);
+      expect(st.primary?.numeric, `the ${name}'s A is P1`).toBe(p1Num);
+      expect(sessionSlot(st), `the ${name}'s record has P1 in its primary slot`).toBe(p1Num);
+      expect(st.aliases.find(al => al.numeric === p2Num)?.primaryNumeric, `the ${name} files P2 as P1's alias`)
+        .toBe(p1Num);
+      expect.soft(st.aliases.find(al => al.numeric === a2Num)?.primaryNumeric, `the ${name} files A2 as P1's alias`)
+        .toBe(p1Num);
+      expect.soft(st.aliases.find(al => al.numeric === a2Num)?.nick?.toLowerCase(), `the ${name}'s A2 carries A`)
+        .toBe(A.toLowerCase());
+    }
+
+    // Lockstep: P1's nick change reaches both devices.
+    const mP2n = p2.allParsedLines.length;
+    const mA2n = a2.allParsedLines.length;
+    p1.send(`NICK ${N3}`);
+    await p1.waitForLine(new RegExp(` NICK :?${reEscape(N3)}`, 'i'), 8000);
+    const lockstep = new RegExp(`^(?:@\\S+ )?:${reEscape(A)}!\\S+ NICK :?${reEscape(N3)}$`, 'i');
+    let p2Told = false;
+    let a2Told = false;
+    for (let i = 0; i < 20 && !(p2Told && a2Told); i++) {
+      p2Told = p2.allParsedLines.slice(mP2n).some(m => lockstep.test(m.raw));
+      a2Told = a2.allParsedLines.slice(mA2n).some(m => lockstep.test(m.raw));
+      if (!(p2Told && a2Told)) await sleep(250);
+    }
+    expect(p2Told, "P2 follows P1's nick").toBe(true);
+    expect(a2Told, "A2 follows P1's nick").toBe(true);
+    // Its own server renamed it. (The hub's copy of a leaf alias keeps the
+    // nick it had until the alias is announced again: the primary's server
+    // renames only its own aliases -- pre-existing for every remote alias,
+    // registered; lines from the alias reach the hub's users under the
+    // primary's nick.)
+    const leafN3 = await check(leafOper, N3);
+    expect(leafN3.aliases.find(al => al.numeric === a2Num)?.nick?.toLowerCase(), "the leaf's A2 carries the new nick")
+      .toBe(N3.toLowerCase());
+    expect(leafN3.aliases.find(al => al.numeric === a2Num)?.primaryNumeric, "the leaf's A2 follows P1").toBe(p1Num);
+    expect((await check(hubOper, N3)).aliases.find(al => al.numeric === a2Num)?.primaryNumeric,
+      "the hub's A2 follows P1").toBe(p1Num);
+
+    // The counters follow the roles: P1 the hub's live primary, P2 and A2
+    // the leaf's aliases. The re-point moved no count.
+    if (hub2WasLinked) await dropHub2(hubOper);
+    const merged: CountedMember[] = [
+      { role: 'live', home: HUB_NAME }, { role: 'alias', home: LEAF_NAME }, { role: 'alias', home: LEAF_NAME }];
+    const hubMerged = expectedCounters(hubZ0, HUB_NAME, merged);
+    expect.soft(await settledCounters(hubOper, hubMerged), "the hub's counters after the merge").toEqual(hubMerged);
+    const leafMerged = expectedCounters(leafZ0, LEAF_NAME, merged);
+    expect.soft(await settledCounters(leafOper, leafMerged), "the leaf's counters after the merge").toEqual(leafMerged);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
+
+    // The leaf's record now mirrors the hub's session (the demote installed
+    // P1 in its slot): a member's end from a leaf device goes to the hub,
+    // which holds the session, and ends it there (12b M3: a mirror read as
+    // held by nobody would end only the leaf's copy).
+    const mP2e = p2.allParsedLines.length;
+    const mA2e = a2.allParsedLines.length;
+    const mP1e = p1.allParsedLines.length;
+    a2.clearRawBuffer();
+    a2.send('BOUNCER SET HOLD off');
+    await a2.waitForParsedLine(m => / (NOTE|FAIL) BOUNCER /.test(m.raw), 8000);
+    const endedP2 = async (c: RawSocketClient, mark: number): Promise<string> => {
+      for (let i = 0; i < 40; i++) {
+        const e = c.allParsedLines.slice(mark).find(m => m.command === 'ERROR');
+        if (e) return e.raw;
+        await sleep(250);
+      }
+      return '';
+    };
+    expect(await endedP2(p2, mP2e), "P2, the leaf's device, ended with the session").toMatch(/Bouncer session ended/);
+    expect(await endedP2(a2, mA2e), 'A2, which asked, ended with the session').toMatch(/Bouncer session ended/);
+    bouncers.splice(bouncers.indexOf(p2), 1);
+    bouncers.splice(bouncers.indexOf(a2), 1);
+    expect(userLog('nefarious', [LEAF_NAME, `session ${sess} (hold off): it ends here`]).length,
+      'the hub, which holds the session, ended it at the leaf\'s request').toBeGreaterThan(0);
+    expect(closedOrKilled(p1, mP1e), 'P1 carries on').toEqual([]);
+    expect((await bouncerInfo(p1))?.state, 'P1 is in no session').toBe('none');
+
+    // A KILL of P1 leaves every count where it was before the account
+    // connected.
+    hubOper.send(`KILL ${N3} :counters after the merge`);
+    expect(await nickGone(hubOper, N3), 'the hub has no N3').toBe(true);
+    expect(await nickGone(leafOper, N3), 'the leaf has no N3').toBe(true);
+    if (hub2WasLinked) await dropHub2(hubOper);
+    expect.soft(await settledCounters(hubOper, hubZ0), "the hub's counters after the KILL").toEqual(hubZ0);
+    expect.soft(await settledCounters(leafOper, leafZ0), "the leaf's counters after the KILL").toEqual(leafZ0);
+    expect.soft(await recountDrift(hubOper), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect.soft(await recountDrift(leafOper), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
   }, 300_000);
 });
