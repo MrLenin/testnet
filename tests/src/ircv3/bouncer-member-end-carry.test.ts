@@ -440,7 +440,11 @@ describe("bouncer: a member's end of a session is carried to the server that hol
    * ended", P carries on outside the session.
    */
   const keepEnds: { name: string; prep?: (a: RawSocketClient) => Promise<void>;
-    send: (a: RawSocketClient, X: string, sess: string) => Promise<string>; ok: RegExp }[] = [
+    send: (a: RawSocketClient, X: string, sess: string) => Promise<string>; ok: RegExp;
+    /** The end turns the hold preference off (written by the holder, to every server). */
+    holdOff: boolean;
+    /** Check the hub's next login of the account after the primary leaves. */
+    nextLogin?: boolean }[] = [
     {
       name: 'BOUNCER DISCONNECT',
       prep: async (a) => {
@@ -450,6 +454,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       },
       send: (a, _X, sess) => reply(a, `BOUNCER DISCONNECT ${sess}`, r => / (NOTE|FAIL) BOUNCER /.test(r)),
       ok: /SESSION_DISCONNECTED/,
+      holdOff: false,
     },
     {
       // The session's hold preference puts +b on the primary; the echo of
@@ -457,16 +462,20 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       name: 'MODE -b',
       send: (a, X) => reply(a, `MODE ${X} -b`, r => / MODE .*-b/.test(r) || / 50[12] /.test(r)),
       ok: /-b/,
+      holdOff: true,
+      nextLogin: true,
     },
     {
       name: 'PERSISTENCE SET OFF',
       send: (a) => reply(a, 'PERSISTENCE SET OFF', r => / PERSISTENCE SET /.test(r) || / FAIL PERSISTENCE /.test(r)),
       ok: /PERSISTENCE SET OFF/,
+      holdOff: true,
     },
     {
       name: 'PERSISTENCE DETACH',
       send: (a) => reply(a, 'PERSISTENCE DETACH', r => / PERSISTENCE DETACH /.test(r) || / FAIL PERSISTENCE /.test(r)),
       ok: /PERSISTENCE DETACH OK/,
+      holdOff: true,
     },
   ];
 
@@ -500,6 +509,34 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       expect(userLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess}`, 'it ends here']).length,
         'the hub (the holder) ended it at the leaf\'s request').toBeGreaterThan(0);
       await noDrift(ops.hubOp, ops.leafOp, `after the ${end.name}`);
+
+      // The hold preference: an end that turns hold off has it written 0
+      // by the holder, on the hub and (its METADATA) on every server; a
+      // DISCONNECT writes none.
+      expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe(end.holdOff ? 'off' : 'on');
+      if (end.holdOff) {
+        const { host: leafHost, port: leafPort } = leafAddress();
+        const rl = await createSaslBouncerClient(account, password,
+          { host: leafHost, port: leafPort, nick: uniqueNick('mh') });
+        const li = await bouncerInfo(rl.client);
+        try { rl.client.send('QUIT'); rl.client.close(); } catch { /* gone */ }
+        expect(li?.hold, "the account's hold preference on the leaf").toBe('off');
+        expect(li?.state, 'a login on the leaf starts no session').toBe('none');
+      }
+      if (end.nextLogin) {
+        p.send('QUIT :w3t12b after -b');
+        bouncers.splice(bouncers.indexOf(p), 1);
+        await sleep(1500);
+        const rn = await createSaslBouncerClient(account, password, { nick: uniqueNick('mn') });
+        bouncers.push(rn.client);
+        const ni = await bouncerInfo(rn.client);
+        expect(ni?.state, "the hub's next login of the account resumes no session and starts none").toBe('none');
+        expect(ni?.hold, 'its hold preference is off').toBe('off');
+        rn.client.clearRawBuffer();
+        rn.client.send(`MODE ${rn.nick}`);
+        const um = await rn.client.waitForParsedLine(m => m.command === '221', 8000);
+        expect(um.params[1] ?? '', 'its +b is off').not.toContain('b');
+      }
     }, 120_000);
   }
 
@@ -623,6 +660,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect(a.allParsedLines.slice(mA).filter(m => m.command === 'NICK'), 'A was told no NICK').toEqual([]);
     expect(await answers(c, 'me-limbo-c2'), 'C is still connected').toBe(true);
     expect(await answers(a, 'me-limbo-a2'), 'A is still connected').toBe(true);
+    expect(await whoisServer(ops.slotOp, Y), 'the slot places Y on the hub').toBe(HUB_NAME);
 
     // The primary leaves: its devices end then (the orphan sweep).
     p.send('QUIT :w3 t12b limbo');
@@ -776,6 +814,11 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       }
     }
     expect(sess, "P's session on the hub").not.toBe('');
+    // The account's hold preference on (the bed's pool accounts are left
+    // with it off).
+    const mH = p.lines.length;
+    p.send('BOUNCER SET HOLD on');
+    await p.waitFor(/BOUNCER (SETTINGS_UPDATED|SESSION_CREATED)/, mH, 5000);
     // A on the leaf's plain port (not enforcing) attaches as P's device.
     const ra = await createSaslBouncerClient(account, password,
       { host: leafHost, port: leafPort, nick: uniqueNick('mu') });
@@ -799,5 +842,22 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect(userLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (detach): refused`]).length,
       'the hub refused the end').toBeGreaterThan(0);
     await noDrift(ops.hubOp, ops.leafOp, 'after the refused DETACH');
+
+    // Nothing of the refused end was applied anywhere: P's hold preference
+    // is still on, so the session holds when P's connection drops.
+    const mI = p.lines.length;
+    p.send('BOUNCER INFO');
+    expect(await p.waitFor(/state=/, mI, 5000).catch(() => ''), "P's hold preference is still on")
+      .toMatch(/hold=on/);
+    a.send('QUIT :w3t12b enforced done');
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(1500);
+    p.sock.destroy();
+    let state = '';
+    for (let i = 0; i < 20 && !/HOLDING/.test(state); i++) {
+      state = (await tryCheck(ops.hubOp, X))?.rawLines.find(l => /Session state::/.test(l)) ?? '';
+      if (!/HOLDING/.test(state)) await sleep(500);
+    }
+    expect(state, "the hub holds the session when P's connection drops").toMatch(/HOLDING/);
   }, 120_000);
 });

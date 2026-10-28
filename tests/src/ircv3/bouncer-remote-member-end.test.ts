@@ -326,6 +326,14 @@ describe('bouncer: only the server holding a session ends it', () => {
     expect(await sessionState(leafOper, X), "the leaf's record is gone").toBe('');
     const info1 = await bouncerInfo(p1);
     expect(info1?.state, 'P1 is in no session').toBe('none');
+    // The hold preference is off everywhere: the hub wrote it when it
+    // accepted the end, and told every server.
+    expect(info1?.hold, "the hold preference on the hub").toBe('off');
+    const rl = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('rk') });
+    const leafInfo = await bouncerInfo(rl.client);
+    try { rl.client.send('QUIT'); rl.client.close(); } catch { /* gone */ }
+    expect(leafInfo?.hold, 'the hold preference on the leaf').toBe('off');
     expect(closedOrKilled(p1, m1), 'P1 is not closed').toEqual([]);
     expect(await whoisServer(leafOper, X), 'the leaf still places X on the hub').toBe(HUB_NAME);
     p1.send('PING :rme-p1-carries-on');
