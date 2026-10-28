@@ -926,4 +926,71 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe('off');
     await noDrift(ops.hubOp, ops.leafOp, 'after the -b');
   }, 180_000);
+
+  /**
+   * W3 12b fix round 4 (ruling W3-T12b-f4a): only the asking server tells
+   * the other servers the hold preference for a -b, and only when the
+   * asker is a device of a primary on another server. A server that
+   * merely receives a remote user's -b (the primary's own mode line)
+   * changes its own copy and tells nobody: before the fix the leaf sent
+   * METADATA hold 0 back for the hub's own user, which landed after the
+   * user's next +b and turned the preference off again.
+   */
+  it("MODE -b then MODE +b in one write on the holder: the preference stays on, and the leaf tells nobody the preference", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const X = uniqueNick('mf');
+    const rp = await createSaslBouncerClient(account, password, { nick: X });
+    const p = rp.client;
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(sess, "the session's id").not.toBe('');
+    await sleep(1000);
+    const sinceIso = new Date().toISOString();
+
+    // One write: the -b ends the session the hub holds, the +b starts one.
+    p.send(`MODE ${X} -b\r\nMODE ${X} +b`);
+    await sleep(1500);
+    expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe('on');
+    const umode = await reply(p, `MODE ${X}`, r => / 221 /.test(r));
+    expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
+    // The hub parsed no METADATA hold 0 for P from the leaf (the only fork
+    // link it has on this bed; the slot never sees the key).
+    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD ${reEscape(X)} draft/persistence/hold P :0$`, 'i');
+    expect(parsedServerLines(HUB_CONTAINER, sinceIso).filter(l => md.test(l)),
+      'the leaf sent no hold 0 for P').toEqual([]);
+    await noDrift(ops.hubOp, ops.leafOp, 'after -b and +b');
+  }, 120_000);
+
+  /**
+   * W3 12b fix round 4 (ruling W3-T12b-f4b): MODE P -b+b in one command is
+   * no change -- the final state wins, as for any mode string: the +b
+   * cancels the -b's end, and the session and every device of it stay.
+   */
+  it("MODE -b+b in one command on the holder is no change: the session and its devices stay", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { p, c, a, X, sess } = await threeDevices(account, password, ops.hubOp);
+
+    const mP = p.allParsedLines.length;
+    const mC = c.allParsedLines.length;
+    const mA = a.allParsedLines.length;
+    p.send(`MODE ${X} -b+b`);
+    await sleep(4000);
+    expect(closedOrKilled(c, mC), 'C, the hub device, is not closed').toEqual([]);
+    expect(closedOrKilled(a, mA), "A, the leaf's device, is not closed").toEqual([]);
+    expect(closedOrKilled(p, mP), 'P is not closed').toEqual([]);
+    expect(await answers(c, 'me-mbb-c'), 'C answers').toBe(true);
+    expect(await answers(a, 'me-mbb-a'), 'A answers').toBe(true);
+    const info = await bouncerInfo(p);
+    expect(info?.sessionId, 'P keeps its session').toBe(sess);
+    expect(info?.hold, "P's hold preference").toBe('on');
+    expect(await liveCount(p, 3), 'three live connections').toBe(3);
+    expect(await sessionRows(ops.hubOp, sess), "the hub's record stands").not.toEqual([]);
+    expect(await sessionRows(ops.leafOp, sess), "the leaf's record stands").not.toEqual([]);
+    const umode = await reply(p, `MODE ${X}`, r => / 221 /.test(r));
+    expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
+    await noDrift(ops.hubOp, ops.leafOp, 'after -b+b');
+  }, 120_000);
 });
