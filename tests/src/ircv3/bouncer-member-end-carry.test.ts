@@ -27,6 +27,8 @@ import {
   closedOrKilled,
   disconnectAbruptly,
   linkPresent,
+  waitLink,
+  setP10MessageTags,
   parsedServerLines,
   recountDrift,
   NO_DRIFT,
@@ -255,6 +257,8 @@ describe("bouncer: a member's end of a session is carried to the server that hol
   const accounts: { account: string; password: string }[] = [];
   const tlsSocks: tls.TLSSocket[] = [];
   let hub2Stopped = false;
+  /** The hub's S2S tags were turned off (no flag H): restore and relink. */
+  let hubTagsOff = false;
   let leafKill = false;
 
   beforeAll(() => {
@@ -289,6 +293,16 @@ describe("bouncer: a member's end of a session is carried to the server that hol
   afterEach(async () => {
     leafUnpaused();
     netemOff();
+    if (hubTagsOff) {
+      try {
+        const r = await setP10MessageTags(PRIMARY_SERVER, 'TRUE');
+        if (!/: TRUE$/.test(r)) console.warn(`the hub's P10_MESSAGE_TAGS is not back on: ${r}`);
+        await relinkLeaf();
+      } catch (err) {
+        console.warn(`could not restore the hub's P10_MESSAGE_TAGS: ${(err as Error).message}`);
+      }
+      hubTagsOff = false;
+    }
     if (leafKill) {
       // Take the Kill block out and have the leaf read its conf again.
       try {
@@ -345,6 +359,19 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     pool.length = 0;
     await restoreLinks([LEAF_NAME, SLOT_NAME]);
   }, 180_000);
+
+  /** Drop the leaf's link and bring it back, so the hub announces its
+   * current flags to it again. */
+  async function relinkLeaf(): Promise<void> {
+    const op = await ircOper();
+    try {
+      op.send(`SQUIT ${LEAF_NAME} :w3t12b relink`);
+      await waitLink(op, LEAF_NAME, false, 15_000);
+    } finally {
+      try { op.send('QUIT'); op.close(); } catch { /* gone */ }
+    }
+    await restoreLinks([LEAF_NAME, SLOT_NAME]);
+  }
 
   /** Skip unless the hub and the leaf are up; a pool account. */
   async function twoServers(ctx: { skip: () => void }): Promise<{ account: string; password: string }> {
@@ -441,6 +468,8 @@ describe("bouncer: a member's end of a session is carried to the server that hol
    */
   const keepEnds: { name: string; prep?: (a: RawSocketClient) => Promise<void>;
     send: (a: RawSocketClient, X: string, sess: string) => Promise<string>; ok: RegExp;
+    /** The PERSISTENCE STATUS line the reply is followed by. */
+    status?: RegExp;
     /** The end turns the hold preference off (written by the holder, to every server). */
     holdOff: boolean;
     /** Check the hub's next login of the account after the primary leaves. */
@@ -469,12 +498,14 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       name: 'PERSISTENCE SET OFF',
       send: (a) => reply(a, 'PERSISTENCE SET OFF', r => / PERSISTENCE SET /.test(r) || / FAIL PERSISTENCE /.test(r)),
       ok: /PERSISTENCE SET OFF/,
+      status: /PERSISTENCE STATUS OFF OFF$/,
       holdOff: true,
     },
     {
       name: 'PERSISTENCE DETACH',
       send: (a) => reply(a, 'PERSISTENCE DETACH', r => / PERSISTENCE DETACH /.test(r) || / FAIL PERSISTENCE /.test(r)),
       ok: /PERSISTENCE DETACH OK/,
+      status: /PERSISTENCE STATUS OFF OFF$/,
       holdOff: true,
     },
   ];
@@ -490,6 +521,16 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       const mC = c.allParsedLines.length;
       const mA = a.allParsedLines.length;
       expect(await end.send(a, X, sess), `the leaf took the ${end.name}`).toMatch(end.ok);
+      if (end.status) {
+        // The status that follows the reply is the outcome it promises
+        // (the holder applies the end; nothing on the leaf is off yet).
+        let st = '';
+        for (let i = 0; i < 25 && !st; i++) {
+          st = a.allParsedLines.slice(mA).find(m => / PERSISTENCE STATUS /.test(m.raw))?.raw ?? '';
+          if (!st) await sleep(200);
+        }
+        expect(st, 'the PERSISTENCE STATUS after the reply').toMatch(end.status);
+      }
 
       // The holder ended the session: every device, on both servers.
       expect(await errorLine(a, mA, 6000), "A, the leaf's device (the one that asked), ended with the session")
@@ -860,4 +901,29 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     }
     expect(state, "the hub holds the session when P's connection drops").toMatch(/HOLDING/);
   }, 120_000);
+
+  it("MODE -b from the leaf's device toward a holder without the carry: the leaf ends its own copy, and the hub learns the preference", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    // The hub without flag H (S2S tags off, then the leaf relinks): the
+    // leaf reads it as a server that would drop BS E, so a member's end on
+    // the leaf ends only the leaf's copy (OWN_COPY), as toward an older
+    // fork server.
+    hubTagsOff = true;
+    expect(await setP10MessageTags(PRIMARY_SERVER, 'FALSE'), "the hub's P10_MESSAGE_TAGS").toMatch(/: FALSE$/);
+    await relinkLeaf();
+    const ops = await opers();
+    const { p, a, X } = await threeDevices(account, password, ops.hubOp);
+
+    const mA = a.allParsedLines.length;
+    expect(await reply(a, `MODE ${X} -b`, r => / MODE .*-b/.test(r) || / 50[12] /.test(r)),
+      'the leaf took the -b').toMatch(/-b/);
+    // The leaf ends its own copy: A, which asked, goes by the orphan sweep.
+    expect(await errorLine(a, mA, 8000), "A ended with the leaf's copy").toMatch(/Bouncer session ended/);
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(1000);
+    // The preference reached the hub, which the -b's own mode change never
+    // does (its server drops it as a fake direction).
+    expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe('off');
+    await noDrift(ops.hubOp, ops.leafOp, 'after the -b');
+  }, 180_000);
 });
