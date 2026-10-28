@@ -913,4 +913,117 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     expect(userLog(LEAF_CONTAINER, [`removes ${aNum}`, 'crossed the promote', 'takes over']).length,
       'the leaf handed the session to B').toBeGreaterThan(0);
   }, 120_000);
+
+  // N1 (injected latency, hub -> leaf; the mirrored shape): the hub has
+  // kept the old face P for the holder (the leaf) and noted the face A its
+  // legacy links were renumbered to, when the leaf splits off inside the
+  // window. The hub's split promote hands the session to B, its own
+  // device: its BX P must renumber L from the noted face A (L knows no P
+  // any more), and the noted state must go with it, or the backstop would
+  // end the live session 10 s later.
+  it('the mirrored shape, split inside the window: the split promote renumbers L from the noted face, and the live session outlasts the backstop', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const chan = uniqueChannel('w3ss');
+    const hubObs = await channelClient(chan);
+    clients.push(hubObs);
+    // B first, then A: the leaf's promote picks the latest attach.
+    const { p, ds, X, sess, pNum, dNums } = await leafPrimaryHubDevices(account, password, ops.leafOp, chan, 2, 2500);
+    const [b, a] = ds;
+    const [bNum, aNum] = dNums;
+    await sleep(1000);
+
+    const sinceIso = new Date(Date.now() - 1000).toISOString();
+    const mB = b.allParsedLines.length;
+    const mHub = hubObs.allParsedLines.length;
+    netemOn(1500, HUB_CONTAINER, LEAF_CONTAINER);
+    a.send('QUIT :w3 t12a split device');
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(300);
+    p.send('QUIT :w3 t12a split');
+    bouncers.splice(bouncers.indexOf(p), 1);
+    // The leaf promoted A; its BX P reached the hub, which keeps P. A's exit
+    // reaches the leaf only at +1.5 s: the leaf splits off before then.
+    await sleep(500);
+    ops.hubOp.send(`SQUIT ${LEAF_NAME} :w3 t12a split inside the window`);
+    await sleep(1500);
+    netemOff();
+    await sleep(11_000);   // past the backstop (10 s)
+
+    expect(closedOrKilled(b, mB), 'B is not closed').toEqual([]);
+    expect(await answers(b, 'se-split-b'), 'B answers').toBe(true);
+    const hubX = await tryCheck(ops.hubOp, X);
+    expect(hubX?.primary?.numeric, "the hub's X is B").toBe(bNum);
+    expect(await sessionRows(ops.hubOp, sess), "the hub's record of the session lives on").toHaveLength(1);
+    expect(quitOf(hubObs.allParsedLines.slice(mHub), X)?.raw, 'no QUIT of X on the hub').toBeUndefined();
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    const swap1 = slotLines.findIndex(l => new RegExp(` BX P ${reEscape(pNum)} ${reEscape(aNum)} `).test(l));
+    const swap2 = slotLines.findIndex(l => new RegExp(` BX P ${reEscape(aNum)} ${reEscape(bNum)} `).test(l));
+    expect(swap1, `the slot renumbered P to A (BX P ${pNum} ${aNum})`).toBeGreaterThanOrEqual(0);
+    expect(swap2, `then, at the split, A to B (BX P ${aNum} ${bNum})`).toBeGreaterThan(swap1);
+    expect(await whoisServer(ops.slotOp, X), 'the slot has X on the hub').toBe(HUB_NAME);
+    expect(await recountDrift(ops.hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(userLog('nefarious', [`names ${aNum} as the new face of ${pNum}`, "until the session's holder decides"]).length,
+      'the split came inside the window: the hub kept the old face').toBeGreaterThan(0);
+    expect(userLog('nefarious', ['did not decide within', sess]), 'the backstop did not end the live session').toEqual([]);
+
+    // The leaf comes back: one face, no drift.
+    await restoreLinks([LEAF_NAME, SLOT_NAME]);
+    await sleep(5000);
+    expect(await answers(b, 'se-split-b2'), 'B answers after the relink').toBe(true);
+    expect(await whoisServer(ops.slotOp, X), 'the slot still has X on the hub').toBe(HUB_NAME);
+    await noDrift(ops.hubOp, ops.leafOp, 'after the relink');
+  }, 150_000);
+
+  // The backstop (injected latency, leaf -> hub 12 s, longer than its
+  // 10 s): the leaf keeps the old face for the hub, which decides only
+  // when A's exit reaches it 12 s later. The leaf ends its copy itself
+  // at 10 s -- what a holder that never decides (an older build) gets --
+  // and the hub's end follows: both servers' users see X quit once.
+  it("a crossed promote whose holder decides only after 12 s: the device's server ends its copy at 10 s, both servers' users see X quit", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const chan = uniqueChannel('w3sb');
+    const hubObs = await channelClient(chan);
+    clients.push(hubObs);
+    const leafObs = await channelClient(chan, leafHost, leafPort);
+    clients.push(leafObs);
+    const { p, a, X, sess, aNum } = await hubPrimaryLeafDevice(account, password, ops.hubOp, chan);
+    const pNum = (await tryCheck(ops.hubOp, X))?.primary?.numeric ?? '';
+    expect(pNum, "P's numeric").toMatch(NUMERIC);
+    await sleep(1000);
+
+    const mHub = hubObs.allParsedLines.length;
+    const mLeaf = leafObs.allParsedLines.length;
+    netemOn(12_000);   // leaf -> hub
+    a.send('QUIT :w3 t12a backstop device');
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(300);
+    p.send('QUIT :w3 t12a backstop');
+    bouncers.splice(bouncers.indexOf(p), 1);
+    await sleep(11_500);   // the leaf's backstop (10 s after it kept the old face)
+    expect(userLog(LEAF_CONTAINER, [`names ${aNum} as the new face of ${pNum}`, "until the session's holder decides"]).length,
+      'the leaf kept the old face for the holder').toBeGreaterThan(0);
+    expect(userLog(LEAF_CONTAINER, [`session ${sess}: its holder did not decide within`]).length,
+      "the leaf's backstop ended its copy").toBeGreaterThan(0);
+    expect(quitOf(leafObs.allParsedLines.slice(mLeaf), X)?.raw ?? '', 'a leaf user saw X quit')
+      .toMatch(/Bouncer session ended/);
+    await sleep(3500);     // A's exit reaches the hub at 12 s or later: the hub ends the session
+    netemOff();
+    // Under a 12 s one-way delay the leaf's TCP backs off its
+    // retransmissions, so A's exit can reach the hub well after 12 s: wait.
+    let hubQuit = '';
+    for (let i = 0; i < 40 && !hubQuit; i++) {
+      hubQuit = quitOf(hubObs.allParsedLines.slice(mHub), X)?.raw ?? '';
+      if (!hubQuit) await sleep(1000);
+    }
+    await sleep(2000);
+
+    expect(hubQuit, 'a hub user saw X quit').toMatch(/Bouncer session ended/);
+    expect(leafObs.allParsedLines.slice(mLeaf).filter(m => m.command === 'QUIT'
+      && (m.source?.nick ?? '').toLowerCase() === X.toLowerCase()), 'the leaf user saw X quit once').toHaveLength(1);
+    await goneEverywhere(ops, X, sess, 'after the hub ended it too');
+    await noDrift(ops.hubOp, ops.leafOp, 'after the end');
+  }, 180_000);
 });
