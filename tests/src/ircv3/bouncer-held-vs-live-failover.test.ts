@@ -136,7 +136,9 @@ function recordId(st: CheckBouncerState): string {
 }
 
 /** Whether `op`'s server has a record of session `sessid` (BOUNCER LISTSESSIONS *):
- * a reading that does not depend on a nick being there to CHECK. */
+ * a reading that does not depend on a nick being there to CHECK.  Only the
+ * retired case 5 uses it here (dead code while that case is skipped); the
+ * same reading runs live in bouncer-session-end-devices (goneEverywhere). */
 async function hasRecord(op: RawSocketClient, sessid: string): Promise<boolean> {
   op.clearRawBuffer();
   const mark = op.allParsedLines.length;

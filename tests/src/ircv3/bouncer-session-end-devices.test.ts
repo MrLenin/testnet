@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -65,14 +67,18 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  *  - Bans and other enforcement end the whole session (user, 2026-10-27);
  *    connection faults hand it to another device (Excess Flood).
  *  - A promote that crosses its device's own exit (user, 2026-10-27:
- *    clean up and accept the loss): the device's server retires the old
- *    face silently, no phantom stays; the hub hands the session to
- *    another device, or ends it. The crossing is made deterministic by
- *    pausing the leaf's container: the hub's BX P is queued to the leaf
- *    first, the device's QUIT second, and the leaf's event loop handles
- *    the later-ready socket first (engine_epoll walks its events from the
- *    end). Injected link latency (tc netem) is not available on the bed:
- *    the containers have no NET_ADMIN.
+ *    clean up and accept the loss): the device's server keeps the old
+ *    face until the holder decides, which hands the session to another
+ *    device (a BX P the device's server follows from the old face) or
+ *    ends it (BS X): every fork server's users then see the user quit, and
+ *    no phantom stays anywhere. The crossing is made deterministic two
+ *    ways: by pausing the leaf's container (the hub's BX P is queued to
+ *    the leaf first, the device's QUIT second, and the leaf's event loop
+ *    handles the later-ready socket first -- engine_epoll walks its events
+ *    from the end), and by delaying one direction of the server link
+ *    (scripts/netem-link.sh), which also gives the mirrored shape (primary
+ *    on the leaf, device on the hub, L behind the device's server) and
+ *    the race of a holder's end with a device's attach still in flight.
  *
  * Every case asserts BOUNCER STATUS's counter recount on both servers (no
  * drift). The bed's multi profile also links hub2 (an older third fork
@@ -84,6 +90,31 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
 const HUB2_NAME = 'hub2.fractalrealities.net';
 const HUB2_CONTAINER = 'nefarious3';
 const LEAF_CONTAINER = 'nefarious2';
+const HUB_CONTAINER = 'nefarious';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const NETEM = path.resolve(HERE, '../../../scripts/netem-link.sh');
+
+/** Delay the packets `src` sends to `dst` by `ms` (scripts/netem-link.sh). */
+function netemOn(ms: number, src = LEAF_CONTAINER, dst = HUB_CONTAINER): void {
+  execFileSync(NETEM, ['on', String(ms), src, dst], { encoding: 'utf8' });
+}
+
+/** Clear every delay on both fork servers (never leave one behind). */
+function netemOff(): void {
+  for (const c of [LEAF_CONTAINER, HUB_CONTAINER]) {
+    try { execFileSync(NETEM, ['off', c], { encoding: 'utf8' }); } catch { /* best effort */ }
+  }
+}
+
+/** Unpause the leaf if a run left it paused. */
+function leafUnpaused(): void {
+  try {
+    const paused = execFileSync('docker', ['inspect', '-f', '{{.State.Paused}}', LEAF_CONTAINER],
+      { encoding: 'utf8' }).trim();
+    if (paused === 'true') execFileSync('docker', ['unpause', LEAF_CONTAINER], { encoding: 'utf8' });
+  } catch { /* best effort */ }
+}
 
 /** runCheck() on a clean wait buffer; null when the nick is not there. */
 async function tryCheck(op: RawSocketClient, nick: string): Promise<CheckBouncerState | null> {
@@ -200,6 +231,9 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
   let leafPaused = false;
 
   beforeAll(() => {
+    // A run that died mid-case may have left the leaf paused or a delay on a link.
+    leafUnpaused();
+    netemOff();
     try {
       const running = execFileSync('docker', ['inspect', '-f', '{{.State.Running}}', HUB2_CONTAINER],
         { encoding: 'utf8' }).trim();
@@ -217,6 +251,7 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
       try { execFileSync('docker', ['unpause', LEAF_CONTAINER], { encoding: 'utf8' }); } catch { /* not paused */ }
       leafPaused = false;
     }
+    netemOff();
     if (!hub2Stopped) return;
     try {
       execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
@@ -230,6 +265,7 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
       try { execFileSync('docker', ['unpause', LEAF_CONTAINER], { encoding: 'utf8' }); } catch { /* not paused */ }
       leafPaused = false;
     }
+    netemOff();
     if (glines.length) {
       try {
         const o3 = await createOperClient();
@@ -447,7 +483,10 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const errA = await errorLine(a, mA, 6000);
     expect(errA, "A, the leaf's device, got an ERROR naming the session's end").toMatch(/Bouncer session ended/);
     bouncers.splice(bouncers.indexOf(a), 1);
-    expect(closedOrKilled(c, mC), 'C, on the hub, is kept with the primary').toEqual([]);
+    // INTERIM tripwire, owned by W3 Task 12b: the holder's own end keeps
+    // its same-server devices today (bounce_end_session_keep_clients); 12b
+    // ends them with the session and flips these two lines.
+    expect(closedOrKilled(c, mC), 'C, on the hub, is kept with the primary (interim, 12b)').toEqual([]);
     expect(await answers(c, 'se-plan-c1'), 'C answers').toBe(true);
 
     p.send('QUIT :w3 t12a plan');
@@ -483,7 +522,8 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     expect(res.lines.some(l => /G-line issued|added/i.test(l)),
       `X3 G-lined ${userHost}: ${res.lines.join(' | ')}`).toBe(true);
 
-    expect(await errorLine(p, mP, 8000), 'P was G-lined').toMatch(/G-lined/);
+    expect(await errorLine(p, mP, 8000), 'P was G-lined, with the ban\'s reason')
+      .toMatch(/G-lined \(<[^>]+> w3 t12a gline\)/);
     expect(await errorLine(a, mA, 8000), 'A, the leaf\'s device, was ended with it').toMatch(/ERROR/);
     bouncers.splice(bouncers.indexOf(p), 1);
     bouncers.splice(bouncers.indexOf(a), 1);
@@ -556,17 +596,47 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     }
   }
 
-  it("a promote that crosses its device's exit: the leaf retires the old face, the session ends, no phantom", async (ctx) => {
+  /** A plain client on `host`:`port` that MONITORs `nick` and was told it is online (730). */
+  async function monitorWatcher(nick: string, host: string, port: number): Promise<RawSocketClient> {
+    const c = await createRawSocketClient(host, port);
+    await c.capLs();
+    c.capEnd();
+    c.register(uniqueNick('sem'));
+    await c.waitForNumeric('001', 20_000);
+    await sleep(300);
+    c.send(`MONITOR + ${nick}`);
+    await c.waitForParsedLine(m => m.command === '730', 8000);
+    return c;
+  }
+
+  /** The last MONITOR verdict (730 online / 731 offline) `c` got for `nick` after line `mark`; '' when none. */
+  function lastMonitor(c: RawSocketClient, mark: number, nick: string): string {
+    const hits = c.allParsedLines.slice(mark).filter(m => (m.command === '730' || m.command === '731')
+      && (m.params[m.params.length - 1] ?? '').toLowerCase().split(',')
+        .some(t => t.split('!')[0] === nick.toLowerCase()));
+    return hits.length ? hits[hits.length - 1].command : '';
+  }
+
+  it("a promote that crosses its device's exit: the session ends, every fork server's users see X quit, no phantom", async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const ops = await opers();
-    const { p, a, X, sess, aNum } = await hubPrimaryLeafDevice(account, password, ops.hubOp, null);
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const chan = uniqueChannel('w3sy');
+    const hubObs = await channelClient(chan);
+    clients.push(hubObs);
+    const leafObs = await channelClient(chan, leafHost, leafPort);
+    clients.push(leafObs);
+    const { p, a, X, sess, aNum } = await hubPrimaryLeafDevice(account, password, ops.hubOp, chan);
     const pNum = (await tryCheck(ops.hubOp, X))?.primary?.numeric ?? '';
     expect(pNum, "P's numeric").toMatch(NUMERIC);
+    await sleep(1000);
 
     // The leaf is paused: P's QUIT holds the session on the hub, which
     // promotes A at the next tick and queues the BX P to the leaf; then
     // A's QUIT reaches the leaf's socket. Unpaused, the leaf reads A's
     // QUIT first (an alias's exit: BX X) and the BX P after it.
+    const mHub = hubObs.allParsedLines.length;
+    const mLeaf = leafObs.allParsedLines.length;
     await withLeafPaused(async () => {
       p.send('QUIT :w3 t12a crossed');
       bouncers.splice(bouncers.indexOf(p), 1);
@@ -577,14 +647,17 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     });
     await sleep(4000);
 
-    expect(userLog('nefarious', [`names ${aNum}`]).length + userLog(LEAF_CONTAINER, [`names ${aNum}`]).length,
-      'the promote crossed the device\'s exit (a BX P named the departed A)').toBeGreaterThan(0);
-    expect(userLog(LEAF_CONTAINER, [`names ${aNum} as the new face of ${pNum}`, 'already left here', 'retired']).length,
-      'the leaf retired the old face').toBeGreaterThan(0);
-    expect(userLog('nefarious', [`removes ${aNum}`, 'crossed the promote', 'the session ends']).length,
-      'the hub ended the session').toBeGreaterThan(0);
+    expect(quitOf(hubObs.allParsedLines.slice(mHub), X)?.raw ?? '', 'a hub user saw X quit')
+      .toMatch(/Bouncer session ended/);
+    expect(quitOf(leafObs.allParsedLines.slice(mLeaf), X)?.raw ?? '', 'a leaf user saw X quit')
+      .toMatch(/Bouncer session ended/);
     await goneEverywhere(ops, X, sess, 'after the crossed promote');
     await noDrift(ops.hubOp, ops.leafOp, 'after the crossed promote');
+    expect(userLog(LEAF_CONTAINER, [`names ${aNum} as the new face of ${pNum}`, 'already left here',
+      "until the session's holder decides"]).length,
+    'the promote crossed the device\'s exit; the leaf kept the old face for the holder').toBeGreaterThan(0);
+    expect(userLog('nefarious', [`removes ${aNum}`, 'crossed the promote', 'the session ends']).length,
+      'the hub ended the session').toBeGreaterThan(0);
   }, 120_000);
 
   it('a promote that crosses its device\'s exit, with another device on the leaf: that device takes over', async (ctx) => {
@@ -594,6 +667,8 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const chan = uniqueChannel('w3sx');
     const observer = await channelClient(chan);
     clients.push(observer);
+    const leafObs = await channelClient(chan, leafHost, leafPort);
+    clients.push(leafObs);
     const X = uniqueNick('sx');
     const rp = await createSaslBouncerClient(account, password, { nick: X });
     const p = rp.client;
@@ -621,10 +696,14 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const pNum = st0?.primary?.numeric ?? '';
     const bNum = leafAliases[0];
     const aNum = leafAliases[1];
+    const watcher = await monitorWatcher(X, leafHost, leafPort);
+    clients.push(watcher);
     await sleep(1000);
 
     const mB = b.allParsedLines.length;
     const mObs = observer.allParsedLines.length;
+    const mLeaf = leafObs.allParsedLines.length;
+    const mW = watcher.allParsedLines.length;
     await withLeafPaused(async () => {
       p.send('QUIT :w3 t12a crossed');
       bouncers.splice(bouncers.indexOf(p), 1);
@@ -635,10 +714,6 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     });
     await sleep(4000);
 
-    expect(userLog(LEAF_CONTAINER, [`names ${aNum} as the new face of ${pNum}`, 'already left here', 'retired']).length,
-      'the promote crossed A\'s exit; the leaf retired the old face').toBeGreaterThan(0);
-    expect(userLog('nefarious', [`removes ${aNum}`, 'crossed the promote', 'takes over']).length,
-      'the hub handed the session to another device').toBeGreaterThan(0);
     expect(closedOrKilled(b, mB), 'B is not closed').toEqual([]);
     expect(await answers(b, 'se-cross-b'), 'B answers').toBe(true);
     const hubX = await tryCheck(ops.hubOp, X);
@@ -647,9 +722,195 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const leafX = await tryCheck(ops.leafOp, X);
     expect(leafX?.primary?.numeric, "the leaf's X is B").toBe(bNum);
     expect(await whoisServer(ops.slotOp, X), 'the slot has X on the leaf').toBe(LEAF_NAME);
-    expect(quitOf(observer.allParsedLines.slice(mObs), X)?.raw, 'no QUIT of X').toBeUndefined();
+    expect(quitOf(observer.allParsedLines.slice(mObs), X)?.raw, 'no QUIT of X on the hub').toBeUndefined();
+    expect(quitOf(leafObs.allParsedLines.slice(mLeaf), X)?.raw, 'no QUIT of X on the leaf').toBeUndefined();
+    expect(lastMonitor(watcher, mW, X), 'a leaf MONITOR of X was never left offline').not.toBe('731');
     expect(await heardFrom(b, observer, chan, `se-cross-${bNum}`), 'the observer hears B as X').toBe(X);
     expect((await bouncerInfo(b))?.sessionId, 'under the session id').toBe(sess);
     await noDrift(ops.hubOp, ops.leafOp, 'after the crossed promote');
+    expect(userLog(LEAF_CONTAINER, [`names ${aNum} as the new face of ${pNum}`, 'already left here',
+      "until the session's holder decides"]).length,
+    'the promote crossed A\'s exit; the leaf kept the old face for the holder').toBeGreaterThan(0);
+    expect(userLog('nefarious', [`removes ${aNum}`, 'crossed the promote', 'takes over']).length,
+      'the hub handed the session to another device').toBeGreaterThan(0);
+  }, 120_000);
+
+  // The R2 race (injected latency, leaf -> hub): the hub ends the session
+  // while the BX C of a device that just attached on the leaf is still on
+  // its way. The hub never learns that device; the leaf learns of the end
+  // from the hub's BS X, which ends the device there and then.
+  it("the holder ends the session while its new device's attach is still on its way: the device ends with it, never a zombie", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const X = uniqueNick('sr');
+    const rp = await createSaslBouncerClient(account, password, { nick: X });
+    const p = rp.client;
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(sess, "the session's id").not.toBe('');
+    await sleep(1500);   // the leaf mirrors the session
+
+    netemOn(2000);       // every line leaf -> hub now takes 2 s
+    const ra = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('sra') });
+    const a = ra.client;
+    bouncers.push(a);
+    const mA = a.allParsedLines.length;
+    // A attached on the leaf; its BX C has not reached the hub yet.
+    expect((await tryCheck(ops.hubOp, X))?.aliases.length ?? 0, 'the hub does not know A yet').toBe(0);
+    ops.hubOp.send(`BOUNCER ORESET ${account} ${sess}`);
+    const err = await errorLine(a, mA, 8000);
+    netemOff();
+    await sleep(5000);
+    bouncers.splice(bouncers.indexOf(p), 1);
+
+    expect(err, 'A, the device whose attach was on its way, got an ERROR naming the session\'s end')
+      .toMatch(/Bouncer session ended/);
+    expect(await answers(a, 'se-race-a'), 'A is gone').toBe(false);
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await goneEverywhere(ops, X, sess, 'after the end');
+    await noDrift(ops.hubOp, ops.leafOp, 'after the end');
+    const ended = userLog(LEAF_CONTAINER, [`ended ${account}'s session ${sess}`, 'here ends with it']);
+    expect(ended.length, "the leaf ended A at the holder's BS X").toBeGreaterThan(0);
+    const aNum = /its device (\S+) \(/.exec(ended[ended.length - 1])?.[1] ?? '';
+    expect(aNum, "A's numeric, from that line").toMatch(NUMERIC);
+    expect(userLog(LEAF_CONTAINER, [`alias ${aNum} `, 'it leaves']), 'not by the orphan sweep').toEqual([]);
+  }, 120_000);
+
+  /** The mirrored shape: P on the leaf (hold on) in `chan`, `devices` attached on the hub in order, `gap` ms apart. */
+  async function leafPrimaryHubDevices(account: string, password: string, leafOp: RawSocketClient,
+    chan: string, devices: number, gap: number): Promise<{ p: RawSocketClient; ds: RawSocketClient[]; X: string; sess: string; pNum: string; dNums: string[] }> {
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const X = uniqueNick('sm');
+    const rp = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: X });
+    const p = rp.client;
+    bouncers.push(p);
+    expect(rp.nick, 'P registered as X').toBe(X);
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    p.send(`JOIN ${chan}`);
+    await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(sess, "the session's id").not.toBe('');
+    const ds: RawSocketClient[] = [];
+    for (let i = 0; i < devices; i++) {
+      if (i) await sleep(gap);
+      const r = await createSaslBouncerClient(account, password, { nick: uniqueNick('smd') });
+      bouncers.push(r.client);
+      ds.push(r.client);
+      expect(await liveCount(p, i + 2), `device ${i + 1} attached on the hub`).toBe(i + 2);
+    }
+    const st = await tryCheck(leafOp, X);
+    const pNum = st?.primary?.numeric ?? '';
+    expect(pNum, "P's numeric").toMatch(NUMERIC);
+    const dNums = (st?.aliases ?? []).filter(al => al.server === HUB_NAME).map(al => al.numeric);
+    expect(dNums.length, 'the devices on the hub').toBe(devices);
+    return { p, ds, X, sess, pNum, dNums };
+  }
+
+  // The mirrored shape (injected latency, hub -> leaf): the leaf holds the
+  // session, its device A is on the hub, and L hangs off the hub -- the
+  // device's server. A's exit reaches the leaf 1.5 s late, after the
+  // leaf's promote of A: the hub keeps the old face for the holder and
+  // passes the BX P on to L (which renumbers its face to A); the leaf's
+  // end (BS X) then retracts that face toward L, and both fork servers'
+  // users see X quit.
+  it('the mirrored shape: a crossed promote ends the session; L loses the face it was renumbered to, no phantom anywhere', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const chan = uniqueChannel('w3sm');
+    const hubObs = await channelClient(chan);
+    clients.push(hubObs);
+    const leafObs = await channelClient(chan, leafHost, leafPort);
+    clients.push(leafObs);
+    const { p, ds, X, sess, pNum, dNums } = await leafPrimaryHubDevices(account, password, ops.leafOp, chan, 1, 0);
+    const a = ds[0];
+    const aNum = dNums[0];
+    await sleep(1000);
+
+    const sinceIso = new Date(Date.now() - 1000).toISOString();
+    const mHub = hubObs.allParsedLines.length;
+    const mLeaf = leafObs.allParsedLines.length;
+    netemOn(1500, HUB_CONTAINER, LEAF_CONTAINER);
+    a.send('QUIT :w3 t12a mirrored device');
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(300);
+    p.send('QUIT :w3 t12a mirrored');
+    bouncers.splice(bouncers.indexOf(p), 1);
+    await sleep(4000);
+    netemOff();
+    await sleep(2000);
+
+    expect(quitOf(hubObs.allParsedLines.slice(mHub), X)?.raw ?? '', 'a hub user saw X quit')
+      .toMatch(/Bouncer session ended/);
+    expect(quitOf(leafObs.allParsedLines.slice(mLeaf), X)?.raw ?? '', 'a leaf user saw X quit')
+      .toMatch(/Bouncer session ended/);
+    await goneEverywhere(ops, X, sess, 'after the crossed promote');
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    const swap = slotLines.findIndex(l => new RegExp(` BX P ${reEscape(pNum)} ${reEscape(aNum)} `).test(l));
+    const quit = slotLines.findIndex(l => new RegExp(`^(?:@\\S+ )?${reEscape(aNum)} Q `).test(l));
+    expect(swap, `the slot renumbered P to A (BX P ${pNum} ${aNum})`).toBeGreaterThanOrEqual(0);
+    expect(quit, `then lost A (${aNum} Q)`).toBeGreaterThan(swap);
+    await noDrift(ops.hubOp, ops.leafOp, 'after the crossed promote');
+    expect(userLog('nefarious', [`names ${aNum} as the new face of ${pNum}`, "until the session's holder decides"]).length,
+      'the hub kept the old face for the holder').toBeGreaterThan(0);
+    expect(userLog(LEAF_CONTAINER, [`removes ${aNum}`, 'crossed the promote', 'the session ends']).length,
+      'the leaf ended the session').toBeGreaterThan(0);
+  }, 120_000);
+
+  it('the mirrored shape with a second device on the hub: it takes over, and L renumbers its face to it', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const chan = uniqueChannel('w3sn');
+    const hubObs = await channelClient(chan);
+    clients.push(hubObs);
+    const leafObs = await channelClient(chan, leafHost, leafPort);
+    clients.push(leafObs);
+    // B first, then A: the leaf's promote picks the latest attach.
+    const { p, ds, X, sess, pNum, dNums } = await leafPrimaryHubDevices(account, password, ops.leafOp, chan, 2, 2500);
+    const [b, a] = ds;
+    const [bNum, aNum] = dNums;
+    const watcher = await monitorWatcher(X, PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+    clients.push(watcher);
+    await sleep(1000);
+
+    const sinceIso = new Date(Date.now() - 1000).toISOString();
+    const mB = b.allParsedLines.length;
+    const mHub = hubObs.allParsedLines.length;
+    const mLeaf = leafObs.allParsedLines.length;
+    const mW = watcher.allParsedLines.length;
+    netemOn(1500, HUB_CONTAINER, LEAF_CONTAINER);
+    a.send('QUIT :w3 t12a mirrored device');
+    bouncers.splice(bouncers.indexOf(a), 1);
+    await sleep(300);
+    p.send('QUIT :w3 t12a mirrored');
+    bouncers.splice(bouncers.indexOf(p), 1);
+    await sleep(4000);
+    netemOff();
+    await sleep(2000);
+
+    expect(closedOrKilled(b, mB), 'B is not closed').toEqual([]);
+    expect(await answers(b, 'se-mirror-b'), 'B answers').toBe(true);
+    const hubX = await tryCheck(ops.hubOp, X);
+    expect(hubX?.primary?.numeric, "the hub's X is B").toBe(bNum);
+    expect(hubX?.primary?.server, 'on the hub').toBe(HUB_NAME);
+    expect((await tryCheck(ops.leafOp, X))?.primary?.numeric, "the leaf's X is B").toBe(bNum);
+    expect(await whoisServer(ops.slotOp, X), 'the slot has X on the hub').toBe(HUB_NAME);
+    const slotLines = parsedServerLines(SLOT.container, sinceIso);
+    const swap1 = slotLines.findIndex(l => new RegExp(` BX P ${reEscape(pNum)} ${reEscape(aNum)} `).test(l));
+    const swap2 = slotLines.findIndex(l => new RegExp(` BX P ${reEscape(aNum)} ${reEscape(bNum)} `).test(l));
+    expect(swap1, `the slot renumbered P to A (BX P ${pNum} ${aNum})`).toBeGreaterThanOrEqual(0);
+    expect(swap2, `then A to B (BX P ${aNum} ${bNum})`).toBeGreaterThan(swap1);
+    expect(quitOf(hubObs.allParsedLines.slice(mHub), X)?.raw, 'no QUIT of X on the hub').toBeUndefined();
+    expect(quitOf(leafObs.allParsedLines.slice(mLeaf), X)?.raw, 'no QUIT of X on the leaf').toBeUndefined();
+    expect(lastMonitor(watcher, mW, X), 'a hub MONITOR of X was never left offline').not.toBe('731');
+    expect(await heardFrom(b, leafObs, chan, `se-mirror-${bNum}`), 'a leaf user hears B as X').toBe(X);
+    expect((await bouncerInfo(b))?.sessionId, 'under the session id').toBe(sess);
+    await noDrift(ops.hubOp, ops.leafOp, 'after the crossed promote');
+    expect(userLog(LEAF_CONTAINER, [`removes ${aNum}`, 'crossed the promote', 'takes over']).length,
+      'the leaf handed the session to B').toBeGreaterThan(0);
   }, 120_000);
 });
