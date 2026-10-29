@@ -35,6 +35,7 @@ import {
   recountDrift,
   NO_DRIFT,
   connectClient,
+  ownNick,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
   type CheckBouncerState,
@@ -841,6 +842,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
       clients.push(leafOper);
       const loserOp = dir === 'hub' ? hubOper : leafOper;
+      // The slot's oper hears HACK(2/3/4) notices: logged below, the
+      // positive control for the +Z case's "no HACK" check.
+      slotObs.send(`MODE ${ownNick(slotObs)} +s +${0x8 | 0x10 | 0x100}`);
+      const hackMark = slotObs.allParsedLines.length;
 
       let p1!: RawSocketClient;
       let p2!: RawSocketClient;
@@ -883,10 +888,18 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect.soft(await chanRows(hubOper, chan, X), 'the hub: P2 opped, P1 its alias member').toEqual(['@', '~']);
       expect.soft(await chanRows(leafOper, chan, X), 'the leaf: P2 opped, P1 its alias member').toEqual(['@', '~']);
       expect.soft(await names(slotObs, chan), 'the slot lists X opped').toContain(`@${X}`);
+      console.log(`[12c-2a f2, ${dir} loses] HACK notices on the slot: ${JSON.stringify(
+        slotObs.allParsedLines.slice(hackMark).map(m => m.raw).filter(r => /HACK/.test(r)))}`);
       // The key holds: a user of the survivor's server without it is refused.
       const outsider = await connectClient(winnerOn, 'sko', []);
       clients.push(outsider);
       expect.soft(await joinAnswer(outsider, chan), "an outsider on the survivor's server without the key").toBe('475');
+      // ... and on the loser's server and the slot (review M3).
+      for (const [where, srv] of [["the loser's server", loserOn], ['the slot', SLOT]] as const) {
+        const o = await connectClient(srv, 'skq', []);
+        clients.push(o);
+        expect.soft(await joinAnswer(o, chan), `an outsider on ${where} without the key`).toBe('475');
+      }
 
       // A message to the channel's ops (NOTICE @#chan: WALLCHOPS) from the
       // survivor's side reaches P1, the loser's face -- now an opped alias
@@ -945,9 +958,18 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
     clients.push(leafOper);
 
+    // The slot's observer hears every desync and channel-action notice
+    // (HACK(2) 0x8, HACK(3) 0x10, HACK(4) 0x100) from here on.
+    slotObs.clearRawBuffer();
+    slotObs.send(`MODE ${ownNick(slotObs)} +s +${0x8 | 0x10 | 0x100}`);
+    const sno = await slotObs.waitForParsedLine(m => m.command === '008', 8000);
+    expect(sno.raw, "the slot's oper took the HACK masks").toMatch(/ 008 /);
+
     let p2!: RawSocketClient;
-    const face: { p1?: Awaited<ReturnType<typeof tlsSaslClient>> } = {};
+    const face: { p1?: Awaited<ReturnType<typeof tlsSaslClient>>;
+                  obs?: Awaited<ReturnType<typeof tlsSaslClient>> } = {};
     let p2num = '';
+    let obsMark = 0;
     let m1 = 0;
     let m2 = 0;
     let sinceIso = '';
@@ -971,10 +993,19 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
         await p1.waitFor(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'));
         p1.send(`MODE ${chan} +Z`);
         await p1.waitFor(new RegExp(` MODE ${reEscape(chan)} \\+Z`, 'i'));
+        // A TLS member of another account keeps the channel alive on the hub
+        // and the slot after the KICK (so the slot's view of it can be read).
+        const acc2 = await getTestAccount();
+        if (acc2.fromPool) pool.push(acc2.account);
+        const obs = await tlsSaslClient(acc2.account, acc2.password, uniqueNick('zo'), 'zobs');
+        face.obs = obs;
+        obs.send(`JOIN ${chan}`);
+        await obs.waitFor(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'));
         expect(await names(slotObs, chan), 'the slot lists X in the channel').toContain(`@${X}`);
         if (hub2WasLinked) await dropHub2(hubOper);
         m1 = p1.lines.length;
         m2 = p2.allParsedLines.length;
+        obsMark = slotObs.allParsedLines.length;
         sinceIso = new Date().toISOString();
       });
       await sleep(5000);
@@ -987,10 +1018,33 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect.soft(await names(slotObs, chan), 'the slot no longer lists X').not.toContain(X);
       expect.soft(p2.allParsedLines.slice(m2).some(m => m.command === 'JOIN'
         && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase()), 'P2 was not joined').toBe(false);
-      // The slot heard one Net Rider KICK of the renumbered face.
-      const kick = new RegExp(`^(?:@\\S+ )?\\S+ K ${reEscape(chan)} ${reEscape(p2num)} :Net Rider$`, 'i');
+      // The slot heard one Net Rider KICK of the renumbered face, sourced as
+      // the survivor's own server (the leaf: P2's numeric prefix), as a
+      // netjoin's Net Rider is (ruling W3-T12c-2a-f2a; review M2).
+      const leafYY = p2num.slice(0, 2);
+      const kick = new RegExp(`^(?:@\\S+ )?${reEscape(leafYY)} K ${reEscape(chan)} ${reEscape(p2num)} :Net Rider$`, 'i');
+      const anyKick = new RegExp(`^(?:@\\S+ )?\\S+ K ${reEscape(chan)} `, 'i');
       const slotLines = await waitParsedServerLines(SLOT.container, sinceIso, ls => ls.some(l => kick.test(l)), 8000);
-      expect.soft(slotLines.filter(l => kick.test(l)), 'one Net Rider KICK reached the slot').toHaveLength(1);
+      expect.soft(slotLines.filter(l => kick.test(l)), "one Net Rider KICK from the leaf's numeric reached the slot").toHaveLength(1);
+      expect.soft(slotLines.filter(l => anyKick.test(l)), 'and no other KICK of the channel').toHaveLength(1);
+      // No zombie of X on the slot: stock CHECK #chan lists a zombie with "!"
+      // (m_check.c ~218); the channel stands (the TLS observer is in it), and
+      // no row of it names X in any form.
+      slotObs.clearRawBuffer();
+      const cmark = slotObs.allParsedLines.length;
+      slotObs.send(`CHECK ${chan}`);
+      await slotObs.waitForParsedLine(m => /Total users::/.test(m.params[m.params.length - 1] ?? '')
+        || m.command === '292', 8000);
+      const slotCheck = slotObs.allParsedLines.slice(cmark).map(m => m.params[m.params.length - 1] ?? '');
+      expect.soft(slotCheck.some(l => /Total users::/.test(l)), 'the slot still has the channel').toBe(true);
+      expect.soft(slotCheck.filter(l => new RegExp(`[ !~@%+]${reEscape(X)} \\(`, 'i').test(l)),
+        'the slot holds X in the channel in no form, no zombie').toEqual([]);
+      // No HACK notice on the slot: its oper has the HACK(2/3/4) masks, and
+      // a KICK from a server that is not the member's own would raise a
+      // "HACK: ... KICK" (SNO_HACK4, m_kick.c ~242). The slot's log carries
+      // no server notices, so the oper's notices are what is read.
+      const hacks = slotObs.allParsedLines.slice(obsMark).map(m => m.raw).filter(r => /HACK/.test(r));
+      expect.soft(hacks, 'the slot raised no HACK notice').toEqual([]);
       // P1, the face, was told it left the channel.
       const p1lines = face.p1?.lines.slice(m1) ?? [];
       expect.soft(p1lines.some(l => new RegExp(` KICK ${reEscape(chan)} \\S+ :Net Rider`, 'i').test(l)),
@@ -999,11 +1053,73 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
       expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
     } finally {
-      const c = face.p1;
-      if (c) {
+      for (const c of [face.p1, face.obs]) {
+        if (!c) continue;
         try { c.send('BOUNCER SET HOLD off'); c.send('QUIT'); } catch { /* gone */ }
         try { c.sock.destroy(); } catch { /* gone */ }
       }
     }
   }, 300_000);
+  /**
+   * A channel with no modes keeps none on every server (W3 12c-2a fix
+   * round 2, the nit): the swap's first BURST goes in the zannel form
+   * ("B #chan <ts>"), so the survivor's server holds the channel when the
+   * JOIN lands and never makes it afresh with its own default modes
+   * (AUTOCHANMODES). Both directions.
+   */
+  for (const dir of ['hub', 'leaf'] as const) {
+    it(`a channel with no modes keeps none on every server (the ${dir} loses)`, async (ctx) => {
+      if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+        console.warn('SKIPPED: needs the prod graph -- the slot (6671) or the leaf is not reachable');
+        ctx.skip();
+      }
+      const acc = await getTestAccount();
+      if (acc.fromPool) pool.push(acc.account);
+      const { account, password } = acc;
+      const X = uniqueNick(dir === 'hub' ? 'sn' : 'so');
+      const chan = uniqueChannel('w3sn');
+      const { host: leafHost, port: leafPort } = leafAddress();
+      const loserOn = dir === 'hub' ? PRIMARY_SERVER : SECONDARY_SERVER;
+      const winnerOn = dir === 'hub' ? SECONDARY_SERVER : PRIMARY_SERVER;
+
+      const hubOper = await ircOper();
+      clients.push(hubOper);
+      hub2WasLinked = await dropHub2(hubOper);
+      const slotObs = await ircOper(SLOT.host, SLOT.port);
+      clients.push(slotObs);
+      const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+      clients.push(leafOper);
+
+      let p1!: RawSocketClient;
+      let p2!: RawSocketClient;
+      await acrossASplit(hubOper, LEAF_NAME, async () => {
+        const r2 = await createSaslBouncerClient(account, password,
+          { host: winnerOn.host, port: winnerOn.port, nick: X });
+        p2 = r2.client;
+        bouncers.push(p2);
+        expect(await bouncerEnableHold(p2)).toBe(true);
+        await sleep(1500);
+        const r1 = await createSaslBouncerClient(account, password,
+          { host: loserOn.host, port: loserOn.port, nick: X });
+        p1 = r1.client;
+        bouncers.push(p1);
+        expect(await bouncerEnableHold(p1)).toBe(true);
+        p1.send(`JOIN ${chan}`);
+        await p1.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+        p1.send(`MODE ${chan} -nt`);
+        await p1.waitForLine(new RegExp(` MODE ${reEscape(chan)} -(?:nt|tn)`, 'i'), 8000);
+        expect(await modeOf(dir === 'hub' ? hubOper : leafOper, chan), 'the channel has no modes').toBe('+');
+        if (hub2WasLinked) await dropHub2(hubOper);
+      });
+      await sleep(5000);
+      expect.soft(await modeOf(hubOper, chan), "the hub's modes").toBe('+');
+      expect.soft(await modeOf(leafOper, chan), "the leaf's modes").toBe('+');
+      expect.soft(await modeOf(slotObs, chan), "the slot's modes").toBe('+');
+      expect.soft(await chanRows(hubOper, chan, X), 'the hub: P2 opped, P1 its alias member').toEqual(['@', '~']);
+      expect.soft(await chanRows(leafOper, chan, X), 'the leaf: P2 opped, P1 its alias member').toEqual(['@', '~']);
+      if (hub2WasLinked) await dropHub2(hubOper);
+      expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
+      expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+    }, 300_000);
+  }
 });
