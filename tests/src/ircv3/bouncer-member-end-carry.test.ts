@@ -953,6 +953,12 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     p.send(`MODE ${X} -b\r\nMODE ${X} +b`);
     await sleep(1500);
     expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe('on');
+    // The first command's end happened (12b fix-4 re-review, N1): the
+    // session it named is gone on both servers, and P is in a new one.
+    await noRecords(ops.hubOp, ops.leafOp, sess, 'after -b and +b');
+    const now = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(now, 'P is in a session again').not.toBe('');
+    expect(now, 'a new one').not.toBe(sess);
     const umode = await reply(p, `MODE ${X}`, r => / 221 /.test(r));
     expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
     // The hub parsed no METADATA hold 0 for P from the leaf (the only fork
@@ -992,5 +998,39 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     const umode = await reply(p, `MODE ${X}`, r => / 221 /.test(r));
     expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
     await noDrift(ops.hubOp, ops.leafOp, 'after -b+b');
+  }, 120_000);
+
+  /**
+   * 12b fix-4 re-review, N2: the same from the leaf's device -- MODE P
+   * -b+b in one command on the leaf, whose -b alone is carried to the hub
+   * (CARRY). The +b cancels the end there: no BS E leaves the leaf,
+   * nothing ends, and the hub's preference stays on (a device's +b that
+   * stands tells the holder, W3 12c-2b).
+   */
+  it("MODE -b+b in one command from the leaf's device is no change: nothing is carried, the session and its devices stay", async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const ops = await opers();
+    const { p, c, a, X, sess } = await threeDevices(account, password, ops.hubOp);
+
+    const mP = p.allParsedLines.length;
+    const mC = c.allParsedLines.length;
+    const mA = a.allParsedLines.length;
+    const since = new Date().toISOString();
+    a.send(`MODE ${X} -b+b`);
+    await sleep(4000);
+    expect(closedOrKilled(c, mC), 'C, the hub device, is not closed').toEqual([]);
+    expect(closedOrKilled(a, mA), "A, the leaf's device, is not closed").toEqual([]);
+    expect(closedOrKilled(p, mP), 'P is not closed').toEqual([]);
+    expect(await answers(a, 'me-dbb-a'), 'A answers').toBe(true);
+    // Nothing carried: the hub parsed no BS E from the leaf.
+    expect(parsedServerLines(HUB_CONTAINER, since).filter(l => / BS E /.test(l)),
+      'no BS E reached the hub').toEqual([]);
+    const info = await bouncerInfo(p);
+    expect(info?.sessionId, 'P keeps its session').toBe(sess);
+    expect(info?.hold, "P's hold preference on the hub").toBe('on');
+    expect(await liveCount(p, 3), 'three live connections').toBe(3);
+    expect(await sessionRows(ops.hubOp, sess), "the hub's record stands").not.toEqual([]);
+    expect(await sessionRows(ops.leafOp, sess), "the leaf's record stands").not.toEqual([]);
+    await noDrift(ops.hubOp, ops.leafOp, 'after the leaf device -b+b');
   }, 120_000);
 });

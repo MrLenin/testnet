@@ -432,7 +432,19 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     expect(sessionSlot(await check(hub, Y)), "the hub's record has P3 in its slot").toBe(p3Num);
   }, 300_000);
 
-  it("a hub login in no session turns +b while the hub mirrors the leaf's live session: the two stay apart, and the next EB demotes nobody", async (ctx) => {
+  /**
+   * Re-derived for W3 12c-2b (user decision U3, 2026-10-28: a `+b` by a
+   * same-account client in no session JOINS the account's session,
+   * "including a session mirrored from the other server"). This case built
+   * a kept-apart pair that way: PB's +b made a session of its own on the
+   * hub while the hub mirrored the leaf's live one, and the case checked
+   * that the next EB (the slot's) demoted nobody. A +b no longer makes that
+   * pair: PB joins P3's session as its device. The pair can now only come
+   * from two hold-ons (or logins) on F1 and F2 within one round trip, which
+   * W3 12c-3 builds with injected latency (design item 15, its test 8).
+   * What stays here: the join, and the next EB demotes and renames nobody.
+   */
+  it("a hub login in no session turns +b while the hub mirrors the leaf's live session: it joins that session, and the next EB demotes nobody", async (ctx) => {
     if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
       console.warn('SKIPPED: needs the leaf and the slot');
       ctx.skip();
@@ -487,24 +499,27 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     await sleep(1500);
     p3.send(`NICK ${Y2}`);
     await p3.waitForLine(new RegExp(` NICK :?${reEscape(Y2)}`, 'i'), 8000);
-    // PB turns +b: a session of its own on the hub, announced outside a
-    // burst while the leaf's is live.
+    // PB turns +b: it joins the leaf's session (the hub mirrors it), as
+    // P3's device -- it takes P3's nick and the session's id; no session of
+    // its own is made.
+    const mPB = pb.allParsedLines.length;
     pb.send(`MODE ${B} +b`);
-    let sessB = '';
-    for (let i = 0; i < 10 && !sessB; i++) {
+    for (let i = 0; i < 16 && !pb.allParsedLines.slice(mPB).some(m => / NOTE BOUNCER ALIAS_ATTACHED /.test(m.raw)); i++)
       await sleep(500);
-      sessB = await checkSessionId(hub, B);
-    }
-    expect(sessB, "PB's session").not.toBe('');
-    expect(sessB, 'a session of its own').not.toBe(sessLeaf);
+    await sleep(1500);
+    expect(lastNick(pb).toLowerCase(), "PB carries P3's nick").toBe(Y2.toLowerCase());
+    expect((await bouncerInfo(pb))?.sessionId, "PB is in the leaf's session").toBe(sessLeaf);
+    const leafJoined = await check(leafOper, Y2);
+    expect(sessionSlot(leafJoined), "the leaf's record has P3 in its slot").toBe(p3Num);
+    expect(leafJoined.aliases.filter(al => al.server === HUB_NAME).map(al => al.primaryNumeric),
+      "the leaf files PB as P3's alias").toEqual([p3Num]);
     await sleep(2000);
     const m3 = p3.allParsedLines.length;
     const mB = pb.allParsedLines.length;
 
     // The next EB: the slot relinks, and both fork servers run the
-    // post-burst reconcile.  Nobody is demoted into the other: the two
-    // sessions stay apart until the next link burst between the hub and
-    // the leaf.
+    // post-burst reconcile.  Nobody is demoted or renamed: the one session
+    // stands as it was.
     await acrossASplit(hub, SLOT_NAME, async () => {});
     await sleep(3000);
     expect(p3.allParsedLines.slice(m3).filter(m => m.command === 'NICK').map(m => m.raw), 'P3 is not renamed').toEqual([]);
@@ -512,9 +527,10 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     expect(lastNick(p3).toLowerCase(), 'P3 keeps its nick').toBe(Y2.toLowerCase());
     const leafY2 = await check(leafOper, Y2);
     expect(sessionSlot(leafY2), "the leaf's record has P3 in its slot").toBe(p3Num);
-    expect(leafY2.aliases.map(al => al.numeric), "the leaf's record lists no alias").toEqual([]);
+    expect(leafY2.aliases.filter(al => al.server === HUB_NAME).length, "the leaf's record lists PB").toBe(1);
+    expect(sessionSlot(await check(hub, Y2)), "the hub's record has P3 in its slot").toBe(p3Num);
     expect((await bouncerInfo(p3))?.sessionId, "P3's session keeps its id").toBe(sessLeaf);
-    expect(await checkSessionId(hub, B), "PB's session keeps its id").toBe(sessB);
+    expect((await bouncerInfo(pb))?.sessionId, 'PB stays in it').toBe(sessLeaf);
     for (const [c, t] of [[p3, 'hbp3'], [pb, 'hbpb']] as const) {
       c.send(`PING :${t}`);
       expect((await c.waitForParsedLine(
