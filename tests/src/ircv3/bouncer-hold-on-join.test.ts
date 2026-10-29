@@ -49,6 +49,10 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
 const HUB2_NAME = 'hub2.fractalrealities.net';
+/** SESSION_CONFLICT's text: it fits the previous Keycloak user's session, a
+ * session whose primary is of another identity, and a client already in a
+ * session of another identity (fix round 2, N6). */
+const CONFLICT_TEXT = 'The session and this connection belong to different identities; ask an operator';
 
 /**
  * Turning hold on joins the account's session (W3 12c-2b; user decision
@@ -957,7 +961,7 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
         const mJ = c.allParsedLines.length;
         const since = new Date().toISOString();
         const fail = await reply(c, `MODE ${J0} +b`, raw => / FAIL /.test(raw) || / MODE /.test(raw));
-        expect(fail, 'J is refused').toMatch(/FAIL MODE SESSION_CONFLICT \S+ :This account's session belongs to its previous Keycloak user; ask an operator/);
+        expect(fail, 'J is refused').toMatch(new RegExp(`FAIL MODE SESSION_CONFLICT \\S+ :${reEscape(CONFLICT_TEXT)}`));
         await sleep(2000);
         expect(c.allParsedLines.slice(mJ).filter(m => m.command === 'MODE'), 'no mode change for J').toEqual([]);
         expect(await umodes(c, J0), "J's modes are unchanged").toBe(before);
@@ -1304,6 +1308,74 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
   }, 300_000);
 
   /**
+   * Fix round 2, N2: the C1 demote, but the demoted face goes by another
+   * way. An oper on the leaf KILLs P2, the survivor; the session ends, and
+   * the leaf's BX X for P1 (the demoted face, still holding its INVITE)
+   * tears P1 down on the hub through bounce_alias_destroy()'s bare path,
+   * which never passes exit_one_client(). Only the free chokepoint
+   * (remove_client_from_list() -> free_user_lists(), prod hotfix 1088b669)
+   * frees the INVITE there.
+   */
+  it("a demoted face's pending INVITE: a leaf KILL of the survivor tears it down on the hub (BX X) and the hub stays up", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const { hubOp, leafOp } = await opers();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const X = uniqueNick('dk');
+    const chan = uniqueChannel('w3hk');
+    const hubObs = await connectClient(PRIMARY_SERVER, 'dko', []);
+    clients.push(hubObs);
+    hubObs.send(`JOIN ${chan}`);
+    await hubObs.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    hubObs.send(`MODE ${chan} +i`);
+    await sleep(300);
+
+    let p1!: RawSocketClient;
+    let p2num = '';
+    let p1num = '';
+    await acrossASplit(hubOp, LEAF_NAME, async () => {
+      // P2 on the leaf first (the older nick TS).
+      const r2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: X });
+      bouncers.push(r2.client);
+      expect(r2.nick, 'P2 registered as X on the leaf').toBe(X);
+      expect(await bouncerEnableHold(r2.client)).toBe(true);
+      p2num = (await check(leafOp, X))?.primary?.numeric ?? '';
+      expect(p2num, "P2's numeric").toMatch(NUMERIC);
+      await sleep(1500);
+      // P1 on the hub, invited.
+      const r1 = await createSaslBouncerClient(account, password, { nick: X });
+      p1 = r1.client;
+      bouncers.push(p1);
+      expect(r1.nick, 'P1 registered as X on the hub').toBe(X);
+      expect(await bouncerEnableHold(p1)).toBe(true);
+      p1num = (await check(hubOp, X))?.primary?.numeric ?? '';
+      hubObs.send(`INVITE ${X} ${chan}`);
+      await p1.waitForLine(new RegExp(` INVITE ${reEscape(X)} :?${reEscape(chan)}`, 'i'), 8000);
+      expect(await invites(p1), 'P1 holds the INVITE').toEqual([chan.toLowerCase()]);
+      if (hub2WasLinked) await dropHub2(hubOp);
+    });                   // relink: the hub's D.2 finds P1 newer -> P1 becomes P2's alias
+    await sleep(5000);
+
+    const hubX = await check(hubOp, X);
+    expect(hubX?.primary?.numeric, "the hub's X is P2").toBe(p2num);
+    expect(hubX?.aliases.map(al => al.numeric), 'P1 is its alias').toEqual(expect.arrayContaining([p1num]));
+
+    // The leaf's oper KILLs P2: the session ends, and the leaf's BX X takes
+    // P1 down on the hub.
+    const since = new Date().toISOString();
+    const mP1 = p1.allParsedLines.length;
+    leafOp.send(`KILL ${X} :w3 12c-2b N2`);
+    const bxx = await waitParsedServerLines('nefarious', since,
+      ls => naming(ls, p1num).some(l => token(l) === 'BX'), 15_000);
+    expect(naming(bxx, p1num).filter(l => token(l) === 'BX'), 'the hub parsed a BX for P1').not.toEqual([]);
+    await sleep(3000);
+    await hubStillUp(hubOp, since);
+    expect.soft(closedOrKilled(p1, mP1).length, 'P1 was taken down').toBeGreaterThan(0);
+    bouncers.splice(bouncers.indexOf(p1), 1);
+    expect(await recountDrift(hubOp), "the hub's recount after the KILL").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount after the KILL").toEqual(NO_DRIFT);
+  }, 300_000);
+
+  /**
    * Fix round 1, I1 (ruling W3-T12c-2b-f1b): P, the primary of the
    * account's session, re-authenticates by OAUTHBEARER to another account:
    * the session stays listed under the first account with a primary of
@@ -1381,6 +1453,99 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
         try { await bouncerDisableHold(c); } catch { /* gone */ }
       }
       hubOp.send(`BOUNCER ORESET ${ua}`);
+      await sleep(1500);
+      for (const u of [ua, ub]) {
+        try { await kc.remove(await kc.id(u)); } catch (err) {
+          console.warn(`could not delete ${u}: ${(err as Error).message}`);
+        }
+      }
+    }
+  }, 240_000);
+
+  /**
+   * Fix round 2, N4: P, the primary of A's session, re-authenticates by
+   * OAUTHBEARER to B and then turns hold on. P is still the primary of A's
+   * session (the record keeps its pointer); B has no session, so a check by
+   * account alone read P as in no session and made B one, with P the
+   * primary of two. A client that is some session's primary or device by
+   * itself is never a joiner: refused as another identity's (SESSION_CONFLICT;
+   * the WARN form on PERSISTENCE), and B gets no session.
+   */
+  it("a primary whose account changed under its session turns hold on: refused, and its new account gets no session", async (ctx) => {
+    if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
+      console.warn('SKIPPED: needs the prod graph');
+      ctx.skip();
+    }
+    const kc = await kcAdmin();
+    if (!kc) {
+      console.warn('SKIPPED: no Keycloak admin token');
+      ctx.skip();
+      return;
+    }
+    const tag = Math.random().toString(36).slice(2, 7);
+    const ua = `testhja${tag}`;
+    const ub = `testhjb${tag}`;
+    const pw = 'HoldJoin!2026n';
+    const { hubOp, leafOp } = await opers();
+    const hubZ0 = await stableCounters(hubOp);
+    const leafZ0 = await stableCounters(leafOp);
+    try {
+      await kc.make(ua, pw);
+      await kc.make(ub, pw);
+      accounts.push({ account: ua, password: pw });
+      const X = uniqueNick('nx');
+      await holdOff(ub, pw);
+      const rp = await createSaslBouncerClient(ua, pw, { nick: X });
+      const p = rp.client;
+      bouncers.push(p);
+      expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
+      const sess = (await bouncerInfo(p))?.sessionId ?? '';
+      expect(sess, "P's session").not.toBe('');
+
+      // P becomes B; A's session keeps P as its primary.
+      const r = await authenticateSaslOAuthBearer(p, await kc.token(ub, pw));
+      expect(r.success, `OAUTHBEARER as ${ub}: ${r.error}`).toBe(true);
+      expect(r.account, "P's account now").toBe(ub);
+      await sleep(1000);
+      expect((await accountRows(hubOp, ua)).join(' '), "A's session is still listed").toContain(sess);
+      expect(await accountRows(hubOp, ub), 'B has no session').toEqual([]);
+
+      // BOUNCER SET HOLD on: FAIL, nothing made, nothing on the wire.
+      const mP = p.allParsedLines.length;
+      const since = new Date().toISOString();
+      expect(await reply(p, 'BOUNCER SET HOLD on', raw => / (FAIL|NOTE) BOUNCER /.test(raw)),
+        'BOUNCER SET HOLD on is refused').toMatch(new RegExp(`FAIL BOUNCER SESSION_CONFLICT SET :${reEscape(CONFLICT_TEXT)}`));
+      // PERSISTENCE SET ON: the WARN form and the unchanged STATUS.
+      const statusBefore = await reply(p, 'PERSISTENCE STATUS', raw => / PERSISTENCE STATUS /.test(raw));
+      p.clearRawBuffer();
+      const mS = p.allParsedLines.length;
+      p.send('PERSISTENCE SET ON');
+      await seen(p, mS, raw => / PERSISTENCE STATUS /.test(raw));
+      await sleep(500);
+      const pLines = p.allParsedLines.slice(mS).map(m => m.raw);
+      expect.soft(pLines.filter(l => / FAIL /.test(l)), 'PERSISTENCE SET ON sends no FAIL').toEqual([]);
+      expect.soft(pLines.filter(l => / WARN PERSISTENCE /.test(l)), 'a WARN says why').toEqual(
+        [expect.stringMatching(new RegExp(`WARN PERSISTENCE SESSION_CONFLICT SET :${reEscape(CONFLICT_TEXT)}`))]);
+      expect.soft(pLines.filter(l => / PERSISTENCE STATUS /.test(l)).map(l => l.replace(/^.* PERSISTENCE STATUS /, '')),
+        'the unchanged STATUS').toEqual([statusBefore.replace(/^.* PERSISTENCE STATUS /, '')]);
+      expect.soft(pLines.filter(l => / PERSISTENCE SET /.test(l)), 'no SET acknowledgement').toEqual([]);
+      await sleep(1500);
+
+      expect(await accountRows(hubOp, ub), 'B has no session on the hub').toEqual([]);
+      expect(await accountRows(leafOp, ub), 'B has no session on the leaf').toEqual([]);
+      const rowsA = await accountRows(hubOp, ua);
+      expect(rowsA, "A's one session").toHaveLength(1);
+      expect(rowsA[0], "A's session").toContain(sess);
+      expect(rowsA[0], 'still live: P is its primary').toMatch(/ active /);
+      expect(await clientSessionId(hubOp, X), "P still carries A's session id").toBe(sess);
+      expect(closedOrKilled(p, mP), 'P stays connected').toEqual([]);
+      expect(parsedServerLines('nefarious2', since).filter(l => / BS [CA] /.test(l)), 'no BS C or BS A reached the leaf').toEqual([]);
+      await countersMatch(hubOp, leafOp, hubZ0, leafZ0, [{ role: 'live', home: HUB_NAME }], 'after the refusals');
+    } finally {
+      for (const c of bouncers) {
+        try { await bouncerDisableHold(c); } catch { /* gone */ }
+      }
+      for (const u of [ua, ub]) hubOp.send(`BOUNCER ORESET ${u}`);
       await sleep(1500);
       for (const u of [ua, ub]) {
         try { await kc.remove(await kc.id(u)); } catch (err) {

@@ -18,6 +18,14 @@ import {
   restoreLinks,
   authenticateSaslPlain,
   IRC_OPER,
+  HUB_NAME,
+  parsedServerLines,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
+  recountDrift,
+  NO_DRIFT,
+  type Counters,
 } from '../helpers/index.js';
 
 /**
@@ -56,6 +64,14 @@ const HUB = 'nefarious';
 const DEFER_NOTICE = /waiting for peer session announcement/i;
 /** WALLHOPS lines per flood: ~86 KB, more than one read of a link (61440). */
 const FLOOD_LINES = 200;
+/** WALLHOPS lines for the case that acts while a login is deferred: ~258 KB,
+ * so the link still has unread bytes (many reads: one TLS record per read
+ * on the leaf's link) after the login's JOIN or QUIT reaches the hub. */
+const DEFER_LINES = 600;
+/** What the hub logs when it registers a login at once although a legacy
+ * link has unread bytes (no BS C comes over one): the legacy-only case's
+ * proof that its setup took (fix round 2, hotfix review Minor 3). */
+const LEGACY_UNREAD_LOG = 'no BS C comes over a legacy link';
 
 /** The hub is still up after `since`: `op` (on it) gets an answer, its log
  * has no failed assertion, and its container runs. */
@@ -144,7 +160,7 @@ async function floodChannel(op: RawSocketClient, sender: RawSocketClient): Promi
  * a server ends a client with "Excess Flood" when one read leaves more
  * than its receive queue limit (1 KB on the stock slot) unparsed.
  */
-async function loginWhileLinkUnread(login: RawSocketClient, sender: RawSocketClient,
+async function loginWhileLinkUnread(login: RawSocketClient | RawSocketClient[], sender: RawSocketClient,
                                     chan: string, text: string, lines = FLOOD_LINES): Promise<void> {
   const pad = 'x'.repeat(380);
   (sender as unknown as { socket?: { setNoDelay?: (on: boolean) => void } }).socket?.setNoDelay?.(true);
@@ -156,11 +172,24 @@ async function loginWhileLinkUnread(login: RawSocketClient, sender: RawSocketCli
       await sleep(8);
     }
     await sleep(1000);
-    login.capEnd();
+    for (const l of Array.isArray(login) ? login : [login]) l.capEnd();
     await sleep(500);
   } finally {
     execFileSync('docker', ['unpause', HUB]);
   }
+}
+
+/** The lines of `container`'s log since `since`. */
+function containerLog(container: string, since: string): string[] {
+  const log = spawnSync('docker', ['logs', '--since', since, container], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return `${log.stdout ?? ''}\n${log.stderr ?? ''}`.split('\n');
+}
+
+/** The P10 lines among `lines` that a server sent as its own QUIT: a Q
+ * whose source is a server numeric (two characters), as a client with no
+ * numeric of its own would be sourced. */
+function serverSourcedQuits(lines: string[]): string[] {
+  return lines.filter(l => /^(?:@\S+ )?[A-Za-z0-9[\]]{2} Q(?: |$)/.test(l));
 }
 
 /** What `c` hears first after its CAP END: its 001, the bouncer's defer
@@ -238,6 +267,12 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
         expect(await received(op, mark, text, FLOOD_LINES), 'setup: the slot\'s WALLHOPS came over the link').toBe(FLOOD_LINES);
         expect(first, 'the login registers: no BS C can come over the legacy link').toBe('001');
         expect(hubUserLog([loginNick, 'deferr']), 'nothing deferred it').toEqual([]);
+        // Self-validating (hotfix review Minor 3): the hub says the slot's
+        // link had unread bytes when the login registered. Without that line
+        // the flood was read before the registration and the case proved
+        // nothing: a missed setup, not a pass.
+        expect(hubUserLog([loginNick, SLOT_NAME, LEGACY_UNREAD_LOG]).length,
+          'setup: the slot\'s link had unread bytes when the login registered (else raise FLOOD_LINES)').toBeGreaterThan(0);
       });
     } finally {
       // Still connected through the relink: on a build that deferred it, the
@@ -254,8 +289,12 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
    * The leaf (a fork server: its link can carry a BS C) has unread bytes,
    * so the login is deferred; it quits before any drain; the next
    * connection takes the freed client's memory (the free list hands back
-   * the last one freed); the leaf relinks, and its end of burst drains the
-   * queue. The hub stays up and the next connection is welcomed once.
+   * the last one freed); the queue is drained -- once the leaf's bytes are
+   * read (W3 12c-2b fix 2, row 412), and at the leaf's next end of burst
+   * (it relinks). The hub stays up and the next connection is welcomed
+   * once. The login quits as soon as it hears of the defer, while the
+   * leaf's flood is still unread (DEFER_LINES), since the drain no longer
+   * waits for an end of burst.
    */
   it('a deferred login that quits before the drain: the next end of burst leaves the hub up', async () => {
     const since = new Date().toISOString();
@@ -271,16 +310,17 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
 
     const text = `leaf-${uniqueId()}`;
     const mark = op.allParsedLines.length;
-    await loginWhileLinkUnread(login, leafOp, chan, text);
+    await loginWhileLinkUnread(login, leafOp, chan, text, DEFER_LINES);
     const first = await firstWord(login);
-    expect(await received(op, mark, text, FLOOD_LINES), 'setup: the leaf\'s WALLHOPS came over the link').toBe(FLOOD_LINES);
     expect(first, 'setup: the login is deferred (the fork leaf\'s link had unread bytes)').toBe('defer');
-    expect.soft(hubUserLog([loginNick, LEAF_NAME]).length, 'the defer is logged, naming the leaf').toBeGreaterThan(0);
 
     // It quits while deferred.
     login.send('QUIT :gone while deferred');
-    await login.waitForParsedLine(m => m.command === 'ERROR', 5000).catch(() => null);
+    await login.waitForParsedLine(m => m.command === 'ERROR', 30_000).catch(() => null);
+    expect(login.allParsedLines.filter(m => m.command === '001'), 'setup: it quit while deferred (else raise DEFER_LINES)').toEqual([]);
     login.close();
+    expect(await received(op, mark, text, DEFER_LINES), 'setup: the leaf\'s WALLHOPS came over the link').toBe(DEFER_LINES);
+    expect.soft(hubUserLog([loginNick, LEAF_NAME]).length, 'the defer is logged, naming the leaf').toBeGreaterThan(0);
     await sleep(500);
 
     // The next connection (it takes the freed client's memory).
@@ -307,4 +347,96 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
     expect(pong?.command, 'the next connection is still connected').toBe('PONG');
     expect(hubUserLog([loginNick, 'draining']), 'the quit login is never drained').toEqual([]);
   }, 300_000);
+
+  /**
+   * W3 12c-2b fix 2 (N3, register row 412): two logins are deferred on the
+   * leaf's link (a fork link: it can carry a BS C).
+   *  - A deferred login is an unregistered connection until the drain: no
+   *    numeric, nothing on the wire, no JOIN. Before, it had been through
+   *    register_user()'s prologue (counted, the registered command table):
+   *    its JOIN was taken, and its QUIT went out sourced from the hub alone
+   *    ("<hub> Q"), which a peer reads as a server's QUIT ("Server QUIT,
+   *    not SQUIT?").
+   *  - The drain runs once the link's bytes are read: the waiting login is
+   *    welcomed once, promptly, with no end of burst anywhere (before, it
+   *    waited for the next netjoin), and counted once (before, the drain
+   *    ran the prologue a second time: drift).
+   */
+  it("a deferred login is unregistered until the drain, which runs once the leaf's bytes are read", async () => {
+    const since = new Date().toISOString();
+    const { op } = await metadataOper();
+    track(op);
+    const a1 = await getTestAccount();
+    if (a1.fromPool) pool.push(a1.account);
+    const a2 = await getTestAccount();
+    if (a2.fromPool) pool.push(a2.account);
+    await holdOn(op, a1.account);
+    await holdOn(op, a2.account);
+    const leafOp = track(await ircOper(SECONDARY_SERVER.host, SECONDARY_SERVER.port));
+    const chan = await floodChannel(op, leafOp);
+    // Baselines before the logins exist (an unregistered connection is in
+    // none of these counts).
+    const hubZ0: Counters = await stableCounters(op);
+    const leafZ0: Counters = await stableCounters(leafOp);
+
+    const waitNick = uniqueNick('dfw');
+    const quitNick = uniqueNick('dfq');
+    const waiter = track(await loginHeldAtCap(a1.account, a1.password, waitNick));
+    const quitter = track(await loginHeldAtCap(a2.account, a2.password, quitNick));
+    const text = `leaf-${uniqueId()}`;
+    const mark = op.allParsedLines.length;
+    const wMark = waiter.allParsedLines.length;
+    await loginWhileLinkUnread([waiter, quitter], leafOp, chan, text, DEFER_LINES);
+    const [wFirst, qFirst] = await Promise.all([firstWord(waiter), firstWord(quitter)]);
+    expect(wFirst, 'setup: the first login is deferred (the leaf\'s link had unread bytes)').toBe('defer');
+    expect(qFirst, 'setup: the second login is deferred').toBe('defer');
+
+    // While deferred: the one's JOIN is an unregistered connection's, the
+    // other quits.
+    const joinChan = uniqueChannel('dfj');
+    waiter.send(`JOIN ${joinChan}`);
+    quitter.send('QUIT :gone while deferred');
+    const joinAnswer = await waiter.waitForParsedLine(m => m.command === '451'
+      || m.command === '001' || (m.command === 'JOIN'), 60_000).catch(() => null);
+    expect(joinAnswer?.command, 'setup: the JOIN reached the hub while the login was deferred (else raise DEFER_LINES)').not.toBe('001');
+    expect.soft(joinAnswer?.command, 'the deferred login\'s JOIN is refused as unregistered (451)').toBe('451');
+    await quitter.waitForParsedLine(m => m.command === 'ERROR', 30_000).catch(() => null);
+    expect(quitter.allParsedLines.filter(m => m.command === '001'), 'setup: the second login quit while deferred').toEqual([]);
+    quitter.close();
+
+    // The drain: once the leaf's bytes are read, with no end of burst.
+    const welcome = await waiter.waitForParsedLine(m => m.command === '001', 120_000).catch(() => null);
+    expect.soft(welcome?.command, 'the waiting login is welcomed once the leaf\'s bytes are read (no end of burst)').toBe('001');
+    expect(await received(op, mark, text, DEFER_LINES), 'setup: the leaf\'s WALLHOPS came over the link').toBe(DEFER_LINES);
+    if (!welcome) {
+      // The old drain: the next end of burst (the leaf relinks).
+      await acrossASplit(op, LEAF_NAME, async () => { /* split, then heal */ });
+      await responsive(op).catch(() => { /* counted below */ });
+      await waiter.waitForParsedLine(m => m.command === '001', 30_000).catch(() => null);
+    }
+    await sleep(2000);
+    expect.soft(waiter.allParsedLines.slice(wMark).filter(m => m.command === '001').length,
+      'the waiting login is welcomed once').toBe(1);
+    expect(waiter.allParsedLines.slice(wMark).filter(m => m.command === 'JOIN'),
+      'no JOIN of the deferred login was taken').toEqual([]);
+
+    // Nothing of the quitter went on the wire: no server-sourced Q at the
+    // leaf or the slot, no protocol violation reported back to the hub.
+    await sleep(1000);
+    expect(serverSourcedQuits(parsedServerLines('nefarious2', since)), 'the leaf parsed no server-sourced Q').toEqual([]);
+    expect(serverSourcedQuits(parsedServerLines('nefarious-upstream', since)), 'the slot parsed no server-sourced Q').toEqual([]);
+    for (const peer of ['nefarious2', 'nefarious-upstream'])
+      expect(containerLog(peer, since).filter(l => /Server QUIT, not SQUIT/.test(l)),
+        `${peer} reported no server QUIT`).toEqual([]);
+
+    // Counted once: the waiter is a live primary of the hub; nothing else.
+    const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: HUB_NAME }]);
+    expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
+    const leafWant = expectedCounters(leafZ0, LEAF_NAME, [{ role: 'live', home: HUB_NAME }]);
+    expect.soft(await settledCounters(leafOp, leafWant), "the leaf's counters").toEqual(leafWant);
+    expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+    await hubStillUp(op, since);
+    try { await bouncerDisableHold(waiter); } catch { /* */ }
+  }, 360_000);
 });
