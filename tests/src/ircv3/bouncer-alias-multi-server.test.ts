@@ -72,19 +72,15 @@ describe('Bouncer two-server alias attach', () => {
   });
 
   /**
-   * Fix landed in nefarious2 commit 2a1cb97 ("bouncer/auto_resume:
-   * defer when peer has inbound bytes") — bounce_auto_resume now
-   * defers the no-session-found decision if any peer has unread
-   * inbound bytes, retrying once BS C has been processed.  Should
-   * make this test pass after the testnet stack is rebuilt with
-   * that commit.
+   * The sequential case: the primary registers on testnet first, then the
+   * leaf login of the same account attaches to it as an alias.  It runs
+   * (it is not skipped; an older comment here said to keep it.skip until a
+   * rebuild verified the steady-state BS C race guard).  The simultaneous
+   * case -- both logins at once, one of them deferred on the link's unread
+   * bytes -- is bouncer-deferred-registration's "two logins of one account
+   * at once" (W3 12c-2b fix round 3, I-1 and I-2).
    *
-   * Until verified post-rebuild, keep it.skip so the test suite
-   * stays green.  Unskip + re-run after `dc up -d --build` to
-   * confirm the alias attaches cleanly with no classical-collision
-   * cascade from upstream/x3.
-   *
-   * Earlier failure trace (pre-fix) for context:
+   * Earlier failure trace (before the guard) for context:
    *   1. testnet has primary, leaf gets local primary on second SASL
    *   2. testnet's m_nick D.2 demotes testnet's primary to alias of
    *      leaf's (correct — same-session merge at-N-time)

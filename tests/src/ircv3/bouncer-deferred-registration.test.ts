@@ -25,7 +25,12 @@ import {
   expectedCounters,
   recountDrift,
   NO_DRIFT,
+  runCheck,
+  lastNick,
+  createSaslBouncerClient,
   type Counters,
+  type CountedMember,
+  type CheckBouncerState,
 } from '../helpers/index.js';
 
 /**
@@ -161,7 +166,8 @@ async function floodChannel(op: RawSocketClient, sender: RawSocketClient): Promi
  * than its receive queue limit (1 KB on the stock slot) unparsed.
  */
 async function loginWhileLinkUnread(login: RawSocketClient | RawSocketClient[], sender: RawSocketClient,
-                                    chan: string, text: string, lines = FLOOD_LINES): Promise<void> {
+                                    chan: string, text: string, lines = FLOOD_LINES,
+                                    afterFlood?: () => Promise<void>): Promise<void> {
   const pad = 'x'.repeat(380);
   (sender as unknown as { socket?: { setNoDelay?: (on: boolean) => void } }).socket?.setNoDelay?.(true);
   execFileSync('docker', ['pause', HUB]);
@@ -172,6 +178,7 @@ async function loginWhileLinkUnread(login: RawSocketClient | RawSocketClient[], 
       await sleep(8);
     }
     await sleep(1000);
+    if (afterFlood) await afterFlood();
     for (const l of Array.isArray(login) ? login : [login]) l.capEnd();
     await sleep(500);
   } finally {
@@ -183,6 +190,38 @@ async function loginWhileLinkUnread(login: RawSocketClient | RawSocketClient[], 
 function containerLog(container: string, since: string): string[] {
   const log = spawnSync('docker', ['logs', '--since', since, container], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return `${log.stdout ?? ''}\n${log.stderr ?? ''}`.split('\n');
+}
+
+/** CHECK `nick` from `op`'s server, or null when it is not there. */
+async function check(op: RawSocketClient, nick: string): Promise<CheckBouncerState | null> {
+  op.clearRawBuffer();
+  try {
+    return await runCheck(op, nick, 15_000);
+  } catch (err) {
+    if (/ERR_SEARCHNOMATCH/.test((err as Error).message)) return null;
+    throw err;
+  } finally {
+    op.clearRawBuffer();
+  }
+}
+
+/** The rows of `BOUNCER LISTSESSIONS *` on `op`'s server for `account`. */
+async function accountRows(op: RawSocketClient, account: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send('BOUNCER LISTSESSIONS *');
+  await op.waitForParsedLine(m => m.command === '782', 10_000);
+  const rows = op.allParsedLines.slice(mark).filter(m => m.command === '780').map(m => m.raw);
+  op.clearRawBuffer();
+  return rows.filter(r => r.split(' ').includes(account));
+}
+
+/** The lines of the hub's user log written at or after `since` (an ISO
+ * time; the log's stamps are UTC to the second) that contain every one of
+ * `parts`. */
+function hubUserLogSince(since: string, parts: string[]): string[] {
+  const from = since.slice(0, 19).replace('T', ' ');
+  return hubUserLog(parts).filter(l => (/^\[([^\]]+)\]/.exec(l)?.[1] ?? '') >= from);
 }
 
 /** The P10 lines among `lines` that a server sent as its own QUIT: a Q
@@ -379,6 +418,14 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
     const hubZ0: Counters = await stableCounters(op);
     const leafZ0: Counters = await stableCounters(leafOp);
 
+    // A plain client of the hub that will try the waiting login's nick
+    // while it is deferred (fix round 3, I-4).
+    const nicker = track(await createRawSocketClient());
+    await nicker.capLs();
+    nicker.capEnd();
+    nicker.register(uniqueNick('dfz'));
+    await nicker.waitForNumeric('001', 10_000);
+
     const waitNick = uniqueNick('dfw');
     const quitNick = uniqueNick('dfq');
     const waiter = track(await loginHeldAtCap(a1.account, a1.password, waitNick));
@@ -394,8 +441,10 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
     // While deferred: the one's JOIN is an unregistered connection's, the
     // other quits.
     const joinChan = uniqueChannel('dfj');
+    const nMark = nicker.allParsedLines.length;
     waiter.send(`JOIN ${joinChan}`);
     quitter.send('QUIT :gone while deferred');
+    nicker.send(`NICK ${waitNick}`);
     const joinAnswer = await waiter.waitForParsedLine(m => m.command === '451'
       || m.command === '001' || (m.command === 'JOIN'), 60_000).catch(() => null);
     expect(joinAnswer?.command, 'setup: the JOIN reached the hub while the login was deferred (else raise DEFER_LINES)').not.toBe('001');
@@ -403,6 +452,13 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
     await quitter.waitForParsedLine(m => m.command === 'ERROR', 30_000).catch(() => null);
     expect(quitter.allParsedLines.filter(m => m.command === '001'), 'setup: the second login quit while deferred').toEqual([]);
     quitter.close();
+    // A local NICK onto the deferred login's nick is refused (433); the
+    // deferred login stays (fix round 3, I-4: it was "Overridden by other
+    // sign on").
+    const nickAnswer = await nicker.waitForParsedLine(m => m.command === '433' || m.command === 'NICK', 30_000)
+      .catch(() => null);
+    expect.soft(nickAnswer?.command, "a local NICK onto the deferred login's nick gets 433").toBe('433');
+    expect.soft(nicker.allParsedLines.slice(nMark).filter(m => m.command === 'NICK'), 'the nick is not taken').toEqual([]);
 
     // The drain: once the leaf's bytes are read, with no end of burst.
     const welcome = await waiter.waitForParsedLine(m => m.command === '001', 120_000).catch(() => null);
@@ -419,6 +475,10 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
       'the waiting login is welcomed once').toBe(1);
     expect(waiter.allParsedLines.slice(wMark).filter(m => m.command === 'JOIN'),
       'no JOIN of the deferred login was taken').toEqual([]);
+    expect(waiter.allParsedLines.slice(wMark).filter(m => m.command === 'ERROR'),
+      'the waiting login stays connected').toEqual([]);
+    expect.soft(hubUserLogSince(since, [`the link to ${LEAF_NAME} has no unread bytes left: draining`]).length,
+      "the drain ran when the leaf's bytes were read (row 412)").toBeGreaterThan(0);
 
     // Nothing of the quitter went on the wire: no server-sourced Q at the
     // leaf or the slot, no protocol violation reported back to the hub.
@@ -429,14 +489,106 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
       expect(containerLog(peer, since).filter(l => /Server QUIT, not SQUIT/.test(l)),
         `${peer} reported no server QUIT`).toEqual([]);
 
-    // Counted once: the waiter is a live primary of the hub; nothing else.
-    const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: HUB_NAME }]);
+    // Counted once: the waiter is a live primary of the hub; besides it only
+    // the plain client that tried its nick.
+    const members: CountedMember[] = [{ role: 'live', home: HUB_NAME }, { role: 'live', home: HUB_NAME }];
+    const hubWant = expectedCounters(hubZ0, HUB_NAME, members);
     expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
-    const leafWant = expectedCounters(leafZ0, LEAF_NAME, [{ role: 'live', home: HUB_NAME }]);
+    const leafWant = expectedCounters(leafZ0, LEAF_NAME, members);
     expect.soft(await settledCounters(leafOp, leafWant), "the leaf's counters").toEqual(leafWant);
     expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
     expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
     await hubStillUp(op, since);
     try { await bouncerDisableHold(waiter); } catch { /* */ }
   }, 360_000);
+
+  /**
+   * W3 12c-2b fix round 3, I-1 and I-2: the prod shape the defer is for.
+   * Two devices of one account log in at once, one on the leaf, one on the
+   * hub. The leaf's login makes the session (BS C, N, BS A over the link);
+   * the hub's is deferred on the link's unread bytes and must attach to it
+   * as an alias: one primary and one session id on both servers.
+   *  - I-1: the drain ran inside the BS C line, before the same read's N
+   *    and BS A: the chooser saw the fresh replica with no primary, answered
+   *    ORPHAN, and the hub login reclaimed it ("reclaiming orphaned ACTIVE
+   *    session"): two live primaries under one id.
+   *  - I-2 (same nick): the leaf's N took the deferred login's nick (it is
+   *    no user yet), and the drain then dropped it as "no NICK yet": no 001
+   *    until the registration timeout. It must take the primary's nick as
+   *    its alias.
+   * The leaf's flood goes first on the link, so the hub login is deferred
+   * before any of the leaf login's lines are read.
+   */
+  for (const sameNick of [false, true]) {
+    it(`two logins of one account at once (${sameNick ? 'one nick' : 'two nicks'}): the hub's, deferred, becomes an alias of the leaf's -- one primary, one id`, async () => {
+      const since = new Date().toISOString();
+      const { op } = await metadataOper();
+      track(op);
+      const acc = await getTestAccount();
+      if (acc.fromPool) pool.push(acc.account);
+      await holdOn(op, acc.account);
+      const leafOp = track(await ircOper(SECONDARY_SERVER.host, SECONDARY_SERVER.port));
+      const chan = await floodChannel(op, leafOp);
+      const hubZ0: Counters = await stableCounters(op);
+      const leafZ0: Counters = await stableCounters(leafOp);
+
+      const leafNick = uniqueNick('dpl');
+      const hubNick = sameNick ? leafNick : uniqueNick('dph');
+      const hubLogin = track(await loginHeldAtCap(acc.account, acc.password, hubNick));
+      const hMark = hubLogin.allParsedLines.length;
+      let leafLogin: RawSocketClient | null = null;
+      const text = `leaf-${uniqueId()}`;
+      const mark = op.allParsedLines.length;
+      await loginWhileLinkUnread(hubLogin, leafOp, chan, text, DEFER_LINES, async () => {
+        // The leaf's login, while the hub is frozen: its BS C, N and BS A
+        // queue on the link behind the flood.
+        const r = await createSaslBouncerClient(acc.account, acc.password,
+          { host: SECONDARY_SERVER.host, port: SECONDARY_SERVER.port, nick: leafNick });
+        leafLogin = track(r.client);
+        expect(r.nick, 'setup: the leaf login registered under its nick').toBe(leafNick);
+        await sleep(500);
+      });
+      const leaf = leafLogin as RawSocketClient | null;
+      expect(leaf, 'setup: the leaf login').not.toBeNull();
+      const first = await firstWord(hubLogin);
+      expect(first, "setup: the hub login is deferred (the leaf's link had unread bytes)").toBe('defer');
+      const deferredAt = Date.now();
+      const welcome = await hubLogin.waitForParsedLine(m => m.command === '001', 90_000).catch(() => null);
+      expect(welcome?.command, 'the hub login is welcomed').toBe('001');
+      if (sameNick)
+        expect(Date.now() - deferredAt, 'within seconds of its defer (I-2)').toBeLessThan(30_000);
+      expect(await received(op, mark, text, DEFER_LINES), "setup: the leaf's WALLHOPS came over the link").toBe(DEFER_LINES);
+      await sleep(3000);
+
+      // One primary, one id, on both servers: the leaf login, with the hub
+      // login its alias.
+      const leafNum = (await check(leafOp, leafNick))?.primary?.numeric ?? '';
+      expect(leafNum, "the leaf login's numeric").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+      const hubSt = await check(op, leafNick);
+      const leafSt = await check(leafOp, leafNick);
+      expect(hubSt?.primary?.numeric, "the hub's primary is the leaf login").toBe(leafNum);
+      expect(leafSt?.primary?.numeric, "the leaf's primary is the leaf login").toBe(leafNum);
+      expect(hubSt?.aliases.filter(a => a.locality === 'local').length, 'the hub login is its alias on the hub').toBe(1);
+      expect(leafSt?.aliases.length, 'the leaf files one alias').toBe(1);
+      expect(hubSt?.primary?.sessid, 'one session id').toBe(leafSt?.primary?.sessid);
+      expect(await accountRows(op, acc.account), 'one session on the hub').toHaveLength(1);
+      expect(await accountRows(leafOp, acc.account), 'one session on the leaf').toHaveLength(1);
+      expect(lastNick(hubLogin).toLowerCase(), "the hub login carries the primary's nick").toBe(leafNick.toLowerCase());
+      expect(hubLogin.allParsedLines.slice(hMark).filter(m => m.command === 'ERROR'), 'the hub login stays connected').toEqual([]);
+      expect(hubUserLogSince(since, ['reclaiming orphaned ACTIVE session']), 'nothing reclaimed the fresh session as an orphan').toEqual([]);
+      expect.soft(hubUserLogSince(since, [`the link to ${LEAF_NAME} has no unread bytes left: draining`]).length,
+        "the drain ran when the leaf's bytes were read").toBeGreaterThan(0);
+
+      const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
+      expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
+      const leafWant = expectedCounters(leafZ0, LEAF_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
+      expect.soft(await settledCounters(leafOp, leafWant), "the leaf's counters").toEqual(leafWant);
+      expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+      expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+      await hubStillUp(op, since);
+      for (const c of [leaf, hubLogin]) {
+        try { if (c) await bouncerDisableHold(c); } catch { /* */ }
+      }
+    }, 360_000);
+  }
 });
