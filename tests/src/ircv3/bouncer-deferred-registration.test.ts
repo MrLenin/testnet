@@ -1,5 +1,8 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes } from 'node:crypto';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -28,6 +31,7 @@ import {
   runCheck,
   lastNick,
   createSaslBouncerClient,
+  waitLink,
   type Counters,
   type CountedMember,
   type CheckBouncerState,
@@ -217,11 +221,11 @@ async function accountRows(op: RawSocketClient, account: string): Promise<string
 }
 
 /** The lines of the hub's user log written at or after `since` (an ISO
- * time; the log's stamps are UTC to the second) that contain every one of
- * `parts`. */
+ * time; the log's stamps are UTC to the second, the hour not zero-padded:
+ * "[2026-10-30 1:18:50]") that contain every one of `parts`. */
 function hubUserLogSince(since: string, parts: string[]): string[] {
   const from = since.slice(0, 19).replace('T', ' ');
-  return hubUserLog(parts).filter(l => (/^\[([^\]]+)\]/.exec(l)?.[1] ?? '') >= from);
+  return hubUserLog(parts).filter(l => (/^\[([^\]]+)\]/.exec(l)?.[1] ?? '').replace(/ (\d):/, ' 0$1:') >= from);
 }
 
 /** The P10 lines among `lines` that a server sent as its own QUIT: a Q
@@ -459,6 +463,10 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
       .catch(() => null);
     expect.soft(nickAnswer?.command, "a local NICK onto the deferred login's nick gets 433").toBe('433');
     expect.soft(nicker.allParsedLines.slice(nMark).filter(m => m.command === 'NICK'), 'the nick is not taken').toEqual([]);
+    // Self-validating (W3 12c-2b carry, Minor 6): the 433 is the deferred
+    // login's refusal, not the plain "in use" a registered holder gets.
+    expect.soft(hubUserLogSince(since, [`a local NICK ${waitNick} onto a deferred login's nick is refused`]).length,
+      "the hub logs the refusal of the NICK onto the deferred login's nick").toBeGreaterThan(0);
 
     // The drain: once the leaf's bytes are read, with no end of burst.
     const welcome = await waiter.waitForParsedLine(m => m.command === '001', 120_000).catch(() => null);
@@ -592,3 +600,335 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
     }, 360_000);
   }
 });
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const NETEM = path.resolve(HERE, '../../../scripts/netem-link.sh');
+/** What check_auth_finished() tells a login it defers while a link bursts. */
+const BURST_NOTICE = /waiting for burst convergence/i;
+/** The cap on a relinking server's traffic toward the hub: its net.burst
+ * then takes seconds to read (scripts/netem-link.sh's rate). */
+const SLOW_RATE = '4kbit';
+
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const lastParam = (m: { params: string[] }): string => m.params[m.params.length - 1] ?? '';
+
+/** A server the hub relinks: its name, container and client port. */
+interface SlowLink { name: string; container: 'nefarious2' | 'nefarious-upstream'; host: string; port: number }
+const LEAF_LINK: SlowLink = { name: LEAF_NAME, container: 'nefarious2', host: SECONDARY_SERVER.host, port: SECONDARY_SERVER.port };
+const SLOT_LINK: SlowLink = { name: SLOT_NAME, container: 'nefarious-upstream', host: SLOT.host, port: SLOT.port };
+
+/** Clear every delay the cases set (never leave one behind). */
+function netemOffAll(): void {
+  for (const c of ['nefarious2', 'nefarious-upstream', 'nefarious']) {
+    try { execFileSync(NETEM, ['off', c], { encoding: 'utf8' }); } catch { /* best effort */ }
+  }
+}
+
+/** `op` (an oper on the relinking server) holds channels with `bans` bans
+ * in all (24 a channel: a channel's ban list holds AVBANLEN * MAXBANS
+ * bytes, 1800 by default), so that server's burst carries ~60 bytes of ban
+ * list per ban (random, so a compressed link does not shrink them) and
+ * spans several packets: the rate cap then spreads it over seconds. Each
+ * MODE waits for its echo (an oper is fake-lagged too). */
+async function inflateBurst(op: RawSocketClient, bans: number): Promise<void> {
+  let chan = '';
+  for (let i = 0; i < bans; i += 6) {
+    if (i % 24 === 0) {
+      chan = uniqueChannel('dfb');
+      op.send(`JOIN ${chan}`);
+      await op.waitForParsedLine(m => m.command === '366' && (m.params[1] ?? '').toLowerCase() === chan.toLowerCase(), 15_000);
+    }
+    const masks: string[] = [];
+    for (let j = i; j < Math.min(bans, i + 6); j++) masks.push(`*!*@${randomBytes(30).toString('base64url')}.b${j}.example`);
+    op.send(`MODE ${chan} +${'b'.repeat(masks.length)} ${masks.join(' ')}`);
+    const last = masks[masks.length - 1];
+    await op.waitForParsedLine(m => m.command === 'MODE' && m.params.includes(last), 30_000);
+  }
+  await sleep(1000);
+}
+
+/** `oper`'s server's feature `name` as GET reports it ('' when unanswered). */
+async function getFeature(oper: RawSocketClient, name: string): Promise<string> {
+  oper.send(`GET ${name}`);
+  const r = await oper.waitForParsedLine(m => m.command === '284' && lastParam(m).includes(name), 8000).catch(() => null);
+  return r ? lastParam(r).replace(/^.*:\s*/, '') : '';
+}
+
+/** SET `name` `value` on `oper`'s server and read it back. */
+async function setFeature(oper: RawSocketClient, name: string, value: string): Promise<string> {
+  oper.send(`SET ${name} ${value}`);
+  await sleep(300);
+  return getFeature(oper, name);
+}
+
+/**
+ * Relink `link` to the hub with that server's traffic toward the hub capped
+ * (SLOW_RATE), so the hub reads its net.burst over seconds. `op` is an oper
+ * on the hub (it hears the server notices). `beforeConnect` runs while the
+ * link is split; `atJunction` as soon as `op` hears the link's "Net
+ * junction" (the hub has read its SERVER line: the link is mid-burst).
+ * Returns what was heard and when the end of burst was.
+ */
+async function slowRelink(op: RawSocketClient, link: SlowLink, beforeConnect: () => Promise<void>,
+                          atJunction: () => Promise<void>): Promise<{ junction: boolean; eob: boolean; junctionAt: number; eobAt: number }> {
+  op.send(`SQUIT ${link.name} :w3t12c3 slow relink`);
+  expect(await waitLink(op, link.name, false, 20_000), `setup: ${link.name} left the hub`).toBe(true);
+  // Capped at once: the link's own autoconnect may come first.
+  execFileSync(NETEM, ['on', '0', link.container, 'nefarious', SLOW_RATE], { encoding: 'utf8' });
+  let junctionAt = 0;
+  let eobAt = 0;
+  try {
+    await beforeConnect();
+    op.send(`CONNECT ${link.name}`);
+    const j = await op.waitForParsedLine(m => m.command === 'NOTICE'
+      && new RegExp(`Net junction: \\S+ ${reEscape(link.name)}`).test(lastParam(m)), 90_000).catch(() => null);
+    junctionAt = Date.now();
+    if (j) await atJunction();
+    const e = await op.waitForParsedLine(m => m.command === 'NOTICE'
+      && new RegExp(`Completed net\\.burst from ${reEscape(link.name)}`).test(lastParam(m)), 120_000).catch(() => null);
+    eobAt = Date.now();
+    return { junction: !!j, eob: !!e, junctionAt, eobAt };
+  } finally {
+    netemOffAll();
+  }
+}
+
+/** What `c` hears first after its CAP END during a burst: its 001, the
+ * burst defer's notice, an ERROR, or nothing within `ms`. */
+async function firstBurstWord(c: RawSocketClient, ms = 15_000): Promise<'001' | 'defer' | 'error' | ''> {
+  const m = await c.waitForParsedLine(x => x.command === '001' || x.command === 'ERROR'
+    || (x.command === 'NOTICE' && BURST_NOTICE.test(lastParam(x))), ms).catch(() => null);
+  if (!m) return '';
+  return m.command === '001' ? '001' : m.command === 'ERROR' ? 'error' : 'defer';
+}
+
+/**
+ * W3 12c-3 (the 12c-2b carry, item 8): an end of burst releases a login
+ * deferred at authentication. A login that completes SASL while any server
+ * link of the hub is mid-burst is queued (check_auth_finished(); the
+ * auth-time defer) and drained once no link bursts: since 12c-2b fix round
+ * 3 only at the end of a server link's read (bounce_link_input_read()),
+ * for legacy links too. The relinking server's traffic toward the hub is
+ * capped, so its net.burst stays open for seconds, and the login's CAP END
+ * lands while the hub reads it.
+ */
+describe('bouncer: a login deferred during a relink burst is released by that end of burst', () => {
+  const clients: RawSocketClient[] = [];
+  const pool: string[] = [];
+  const track = <T extends RawSocketClient>(c: T): T => { clients.push(c); return c; };
+  /** Hub features a case changed, with the value to put back. */
+  const restore: { name: string; value: string }[] = [];
+
+  afterEach(async () => {
+    netemOffAll();
+    if (restore.length) {
+      try {
+        const op = await ircOper();
+        for (const f of restore.splice(0)) {
+          const got = await setFeature(op, f.name, f.value);
+          if (got.toUpperCase() !== f.value.toUpperCase()) console.warn(`the hub's ${f.name} is not back at ${f.value}: ${got}`);
+        }
+        op.send('QUIT');
+        op.close();
+      } catch (err) {
+        console.warn(`could not restore the hub's features: ${(err as Error).message}`);
+      }
+    }
+    for (const c of clients) {
+      try { c.send('QUIT'); } catch { /* */ }
+      try { c.close(); } catch { /* */ }
+    }
+    clients.length = 0;
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+    await restoreLinks([SLOT_NAME, LEAF_NAME]);
+  }, 180_000);
+
+  afterAll(() => netemOffAll());
+
+  for (const which of ['leaf', 'slot'] as const) {
+    const link = which === 'leaf' ? LEAF_LINK : SLOT_LINK;
+    const aware = which === 'leaf';
+    it(`a login during the ${which}'s relink burst (${aware ? 'an IRCv3-aware link' : 'a legacy link'}) is deferred, and that link's end of burst releases it`, async () => {
+      const since = new Date().toISOString();
+      const { op } = await metadataOper();
+      track(op);
+      const acc = await getTestAccount();
+      if (acc.fromPool) pool.push(acc.account);
+      await holdOn(op, acc.account);
+      const linkOp = track(await ircOper(link.host, link.port));
+      // The slot's own burst fits one packet: spread it over a few.
+      await inflateBurst(linkOp, aware ? 12 : 30);
+      const hubZ0: Counters = await stableCounters(op);
+      const nick = uniqueNick('dfe');
+      const login = track(await loginHeldAtCap(acc.account, acc.password, nick));
+      const lMark = login.allParsedLines.length;
+      let first: '001' | 'defer' | 'error' | '' = '';
+      let welcomedEarly = false;
+      const r = await slowRelink(op, link, async () => { /* split */ }, async () => {
+        login.capEnd();
+        first = await firstBurstWord(login);
+        // The burst is still being read a second later: no 001 yet.
+        await sleep(1000);
+        welcomedEarly = login.allParsedLines.slice(lMark).some(m => m.command === '001');
+      });
+      expect(r.junction, `setup: the hub heard the ${which}'s net junction`).toBe(true);
+      expect(first, `setup: the login was deferred for the burst (else the ${which}'s burst was read before its CAP END)`).toBe('defer');
+      expect(r.eob, `the hub read the ${which}'s end of burst`).toBe(true);
+      expect(welcomedEarly, 'no 001 while the burst is still being read').toBe(false);
+      const welcome = await login.waitForParsedLine(m => m.command === '001', 30_000).catch(() => null);
+      expect(welcome?.command, `the ${which}'s end of burst releases the login: 001`).toBe('001');
+      await sleep(2000);
+      expect(login.allParsedLines.slice(lMark).filter(m => m.command === '001').length, 'welcomed once').toBe(1);
+      expect(login.allParsedLines.slice(lMark).filter(m => m.command === 'ERROR'), 'it stays connected').toEqual([]);
+      expect(hubUserLogSince(since, [`draining the deferred registration of ${nick}`]).length,
+        'the drain registered it').toBeGreaterThan(0);
+      expect(hubUserLogSince(since, aware
+        ? [`the link to ${link.name} has no unread bytes left: draining`]
+        : [`after a read of the link to ${link.name} nothing holds the deferred registrations back`]).length,
+      `the drain ran at the end of a read of the ${which}'s link`).toBeGreaterThan(0);
+      const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: HUB_NAME }]);
+      expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
+      expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+      await hubStillUp(op, since);
+      try { await bouncerDisableHold(login); } catch { /* */ }
+    }, 300_000);
+  }
+
+  /**
+   * W3 12c-2b carry, Minor 1: a deferred login whose nick a peer's N took
+   * is given it back unhashed when its holder is the account's session
+   * primary (I-2), for the alias attach. Any other route registered it
+   * under that nick anyway -- here auto-resume is off on the hub, so the
+   * registration goes on in no session -- and sent an N for a nick the
+   * holder has: a nick-collision KILL. Now: 433, and its next NICK is
+   * welcomed.
+   */
+  it("a login deferred during the leaf's relink burst, whose nick the leaf's burst gives the account's primary, with auto-resume off here: 433, never a collision", async () => {
+    const since = new Date().toISOString();
+    const { op } = await metadataOper();
+    track(op);
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    await holdOn(op, acc.account);
+    const was = await getFeature(op, 'BOUNCER_AUTO_RESUME');
+    expect(was, 'setup: the hub reports BOUNCER_AUTO_RESUME').not.toBe('');
+    restore.push({ name: 'BOUNCER_AUTO_RESUME', value: was });
+    expect(await setFeature(op, 'BOUNCER_AUTO_RESUME', 'FALSE'), "setup: the hub's auto-resume is off").toMatch(/FALSE/i);
+    const leafOp = track(await ircOper(SECONDARY_SERVER.host, SECONDARY_SERVER.port));
+    const X = uniqueNick('dfc');
+    const X2 = uniqueNick('dfd');
+    let leaf: RawSocketClient | null = null;
+    let hubLogin: RawSocketClient | null = null;
+    let lMark = 0;
+    let first: '001' | 'defer' | 'error' | '' = '';
+    const r = await slowRelink(op, LEAF_LINK, async () => {
+      // The leaf, split off: the account's login there takes X and makes
+      // the session. The hub's login of the account asks for X too.
+      const rl = await createSaslBouncerClient(acc.account, acc.password,
+        { host: SECONDARY_SERVER.host, port: SECONDARY_SERVER.port, nick: X });
+      leaf = track(rl.client);
+      expect(rl.nick, 'setup: the leaf login is X').toBe(X);
+      hubLogin = track(await loginHeldAtCap(acc.account, acc.password, X));
+      lMark = hubLogin.allParsedLines.length;
+    }, async () => {
+      (hubLogin as unknown as RawSocketClient).capEnd();
+      first = await firstBurstWord(hubLogin as unknown as RawSocketClient);
+    });
+    const h = hubLogin as unknown as RawSocketClient;
+    const l = leaf as unknown as RawSocketClient;
+    expect(r.junction && r.eob, 'setup: the hub read the leaf\'s burst').toBe(true);
+    expect(first, 'setup: the hub login was deferred for the burst').toBe('defer');
+    const lLeafMark = 0;
+    const answer = await h.waitForParsedLine(m => m.command === '433' || m.command === '001'
+      || m.command === 'ERROR' || m.command === 'KILL', 30_000).catch(() => null);
+    await sleep(3000);
+    expect(answer?.command, 'the hub login is refused its nick (433), not registered under it').toBe('433');
+    expect(h.allParsedLines.slice(lMark).filter(m => m.command === '001'), 'no 001 under X').toEqual([]);
+    expect(closedOrKilledRaw(l, lLeafMark), 'the leaf login, X, is untouched').toEqual([]);
+    // Its next NICK is welcomed.
+    h.send(`NICK ${X2}`);
+    const welcome = await h.waitForParsedLine(m => m.command === '001', 30_000).catch(() => null);
+    expect(welcome?.command, 'its next NICK is welcomed').toBe('001');
+    expect(welcome?.params[0], 'as that nick').toBe(X2);
+    await sleep(2000);
+    expect(h.allParsedLines.slice(lMark).filter(m => m.command === 'ERROR' || m.command === 'KILL'),
+      'the hub login stays connected').toEqual([]);
+    for (const [c, t] of [[l, 'dfc-leaf'], [h, 'dfc-hub']] as const) {
+      c.send(`PING :${t}`);
+      expect((await c.waitForParsedLine(m => m.command === 'PONG' && lastParam(m) === t, 8000).catch(() => null))?.command,
+        `${t} answers`).toBe('PONG');
+    }
+    for (const ctr of ['nefarious', 'nefarious2', 'nefarious-upstream'] as const)
+      expect(parsedServerLines(ctr, since).filter(x => / D \S+ :.*[Cc]ollision/.test(x)), `no collision KILL reached ${ctr}`).toEqual([]);
+    expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+    await hubStillUp(op, since);
+    for (const c of [l, h]) {
+      try { await bouncerDisableHold(c); } catch { /* */ }
+    }
+  }, 300_000);
+
+  /**
+   * W3 12c-2b carry, Minor 4: the auth-time defer did not reset the
+   * registration clock, so a login that spent most of CONNECTTIMEOUT in
+   * CAP and SASL met "Registration Timeout" part-way through a long
+   * netburst. The login connects, waits in CAP until late in its window,
+   * and its CAP END lands at the junction of a slow leaf relink whose burst
+   * outlasts what is left of that window. A guard on the bed: the bed's
+   * iauth asks for the extra wait (IAUTH_EXTRAWAIT), which resets the clock
+   * at the CAP END's iauth hurry, a moment before the defer, so the case
+   * passed before the fix too; without that policy (no iauth, or one that
+   * does not ask) the clock ran from the connect.
+   */
+  it("a login deferred for the leaf's burst late in its registration window gets a full window from the defer", async () => {
+    const since = new Date().toISOString();
+    const { op } = await metadataOper();
+    track(op);
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    await holdOn(op, acc.account);
+    const leafOp = track(await ircOper(SECONDARY_SERVER.host, SECONDARY_SERVER.port));
+    await inflateBurst(leafOp, 108);
+    // A short window, so the case does not wait it out in CAP (and the
+    // leaf's own autoconnect does not come first).
+    const window = 25;
+    const was = await getFeature(op, 'CONNECTTIMEOUT');
+    expect(was, 'setup: the hub reports CONNECTTIMEOUT').toMatch(/^\d+$/);
+    restore.push({ name: 'CONNECTTIMEOUT', value: was });
+    expect(await setFeature(op, 'CONNECTTIMEOUT', String(window)), "setup: the hub's CONNECTTIMEOUT is short").toBe(String(window));
+    const nick = uniqueNick('dft');
+    let login: RawSocketClient | null = null;
+    let connectedAt = 0;
+    let lMark = 0;
+    let first: '001' | 'defer' | 'error' | '' = '';
+    const r = await slowRelink(op, LEAF_LINK, async () => {
+      connectedAt = Date.now();
+      login = track(await loginHeldAtCap(acc.account, acc.password, nick));
+      lMark = login.allParsedLines.length;
+      // Late in its window: the junction comes ~11 s after the CONNECT.
+      await sleep((window - 20) * 1000 - (Date.now() - connectedAt));
+    }, async () => {
+      (login as unknown as RawSocketClient).capEnd();
+      first = await firstBurstWord(login as unknown as RawSocketClient);
+    });
+    const c = login as unknown as RawSocketClient;
+    expect(r.junction, 'setup: the hub heard the leaf\'s net junction').toBe(true);
+    expect(first, 'setup: the login was deferred for the burst').toBe('defer');
+    expect((r.junctionAt - connectedAt) / 1000, `setup: the CAP END came inside the login's ${window} s window`).toBeLessThan(window - 2);
+    expect((r.eobAt - connectedAt) / 1000,
+      'setup: the burst outlasted the window counted from the connect (else inflate the burst)').toBeGreaterThan(window + 2);
+    const answer = await c.waitForParsedLine(m => m.command === '001' || m.command === 'ERROR', 30_000).catch(() => null);
+    expect(answer?.command === 'ERROR' ? lastParam(answer) : answer?.command,
+      'the login is welcomed after the end of burst, not timed out').toBe('001');
+    expect(c.allParsedLines.slice(lMark).filter(m => m.command === 'ERROR'), 'it stays connected').toEqual([]);
+    expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+    await hubStillUp(op, since);
+    try { await bouncerDisableHold(c); } catch { /* */ }
+  }, 300_000);
+});
+
+/** What ended `c` since line `mark`: an ERROR or a KILL line (raw). */
+function closedOrKilledRaw(c: RawSocketClient, mark: number): string[] {
+  return c.allParsedLines.slice(mark).filter(m => m.command === 'ERROR' || m.command === 'KILL').map(m => m.raw);
+}

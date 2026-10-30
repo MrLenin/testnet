@@ -1,6 +1,19 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   RawSocketClient,
+  createRawSocketClient,
+  PRIMARY_SERVER,
+  IRC_OPER,
+  uniqueChannel,
+  recountDrift,
+  NO_DRIFT,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
+  parsedServerLines,
+  type Counters,
+  type CountedMember,
   getTestAccount,
   releaseTestAccount,
   uniqueNick,
@@ -28,6 +41,7 @@ import {
   type CheckBouncerState,
 } from '../helpers/index.js';
 import { leafAddress, createLeafOperClient } from '../helpers/webhook-post';
+import { netemOffAll, hubLeafDelay, loginRace } from '../helpers/netem.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -95,8 +109,21 @@ const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
  * device of its own copy) keeps its CMocka (bouncer_converge_cmocka) and
  * the one predicate the N time and BS C share (bounce_session_held). The
  * third case does not depend on the state and stays.
+ *
+ * REVIVED (W3 Task 12c-3, design item 15 / register row 345): the second
+ * case, re-derived with injected link latency (helpers/netem.ts,
+ * loginRace): two logins of the account on the hub and the leaf within one
+ * round trip (1.5 s each way) form the kept-apart pair directly, live on
+ * both sides, and the hub's session ends by a KILL of its primary. The
+ * first case stays retired (its subject, BS C meeting a held session with
+ * a live device of its own copy at a burst, is holder-side and lasts one
+ * tick; latency does not stop the holder's own promote). Design test 8
+ * (the fresh-session race converges) is the two cases after the third:
+ * the race by +b, ended on one side, and the race by logins, converged at
+ * the next link burst after an unrelated one (the slot's) changed nothing.
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
+const HUB2_CONTAINER = 'nefarious3';
 
 /** SQUIT hub2 from the hub when it is linked; true when it was. */
 async function dropHub2(oper: RawSocketClient): Promise<boolean> {
@@ -138,6 +165,70 @@ function quitsOf(lines: string[], numeric: string): string[] {
   return lines.filter(l => re.test(l));
 }
 
+/** An oper on the hub that may write account metadata (draft/metadata-2). */
+async function metadataOper(): Promise<RawSocketClient> {
+  const op = await createRawSocketClient();
+  await op.capLs();
+  await op.capReq(['draft/metadata-2']);
+  op.capEnd();
+  op.register(uniqueNick('hmo'));
+  await op.waitForNumeric('001', 10_000);
+  await sleep(500);
+  op.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+  await op.waitForNumeric('381', 5000);
+  return op;
+}
+
+/** `account`'s hold preference, written as an oper (it reaches every
+ * server: the account-target METADATA is relayed). */
+async function holdPref(op: RawSocketClient, account: string, on: boolean): Promise<void> {
+  op.send(`METADATA *${account} SET draft/persistence/hold private :${on ? 1 : 0}`);
+  const r = await op.waitForParsedLine(m => m.command === '761' || m.command === 'FAIL', 8000);
+  expect(r.command, `setup: ${account}'s hold preference is ${on ? 'on' : 'off'} (${r.raw})`).toBe('761');
+  await sleep(500);
+}
+
+/** The lines of a fork server's user log (ircd-user.log) that contain every one of `parts`. */
+function userLog(container: 'nefarious' | 'nefarious2', parts: string[]): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', container, 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => parts.every(p => l.includes(p)));
+}
+
+/** The session ids `BOUNCER LISTSESSIONS *` on `op`'s server lists for `account`. */
+async function accountSessions(op: RawSocketClient, account: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send('BOUNCER LISTSESSIONS *');
+  await op.waitForParsedLine(m => m.command === '782', 10_000);
+  const rows = op.allParsedLines.slice(mark).filter(m => m.command === '780').map(m => m.raw);
+  op.clearRawBuffer();
+  const out: string[] = [];
+  for (const r of rows) {
+    // ":<server> 780 <me> <account> <sessid> <name> <state> ..."
+    const f = r.split(' ');
+    const at = f.indexOf(account);
+    if (at > 2 && f[at + 1]) out.push(f[at + 1]);
+  }
+  return out.sort();
+}
+
+/** The nicks `op`'s server lists in `chan` (NAMES; status prefixes dropped), sorted. */
+async function namesOf(op: RawSocketClient, chan: string): Promise<string[]> {
+  op.clearRawBuffer();
+  const mark = op.allParsedLines.length;
+  op.send(`NAMES ${chan}`);
+  await op.waitForParsedLine(m => m.command === '366' && (m.params[1] ?? '').toLowerCase() === chan.toLowerCase(), 10_000);
+  const nicks = op.allParsedLines.slice(mark).filter(m => m.command === '353')
+    .flatMap(m => (m.params[m.params.length - 1] ?? '').split(' ').filter(Boolean))
+    .map(n => n.replace(/^[@+%~&!]+/, '').toLowerCase());
+  op.clearRawBuffer();
+  return [...new Set(nicks)].sort();
+}
+
 describe('bouncer: BS C keeps a held session that still has a live device', () => {
   const clients: RawSocketClient[] = [];
   const bouncers: RawSocketClient[] = [];
@@ -145,8 +236,37 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
   const ghosts: string[] = [];
   let hubOper: RawSocketClient | null = null;
   let hub2WasLinked = false;
+  let hub2Stopped = false;
+
+  beforeAll(() => {
+    // A run that died mid-case may have left a delay on a link. hub2 (an
+    // older third fork server) reconnects on its own every 30 s and its
+    // burst holds back the hub's toward the leaf: stopped for the file.
+    netemOffAll();
+    try {
+      const running = execFileSync('docker', ['inspect', '-f', '{{.State.Running}}', HUB2_CONTAINER],
+        { encoding: 'utf8' }).trim();
+      if (running === 'true') {
+        execFileSync('docker', ['stop', HUB2_CONTAINER], { encoding: 'utf8' });
+        hub2Stopped = true;
+      }
+    } catch (err) {
+      console.warn(`could not stop hub2 (${HUB2_CONTAINER}): ${(err as Error).message}`);
+    }
+  }, 60_000);
+
+  afterAll(() => {
+    netemOffAll();
+    if (!hub2Stopped) return;
+    try {
+      execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
+    } catch (err) {
+      console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
+    }
+  }, 60_000);
 
   afterEach(async () => {
+    netemOffAll();
     for (const c of bouncers) {
       try { await bouncerDisableHold(c); } catch { /* gone */ }
     }
@@ -301,14 +421,12 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
       "the leaf filed no hub alias into its own session").toEqual([]);
   }, 240_000);
 
-  // RETIRED (W3 Task 10): see the header; its kept-apart pair needs the
-  // hub's held session with a live device at the relink. A pair kept apart
-  // outside a burst (a +b login while the other server's session is live,
-  // the third case) leaves the server with the newer session mirroring the
-  // older one, so the re-announce at the newer one's end brings it nothing.
-  // Two logins within one round trip still form the pair this case needs;
-  // re-derive it with injected link latency (netem, W3 Task 12).
-  it.skip("after the hub's kept-apart session ends, a fresh hub login attaches to the leaf's session, and a hub connection leaving never moves the leaf's record off its primary", async (ctx) => {
+  // REVIVED (W3 Task 12c-3): retired in W3 Task 10 (its kept-apart pair
+  // came from the hub's session held with a live device at a relink, a
+  // state that lasts one tick since then); re-derived with injected link
+  // latency: two logins of the account on the hub and the leaf within one
+  // round trip (1.5 s each way) make the pair, live on both sides.
+  it("after the hub's kept-apart session ends, a fresh hub login attaches to the leaf's session, and a hub connection leaving never moves the leaf's record off its primary", async (ctx) => {
     if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
       console.warn('SKIPPED: needs the leaf and the slot');
       ctx.skip();
@@ -327,69 +445,46 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     hub2WasLinked = await dropHub2(hub);
     const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
     clients.push(leafOper);
+    const mo = await metadataOper();
+    clients.push(mo);
+    await holdPref(mo, account, true);
 
-    // The kept-apart pair, as in the case above: the hub's session held
-    // with A2 live, the leaf's live with P3 (Y).
-    const r1 = await createSaslBouncerClient(account, password, { nick: X });
-    const p1 = r1.client;
-    bouncers.push(p1);
-    expect(await bouncerEnableHold(p1)).toBe(true);
-    ghosts.push(X);
-    await sleep(1500);
-    const r2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('ht') });
-    const a2 = r2.client;
-    bouncers.push(a2);
-    let live = 0;
-    for (let i = 0; i < 10 && live < 2; i++) {
-      live = (await bouncerInfo(p1))?.live ?? 0;
-      if (live < 2) await sleep(500);
-    }
-    expect(live, "A2 attached to P1's session (live=2)").toBe(2);
-    const sessHub = (await bouncerInfo(a2))?.sessionId ?? '';
-    p1.close();
-    bouncers.splice(bouncers.indexOf(p1), 1);
-    let state = '';
-    for (let i = 0; i < 10 && state !== 'holding'; i++) {
-      await sleep(500);
-      state = (await bouncerInfo(a2))?.state ?? '';
-    }
-    expect(state, 'the hub session holds with A2 live').toBe('holding');
+    // The kept-apart pair: P1 (X) on the hub and P3 (Y) on the leaf log in
+    // within one round trip; each makes a session of its own.
+    const race = await loginRace(account, password, X, Y);
+    const p1 = race.hub;
+    const p3 = race.leaf;
+    bouncers.push(p1, p3);
+    const sessHub = (await bouncerInfo(p1))?.sessionId ?? '';
+    const sessLeaf = (await bouncerInfo(p3))?.sessionId ?? '';
+    expect(sessHub, 'setup: the hub login made a session').not.toBe('');
+    expect(sessLeaf, 'setup: the leaf login made a session of its own (else the race was lost)').not.toBe('');
+    expect(sessLeaf, 'setup: two sessions').not.toBe(sessHub);
+    expect(userLog('nefarious', [`new session ${sessLeaf} of ${account} stays apart from ours ${sessHub}`]).length,
+      'the hub keeps the leaf\'s session apart').toBeGreaterThan(0);
+    expect(userLog('nefarious2', [`new session ${sessHub} of ${account} stays apart from ours ${sessLeaf}`]).length,
+      'the leaf keeps the hub\'s session apart').toBeGreaterThan(0);
+    const p3Num = (await check(leafOper, Y)).primary?.numeric ?? '';
+    expect(p3Num, "P3 is the leaf session's primary").toMatch(NUMERIC);
+    expect(await recountDrift(hub), "the hub's recount while apart").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount while apart").toEqual(NO_DRIFT);
 
-    let sessLeaf = '';
-    let p3!: RawSocketClient;
-    let p3Num = '';
-    await acrossASplit(hub, LEAF_NAME, async () => {
-      const r3 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: Y });
-      p3 = r3.client;
-      bouncers.push(p3);
-      expect(await bouncerEnableHold(p3)).toBe(true);
-      sessLeaf = (await bouncerInfo(p3))?.sessionId ?? '';
-      expect(sessLeaf, 'the leaf made a session of its own').not.toBe(sessHub);
-      p3Num = (await check(leafOper, Y)).primary?.numeric ?? '';
-      expect(p3Num, "P3 is the leaf session's primary").toMatch(NUMERIC);
-      if (hub2WasLinked) await dropHub2(hub);
-    });
-    await sleep(5000);
-    expect((await bouncerInfo(a2))?.sessionId, 'kept apart: the hub keeps its id').toBe(sessHub);
-    expect((await bouncerInfo(p3))?.sessionId, 'kept apart: the leaf keeps its id').toBe(sessLeaf);
-
-    // The hub's session ends (a KILL of its held ghost ends it, A2 too).
-    const mA2 = a2.allParsedLines.length;
+    // The hub's session ends (a KILL of its primary ends it).
+    const mP1 = p1.allParsedLines.length;
     hub.send(`KILL ${X} :held-live-alias: end the hub's session`);
     let gone: string[] = [];
     for (let i = 0; i < 16 && gone.length === 0; i++) {
       await sleep(500);
-      gone = closedOrKilled(a2, mA2);
+      gone = closedOrKilled(p1, mP1);
     }
-    expect(gone.length, "the hub's session ended, A2 with it").toBeGreaterThan(0);
-    bouncers.splice(bouncers.indexOf(a2), 1);
-    await sleep(1500);
+    expect(gone.length, "the hub's session ended, P1 with it").toBeGreaterThan(0);
+    bouncers.splice(bouncers.indexOf(p1), 1);
+    await sleep(2000);
 
     // The hub's kept-apart session ended: the leaf announces its own to the
     // hub again, and the hub mirrors it.  A fresh hub login attaches as an
     // alias of the leaf's primary: one session, one id, one primary.
-    // (Soft, so that a run without the mirror still reaches the check
-    // below.)
+    expect(await accountSessions(hub, account), "the hub mirrors the leaf's session").toEqual([sessLeaf]);
     const rf = await createSaslBouncerClient(account, password, { nick: uniqueNick('hs') });
     const pf = rf.client;
     bouncers.push(pf);
@@ -398,15 +493,15 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
       await sleep(500);
       pfInfo = await bouncerInfo(pf);
     }
-    expect.soft(pfInfo?.sessionId, "the fresh hub login is in the leaf's session").toBe(sessLeaf);
-    expect.soft(pfInfo?.live, 'two live devices: P3 and the hub login').toBe(2);
-    expect.soft(lastNick(pf).toLowerCase(), "the hub login carries P3's nick").toBe(Y.toLowerCase());
+    expect(pfInfo?.sessionId, "the fresh hub login is in the leaf's session").toBe(sessLeaf);
+    expect(pfInfo?.live, 'two live devices: P3 and the hub login').toBe(2);
+    expect(lastNick(pf).toLowerCase(), "the hub login carries P3's nick").toBe(Y.toLowerCase());
     const leafY = await check(leafOper, Y);
-    expect.soft(sessionSlot(leafY), "the leaf's record has P3 in its slot").toBe(p3Num);
-    expect.soft(leafY.aliases.filter(al => al.server === HUB_NAME).length,
+    expect(sessionSlot(leafY), "the leaf's record has P3 in its slot").toBe(p3Num);
+    expect(leafY.aliases.filter(al => al.server === HUB_NAME).length,
       "the leaf files the hub login as P3's alias").toBe(1);
     const hubY = await check(hub, Y);
-    expect.soft(sessionSlot(hubY), "the hub's record has P3 in its slot").toBe(p3Num);
+    expect(sessionSlot(hubY), "the hub's record has P3 in its slot").toBe(p3Num);
 
     // A second hub login, then the first one leaves.  The leaf's record
     // keeps P3, its own live primary, in its slot: no line from the hub
@@ -430,6 +525,10 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     expect((await bouncerInfo(pa))?.sessionId, "the second hub login is in the leaf's session").toBe(sessLeaf);
     expect(lastNick(pa).toLowerCase(), "it carries P3's nick").toBe(Y.toLowerCase());
     expect(sessionSlot(await check(hub, Y)), "the hub's record has P3 in its slot").toBe(p3Num);
+    expect(await accountSessions(hub, account), 'one session on the hub').toEqual([sessLeaf]);
+    expect(await accountSessions(leafOper, account), 'one session on the leaf').toEqual([sessLeaf]);
+    expect(await recountDrift(hub), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
   }, 300_000);
 
   /**
@@ -538,4 +637,344 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
       `${t} answers`).toBe('PONG');
     }
   }, 300_000);
+
+  /** The MODE echo `c` gets for its own `mode` change, or a FAIL (10 s). */
+  async function modeReply(c: RawSocketClient, mark: number, mode: '+b' | '-b'): Promise<string> {
+    for (let i = 0; i < 20; i++) {
+      const hit = c.allParsedLines.slice(mark).find(m => (m.command === 'MODE' && (m.params[1] ?? '').includes(mode.slice(1))
+        && (m.params[1] ?? '').startsWith(mode[0])) || m.command === 'FAIL');
+      if (hit) return hit.raw;
+      await sleep(500);
+    }
+    return '';
+  }
+
+  /**
+   * W3 12c design test 8 (the fresh-session race converges), by +b: two
+   * clients of one account in no session turn +b on the hub and the leaf
+   * within one round trip (1.5 s each way). Each server creates a session
+   * of its own, and each BS C reaches the other outside a burst while the
+   * receiver's own session is live: both stay apart (bounce_bsc_fresh_apart,
+   * "stays apart" on both sides), with no counter drift. Then the hub's
+   * ends (its client turns hold off): the leaf announces its session to
+   * the hub again (the BS X re-announce), the hub mirrors it, and the hub
+   * client's next +b joins it -- one session and one primary on both.
+   */
+  it("design test 8: two clients in no session turn +b on the hub and the leaf within one round trip; the sessions stay apart both ways; when the hub's ends, the leaf's is announced again and a +b joins it", async (ctx) => {
+    if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
+      console.warn('SKIPPED: needs the leaf and the slot');
+      ctx.skip();
+    }
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    const { account, password } = acc;
+    const X = uniqueNick('ra');
+    const Y = uniqueNick('rb');
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const hub = await ircOper();
+    hubOper = hub;
+    clients.push(hub);
+    hub2WasLinked = await dropHub2(hub);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    const mo = await metadataOper();
+    clients.push(mo);
+    await holdPref(mo, account, false);
+    const hubZ0: Counters = await stableCounters(hub);
+    const leafZ0: Counters = await stableCounters(leafOper);
+
+    // H on the hub and J on the leaf, both in no session.
+    const rh = await createSaslBouncerClient(account, password, { nick: X });
+    const h = rh.client;
+    bouncers.push(h);
+    const rj = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: Y });
+    const j = rj.client;
+    bouncers.push(j);
+    expect(await checkSessionId(hub, X), 'setup: H is in no session').toBe('');
+    expect(await checkSessionId(leafOper, Y), 'setup: J is in no session').toBe('');
+
+    // Both turn +b within one round trip.
+    const mH = h.allParsedLines.length;
+    const mJ = j.allParsedLines.length;
+    hubLeafDelay(1500);
+    try {
+      h.send(`MODE ${X} +b`);
+      j.send(`MODE ${Y} +b`);
+      expect(await modeReply(h, mH, '+b'), "H's +b is taken").toMatch(/ MODE .*\+b/);
+      expect(await modeReply(j, mJ, '+b'), "J's +b is taken").toMatch(/ MODE .*\+b/);
+      await sleep(4500);   // each BS C lands on the other 1.5 s later
+    } finally {
+      netemOffAll();
+    }
+    await sleep(1000);
+    const sessH = (await bouncerInfo(h))?.sessionId ?? '';
+    const sessJ = (await bouncerInfo(j))?.sessionId ?? '';
+    expect(sessH, "H's +b made a session").not.toBe('');
+    expect(sessJ, "J's +b made a session of its own (else the race was lost)").not.toBe('');
+    expect(sessJ, 'two sessions').not.toBe(sessH);
+    expect(userLog('nefarious', [`new session ${sessJ} of ${account} stays apart from ours ${sessH}`]).length,
+      "the hub keeps the leaf's session apart").toBeGreaterThan(0);
+    expect(userLog('nefarious2', [`new session ${sessH} of ${account} stays apart from ours ${sessJ}`]).length,
+      "the leaf keeps the hub's session apart").toBeGreaterThan(0);
+    expect(await accountSessions(hub, account), 'the hub lists only its own').toEqual([sessH]);
+    expect(await accountSessions(leafOper, account), 'the leaf lists only its own').toEqual([sessJ]);
+    expect(await recountDrift(hub), "the hub's recount while apart").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount while apart").toEqual(NO_DRIFT);
+    const jNum = (await check(leafOper, Y)).primary?.numeric ?? '';
+    expect(jNum, "J's numeric").toMatch(NUMERIC);
+
+    // The hub's session ends: H turns hold off.
+    const sinceEnd = new Date().toISOString();
+    const mH2 = h.allParsedLines.length;
+    h.send(`MODE ${X} -b`);
+    expect(await modeReply(h, mH2, '-b'), "H's -b is taken").toMatch(/ MODE .*-b/);
+    await sleep(3000);
+    expect(parsedServerLines('nefarious', sinceEnd).filter(l => l.includes(` BS C ${account} ${sessJ} `)).length,
+      "the leaf announced its session to the hub again").toBeGreaterThan(0);
+    expect(await accountSessions(hub, account), "the hub mirrors the leaf's session").toEqual([sessJ]);
+
+    // H's +b joins it: J's device, under J's nick and the session's id.
+    const mH3 = h.allParsedLines.length;
+    h.send(`MODE ${X} +b`);
+    for (let i = 0; i < 16 && !h.allParsedLines.slice(mH3).some(m => / NOTE BOUNCER ALIAS_ATTACHED /.test(m.raw)); i++)
+      await sleep(500);
+    await sleep(1500);
+    expect(lastNick(h).toLowerCase(), "H carries J's nick").toBe(Y.toLowerCase());
+    expect((await bouncerInfo(h))?.sessionId, "H is in the leaf's session").toBe(sessJ);
+    // Exactly one session and one primary on both servers.
+    expect(await accountSessions(hub, account), 'one session on the hub').toEqual([sessJ]);
+    expect(await accountSessions(leafOper, account), 'one session on the leaf').toEqual([sessJ]);
+    for (const [op, where] of [[hub, 'hub'], [leafOper, 'leaf']] as const) {
+      const st = await check(op, Y);
+      expect(st.primary?.numeric, `the ${where}'s primary is J`).toBe(jNum);
+      expect(sessionSlot(st), `the ${where}'s record has J in its slot`).toBe(jNum);
+      expect(st.aliases.filter(al => al.server === HUB_NAME).map(al => al.primaryNumeric),
+        `the ${where} files H as J's alias`).toEqual([jNum]);
+    }
+    const members: CountedMember[] = [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }];
+    const hubWant = expectedCounters(hubZ0, HUB_NAME, members);
+    expect.soft(await settledCounters(hub, hubWant), "the hub's counters").toEqual(hubWant);
+    const leafWant = expectedCounters(leafZ0, LEAF_NAME, members);
+    expect.soft(await settledCounters(leafOper, leafWant), "the leaf's counters").toEqual(leafWant);
+    expect(await recountDrift(hub), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+  }, 300_000);
+
+  /**
+   * W3 12c design test 8 (the fresh-session race converges), by logins,
+   * at the next link burst. Two logins of one account on the hub (H) and
+   * the leaf (J) within one round trip make two sessions kept apart; each
+   * gets a device on its own server (H2, J2) and channels. An unrelated
+   * end of burst (the slot relinks; both fork servers run the post-burst
+   * reconcile) demotes and renames nobody: the pair stays as it was (the
+   * assertion carried from bouncer-held-live-alias-bsc's U3 re-derivation,
+   * W3 12c-2b review). The next hub-leaf burst converges them: the
+   * cross-sessid rename (one id), then the post-burst reconcile demote (one
+   * primary; T12-2 re-points the loser's devices): the loser's device
+   * follows the survivor. NAMES agree on
+   * the hub, the leaf and the slot for the survivor's own channel and the
+   * one both were in. The loser's own channel does not agree (W3 12c-3:
+   * NEEDS_CONTEXT, register row 371(1)): an interim tripwire pins today's
+   * state until the target is ruled.
+   */
+  it("design test 8: two logins on the hub and the leaf within one round trip stay apart; the slot's end of burst changes nothing; the next hub-leaf burst converges them: one id, one primary, the loser's device follows, NAMES agree (but the loser's own channel: tripwire)", async (ctx) => {
+    if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
+      console.warn('SKIPPED: needs the leaf and the slot');
+      ctx.skip();
+    }
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    const { account, password } = acc;
+    const X = uniqueNick('rc');
+    const Y = uniqueNick('rd');
+    const chA = uniqueChannel('w3ra');
+    const chB = uniqueChannel('w3rb');
+    const chC = uniqueChannel('w3rc');
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const hub = await ircOper();
+    hubOper = hub;
+    clients.push(hub);
+    hub2WasLinked = await dropHub2(hub);
+    const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
+    clients.push(leafOper);
+    const slotOp = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotOp);
+    const mo = await metadataOper();
+    clients.push(mo);
+    await holdPref(mo, account, true);
+    const hubZ0: Counters = await stableCounters(hub);
+    const leafZ0: Counters = await stableCounters(leafOper);
+
+    const race = await loginRace(account, password, X, Y);
+    const h = race.hub;
+    const j = race.leaf;
+    bouncers.push(h, j);
+    const sessH = (await bouncerInfo(h))?.sessionId ?? '';
+    const sessJ = (await bouncerInfo(j))?.sessionId ?? '';
+    expect(sessH, 'setup: the hub login made a session').not.toBe('');
+    expect(sessJ, 'setup: the leaf login made a session of its own (else the race was lost)').not.toBe('');
+    expect(sessJ, 'setup: two sessions').not.toBe(sessH);
+    expect(userLog('nefarious', [`new session ${sessJ} of ${account} stays apart from ours ${sessH}`]).length,
+      "the hub keeps the leaf's session apart").toBeGreaterThan(0);
+    expect(userLog('nefarious2', [`new session ${sessH} of ${account} stays apart from ours ${sessJ}`]).length,
+      "the leaf keeps the hub's session apart").toBeGreaterThan(0);
+    expect(await recountDrift(hub), "the hub's recount while apart").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount while apart").toEqual(NO_DRIFT);
+
+    // A device of each, on its own server; channels.
+    const rh2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('re') });
+    const h2 = rh2.client;
+    bouncers.push(h2);
+    const rj2 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: uniqueNick('rf') });
+    const j2 = rj2.client;
+    bouncers.push(j2);
+    await sleep(2000);
+    expect((await bouncerInfo(h2))?.sessionId, "H2 is the hub session's device").toBe(sessH);
+    expect((await bouncerInfo(j2))?.sessionId, "J2 is the leaf session's device").toBe(sessJ);
+    expect(lastNick(h2).toLowerCase(), 'H2 carries X').toBe(X.toLowerCase());
+    expect(lastNick(j2).toLowerCase(), 'J2 carries Y').toBe(Y.toLowerCase());
+    for (const [c, ch] of [[h, chA], [j, chB], [h, chC], [j, chC]] as const) {
+      c.send(`JOIN ${ch}`);
+      await c.waitForParsedLine(m => m.command === '366' && (m.params[1] ?? '').toLowerCase() === ch.toLowerCase(), 8000);
+    }
+    // A plain observer in every channel on each server: a member's NAMES
+    // lists every member, invisible ones too.
+    const observers: RawSocketClient[] = [];
+    for (const where of [PRIMARY_SERVER, { host: leafHost, port: leafPort }, SLOT]) {
+      const o = await createRawSocketClient(where.host, where.port);
+      clients.push(o);
+      await o.capLs();
+      o.capEnd();
+      o.register(uniqueNick('rob'));
+      await o.waitForNumeric('001', 20_000);
+      for (const ch of [chA, chB, chC]) {
+        o.send(`JOIN ${ch}`);
+        await o.waitForParsedLine(m => m.command === '366' && (m.params[1] ?? '').toLowerCase() === ch.toLowerCase(), 8000);
+      }
+      observers.push(o);
+    }
+    await sleep(2000);
+    const sids = async (): Promise<string[]> =>
+      Promise.all([h, h2, j, j2].map(async c => (await bouncerInfo(c))?.sessionId ?? ''));
+    const marks = [h, h2, j, j2].map(c => c.allParsedLines.length);
+    const nickLines = (): string[] => [h, h2, j, j2].flatMap((c, i) =>
+      c.allParsedLines.slice(marks[i]).filter(m => m.command === 'NICK').map(m => m.raw));
+
+    // The slot relinks: an end of burst on both fork servers that has
+    // nothing to do with the pair. Nobody is demoted or renamed.
+    await acrossASplit(hub, SLOT_NAME, async () => {});
+    await sleep(3000);
+    expect(nickLines(), "the slot's end of burst renames nobody").toEqual([]);
+    expect(await sids(), 'nobody changes session').toEqual([sessH, sessH, sessJ, sessJ]);
+    expect(await accountSessions(hub, account), 'the hub still lists only its own').toEqual([sessH]);
+    expect(await accountSessions(leafOper, account), 'the leaf still lists only its own').toEqual([sessJ]);
+    expect(sessionSlot(await check(hub, X)), "the hub's primary is still H").toBe((await check(hub, X)).primary?.numeric);
+
+    // The next hub-leaf burst converges the pair: the cross-sessid rename
+    // (one id), then the post-burst reconcile demote (one primary).
+    const sinceBurst = new Date().toISOString();
+    await acrossASplit(hub, LEAF_NAME, async () => {});
+    await sleep(6000);
+    const burstLog = (ctr: 'nefarious' | 'nefarious2', re: RegExp): string[] => {
+      const r = spawnSync('docker', ['logs', '--since', sinceBurst, ctr], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      return `${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').filter(l => re.test(l));
+    };
+    const renamed = [...burstLog('nefarious', /cross-sessid convergence .* renaming local session/),
+      ...burstLog('nefarious2', /cross-sessid convergence .* renaming local session/)];
+    expect(renamed.length, 'one side renamed its session into the other\'s id (cross-sessid convergence)').toBeGreaterThan(0);
+    const demoted = [...burstLog('nefarious', /post-burst reconcile: demoted local primary/),
+      ...burstLog('nefarious2', /post-burst reconcile: demoted local primary/)];
+    expect(demoted.length, 'then the post-burst reconcile demoted one primary').toBeGreaterThan(0);
+    const after = await sids();
+    const survivorId = after[0];
+    expect(new Set(after).size, `one session id for every device (${after.join(' ')})`).toBe(1);
+    expect([sessH, sessJ], 'one of the two ids').toContain(survivorId);
+    const nicks = [h, h2, j, j2].map(c => lastNick(c).toLowerCase());
+    expect(new Set(nicks).size, `one nick for every device (${nicks.join(' ')})`).toBe(1);
+    const N = nicks[0];
+    expect([X.toLowerCase(), Y.toLowerCase()], "one of the two nicks").toContain(N);
+    const loserNick = N === X.toLowerCase() ? Y : X;
+    expect(await accountSessions(hub, account), 'one session on the hub').toEqual([survivorId]);
+    expect(await accountSessions(leafOper, account), 'one session on the leaf').toEqual([survivorId]);
+    const hubSt = await check(hub, N);
+    const leafSt = await check(leafOper, N);
+    const pNum = hubSt.primary?.numeric ?? '';
+    expect(pNum, 'the survivor').toMatch(NUMERIC);
+    expect(leafSt.primary?.numeric, 'one primary on both servers').toBe(pNum);
+    for (const [st, where] of [[hubSt, 'hub'], [leafSt, 'leaf']] as const) {
+      expect(st.aliases.length, `the ${where} files three devices`).toBe(3);
+      expect(st.aliases.filter(al => al.primaryNumeric !== pNum).map(al => al.numeric),
+        `every device the ${where} files follows the survivor`).toEqual([]);
+    }
+    // The loser's device follows the survivor (T12-2).
+    const survivorOnHub = hubSt.primary?.server === HUB_NAME;
+    const loserDevice = survivorOnHub ? j2 : h2;
+    expect(lastNick(loserDevice).toLowerCase(), "the loser's device carries the survivor's nick").toBe(N);
+    expect((await bouncerInfo(loserDevice))?.sessionId, "the loser's device is in the survivor's session").toBe(survivorId);
+    // NAMES agree on the hub, the leaf and the slot.
+    const views: Record<string, { hub: string[]; leaf: string[]; slot: string[] }> = {};
+    for (const ch of [chA, chB, chC])
+      views[ch] = { hub: await namesOf(observers[0], ch), leaf: await namesOf(observers[1], ch), slot: await namesOf(observers[2], ch) };
+    console.log(`NAMES after the convergence (survivor ${N}, on the ${survivorOnHub ? 'hub' : 'leaf'}): ${JSON.stringify(views)}`);
+    for (const ch of [chA, chB, chC]) {
+      const v = views[ch];
+      if (JSON.stringify(v.hub) !== JSON.stringify(v.leaf) || JSON.stringify(v.hub) !== JSON.stringify(v.slot)) {
+        // Evidence for a mismatch: each fork server's CHECK of the channel.
+        for (const [op, where] of [[hub, 'hub'], [leafOper, 'leaf']] as const) {
+          op.clearRawBuffer();
+          const m0 = op.allParsedLines.length;
+          op.send(`CHECK ${ch}`);
+          await sleep(2500);
+          console.log(`CHECK ${ch} on the ${where}:\n` + op.allParsedLines.slice(m0).map(m => m.raw).join('\n'));
+        }
+      }
+    }
+    // The survivor's own channel and the one both were in: every server
+    // lists the survivor, none the loser's nick.
+    const loserOwn = survivorOnHub ? chB : chA;
+    for (const ch of [survivorOnHub ? chA : chB, chC]) {
+      const v = views[ch];
+      expect(v.leaf, `the leaf's NAMES ${ch} agree with the hub's`).toEqual(v.hub);
+      expect(v.slot, `the slot's NAMES ${ch} agree with the hub's`).toEqual(v.hub);
+      expect(v.hub, `${ch} lists the survivor`).toContain(N);
+      expect(v.hub, `${ch} no longer lists the loser's nick`).not.toContain(loserNick.toLowerCase());
+    }
+    // INTERIM TRIPWIRE, not the target (W3 12c-3: NEEDS_CONTEXT; register
+    // row 371(1)). The loser's own channel (joined while the pair was kept
+    // apart): the survivor's server converts the loser's replica in place
+    // (bounce_alias_create's convert branch) and keeps its membership as a
+    // real one, under the survivor's nick; the loser's server keeps the
+    // demoted client as an alias member only, and the slot had the loser's
+    // Q -- so only the survivor's server lists the survivor there. The
+    // reconcile demote hands no channel to the survivor (only the D.2 swap
+    // does, legacy_done). Flip this to agreement once the target is ruled
+    // (alias-only everywhere, or the survivor takes the channel
+    // everywhere).
+    {
+      const v = views[loserOwn];
+      const survivorView = survivorOnHub ? v.hub : v.leaf;
+      const loserView = survivorOnHub ? v.leaf : v.hub;
+      expect(survivorView, `tripwire: the survivor's server lists the survivor in the loser's own ${loserOwn}`).toContain(N);
+      expect(loserView, `tripwire: the loser's server does not`).not.toContain(N);
+      expect(v.slot, 'tripwire: nor does the slot').not.toContain(N);
+      expect([...v.hub, ...v.leaf, ...v.slot], `no server lists the loser's nick in ${loserOwn}`).not.toContain(loserNick.toLowerCase());
+    }
+    for (const [c, t] of [[h, 'rch'], [h2, 'rch2'], [j, 'rcj'], [j2, 'rcj2']] as const) {
+      c.send(`PING :${t}`);
+      expect((await c.waitForParsedLine(
+        m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === t, 8000).catch(() => null))?.command,
+      `${t} answers`).toBe('PONG');
+    }
+    const home = (c: RawSocketClient): string => (c === h || c === h2 ? HUB_NAME : LEAF_NAME);
+    const survivor = survivorOnHub ? h : j;
+    const members: CountedMember[] = [h, h2, j, j2].map(c => ({ role: c === survivor ? 'live' : 'alias', home: home(c) }));
+    // And the three observers, plain users on the hub, the leaf and the slot.
+    members.push({ role: 'live', home: HUB_NAME }, { role: 'live', home: LEAF_NAME }, { role: 'live', home: SLOT_NAME });
+    const hubWant = expectedCounters(hubZ0, HUB_NAME, members);
+    expect.soft(await settledCounters(hub, hubWant), "the hub's counters").toEqual(hubWant);
+    const leafWant = expectedCounters(leafZ0, LEAF_NAME, members);
+    expect.soft(await settledCounters(leafOper, leafWant), "the leaf's counters").toEqual(leafWant);
+    expect(await recountDrift(hub), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+  }, 360_000);
 });

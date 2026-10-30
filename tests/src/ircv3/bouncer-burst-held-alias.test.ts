@@ -36,6 +36,8 @@ import {
   type CheckBouncerState,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { netemOffAll, loginRace } from '../helpers/netem.js';
+import { IRC_OPER } from '../helpers/x3-client';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -116,6 +118,22 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * copy's devices (session_alias_is_own); the re-file and the re-announce
  * keep their CMocka (bouncer_wire_cmocka known_alias_*,
  * bouncer_converge_cmocka bsx_reannounce_needs_every_fact).
+ *
+ * REVIVED (W3 Task 12c-3, design item 15 / register row 345): the last
+ * case (prevention: the re-announce after a kept-apart session ends),
+ * re-derived with injected link latency (helpers/netem.ts, loginRace):
+ * two logins of the account on the hub and the leaf within one round trip
+ * (1.5 s each way) make the kept-apart pair directly, both live; the hub's
+ * session ends by a KILL of its primary. Its re-announce also reaches the
+ * BX C re-file receiver for the leaf's alias the hub knew but filed
+ * nowhere. The first three stay retired: each needs a copy held with a
+ * live device of its own copy (cases 1 and 2 on the hub; case 3 on the hub
+ * while the leaf's copy holds), and that state is the holder's own, one
+ * event-loop tick long whatever the latency -- a delay does not stop the
+ * holder's own promote (test-writing skill) and the state is never sent
+ * on the wire, so no ordering of lines between the servers builds it.
+ * Re-file receiver coverage now also comes, prod-shape and without netem,
+ * from 12c-1's D.2 swap test (bouncer-split-merge-legacy-swap).
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 /** The hub's hold while the plan's case runs: long enough for the relink
@@ -243,14 +261,37 @@ function userLogLines(container: 'nefarious' | 'nefarious2', parts: string[]): s
   return out.split('\n').filter(l => parts.every(p => l.includes(p)));
 }
 
+/** An oper on the hub that may write account metadata (draft/metadata-2). */
+async function metadataOper(): Promise<RawSocketClient> {
+  const op = await createRawSocketClient();
+  await op.capLs();
+  await op.capReq(['draft/metadata-2']);
+  op.capEnd();
+  op.register(uniqueNick('bmo'));
+  await op.waitForNumeric('001', 10_000);
+  await sleep(500);
+  op.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+  await op.waitForNumeric('381', 5000);
+  return op;
+}
+
+/** `account`'s hold preference, written as an oper (relayed to every server). */
+async function holdPref(op: RawSocketClient, account: string, on: boolean): Promise<void> {
+  op.send(`METADATA *${account} SET draft/persistence/hold private :${on ? 1 : 0}`);
+  const r = await op.waitForParsedLine(m => m.command === '761' || m.command === 'FAIL', 8000);
+  expect(r.command, `setup: ${account}'s hold preference is ${on ? 'on' : 'off'} (${r.raw})`).toBe('761');
+  await sleep(500);
+}
+
 /** Rename `c` to `nick` and wait for its echo. */
 async function renick(c: RawSocketClient, nick: string): Promise<void> {
   c.send(`NICK ${nick}`);
   await c.waitForLine(new RegExp(` NICK :?${reEscape(nick)}`, 'i'), 8000);
 }
 
-// RETIRED: see the end of the header above (W3 Task 10).
-describe.skip('bouncer: the link burst announces a held session\'s live aliases', () => {
+// Cases 1-3 RETIRED (W3 Task 10), case 4 REVIVED (W3 Task 12c-3): see the
+// end of the header above.
+describe('bouncer: the link burst announces a held session\'s live aliases', () => {
   const clients: RawSocketClient[] = [];
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
@@ -262,6 +303,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   let hub2Stopped = false;
 
   beforeAll(() => {
+    netemOffAll();
     try {
       const running = execFileSync('docker', ['inspect', '-f', '{{.State.Running}}', HUB2_CONTAINER],
         { encoding: 'utf8' }).trim();
@@ -275,6 +317,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   }, 60_000);
 
   afterAll(() => {
+    netemOffAll();
     if (!hub2Stopped) return;
     try {
       execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
@@ -284,6 +327,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   }, 60_000);
 
   afterEach(async () => {
+    netemOffAll();
     for (const c of bouncers) {
       try { await bouncerDisableHold(c); } catch { /* gone */ }
     }
@@ -387,7 +431,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   // live through a relink and until the hold runs out. P1's dropped socket
   // now hands the session to A2 at once: the relink finds A2 a live
   // primary, and no device is left for a hold-expiry promote to take.
-  it("the burst announces a held session's live alias: its lines reach the leaf, and its promote at the hold's end is not KILLed there", async (ctx) => {
+  it.skip("the burst announces a held session's live alias: its lines reach the leaf, and its promote at the hold's end is not KILLed there", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('ba');
     const X2 = uniqueNick('bb');
@@ -520,7 +564,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   // relink meets two live copies of one id under two nicks, the case
   // bouncer-squit-promote-by-location covers ("an alias promoted at a
   // split takes another nick, then meets its old primary").
-  it('a known alias is re-filed under the primary its session now follows, and its replica takes that nick', async (ctx) => {
+  it.skip('a known alias is re-filed under the primary its session now follows, and its replica takes that nick', async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bd');
     const Y = uniqueNick('be');
@@ -629,7 +673,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
   // other copy held with that device live, which nothing produces. (The
   // precondition assertion asked for here, that the leaf learned C before
   // its expiry, goes with the case.)
-  it("a copy held on the leaf whose only live device is the hub's ends at its hold's end: that device is never moved under the leaf's nick", async (ctx) => {
+  it.skip("a copy held on the leaf whose only live device is the hub's ends at its hold's end: that device is never moved under the leaf's nick", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bn');
     const Y = uniqueNick('bo');
@@ -772,17 +816,13 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the promote").toEqual(NO_DRIFT);
   }, 480_000);
 
-  // RETIRED (W3 Task 10): needs a pair of sessions kept apart at a link
-  // burst, which only a held copy with a live device produced (the hub's
-  // P1 dropped with A2 live). Now P1's drop hands the session to A2, and at
-  // the relink the two live sessions converge on one id. Two sessions are
-  // still kept apart when both are made outside a burst within one round
-  // trip (accepted, user 2026-10-27): reachable in prod, and re-derivable
-  // with injected link latency (netem), which W3 Task 12 owns -- without
-  // it the bed cannot time the two logins. One made
-  // outside a burst while the other was live (a +b login) is kept apart
-  // only by the server that had the other first, and the peer it then
-  // re-announces to already mirrors its session: nothing new is filed.
+  // REVIVED (W3 Task 12c-3). Retired in W3 Task 10: its pair of sessions
+  // kept apart at a link burst came only from a held copy with a live
+  // device (the hub's P1 dropped with A2 live), which P1's drop no longer
+  // leaves. Two sessions are still kept apart when both are made outside a
+  // burst within one round trip (accepted, user 2026-10-27): reachable in
+  // prod, and built here with injected link latency (loginRace, 1.5 s each
+  // way). The hub's session ends by a KILL of its primary.
   it("the re-announce after a kept-apart session ends carries the session's aliases: the peer files them under the primary's nick", async (ctx) => {
     const { account, password } = await prodGraph(ctx);
     const X = uniqueNick('bh');
@@ -796,49 +836,29 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
     hub2WasLinked = await dropHub2(hubOper);
     const leafOper = (await createLeafOperClient(leafHost, leafPort)) as unknown as RawSocketClient;
     clients.push(leafOper);
+    const mo = await metadataOper();
+    clients.push(mo);
+    await holdPref(mo, account, true);
 
-    // The kept-apart pair: the hub's session held with A2 live, the
-    // leaf's made during a split and live with P3 (Y).
-    const r1 = await createSaslBouncerClient(account, password, { nick: X });
-    const p1 = r1.client;
-    bouncers.push(p1);
-    expect(await bouncerEnableHold(p1)).toBe(true);
-    ghosts.push({ on: 'hub', nick: X });
-    await sleep(1500);
-    const r2 = await createSaslBouncerClient(account, password, { nick: uniqueNick('bk') });
-    const a2 = r2.client;
-    bouncers.push(a2);
-    expect(await liveCount(p1, 2), "A2 attached to P1's session (live=2)").toBe(2);
-    const sessHub = (await bouncerInfo(a2))?.sessionId ?? '';
-    disconnectAbruptly(p1);
-    bouncers.splice(bouncers.indexOf(p1), 1);
-    let state = '';
-    for (let i = 0; i < 10 && state !== 'holding'; i++) {
-      await sleep(500);
-      state = (await bouncerInfo(a2))?.state ?? '';
-    }
-    expect(state, 'the hub session holds with A2 live').toBe('holding');
-
-    let sessLeaf = '';
-    let p3!: RawSocketClient;
-    let p3Num = '';
-    await acrossASplit(hubOper, LEAF_NAME, async () => {
-      const r3 = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: Y });
-      p3 = r3.client;
-      bouncers.push(p3);
-      expect(r3.nick, 'P3 registered as Y on the leaf').toBe(Y);
-      expect(await bouncerEnableHold(p3)).toBe(true);
-      sessLeaf = (await bouncerInfo(p3))?.sessionId ?? '';
-      expect(sessLeaf, 'the leaf made a session of its own').not.toBe(sessHub);
-      p3Num = (await check(leafOper, Y)).primary?.numeric ?? '';
-      expect(p3Num, "P3 is the leaf session's primary").toMatch(NUMERIC);
-      p3.send(`JOIN ${chan}`);
-      await p3.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
-      if (hub2WasLinked) await dropHub2(hubOper);
-    });
-    await sleep(5000);
-    expect((await bouncerInfo(a2))?.sessionId, 'kept apart: the hub keeps its id').toBe(sessHub);
-    expect((await bouncerInfo(p3))?.sessionId, 'kept apart: the leaf keeps its id').toBe(sessLeaf);
+    // The kept-apart pair: P1 (X) on the hub and P3 (Y) on the leaf log in
+    // within one round trip; each makes a session of its own.
+    const race = await loginRace(account, password, X, Y);
+    const p1 = race.hub;
+    const p3 = race.leaf;
+    bouncers.push(p1, p3);
+    const sessHub = (await bouncerInfo(p1))?.sessionId ?? '';
+    const sessLeaf = (await bouncerInfo(p3))?.sessionId ?? '';
+    expect(sessHub, 'setup: the hub login made a session').not.toBe('');
+    expect(sessLeaf, 'setup: the leaf login made a session of its own (else the race was lost)').not.toBe('');
+    expect(sessLeaf, 'setup: two sessions').not.toBe(sessHub);
+    expect(userLogLines('nefarious', [`new session ${sessLeaf} of ${account} stays apart from ours ${sessHub}`]).length,
+      "the hub keeps the leaf's session apart").toBeGreaterThan(0);
+    expect(userLogLines('nefarious2', [`new session ${sessHub} of ${account} stays apart from ours ${sessLeaf}`]).length,
+      "the leaf keeps the hub's session apart").toBeGreaterThan(0);
+    const p3Num = (await check(leafOper, Y)).primary?.numeric ?? '';
+    expect(p3Num, "P3 is the leaf session's primary").toMatch(NUMERIC);
+    p3.send(`JOIN ${chan}`);
+    await p3.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
 
     // L2 attaches on the leaf as P3's alias: the hub learns it (BX C) but
     // files it nowhere -- the leaf's id is kept apart there. P3 then takes
@@ -849,27 +869,28 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
     expect(await liveCount(p3, 2), "L2 attached to the leaf's session (live=2)").toBe(2);
     const l2Num = (await check(leafOper, Y)).aliases.find(al => al.server === LEAF_NAME)?.numeric ?? '';
     expect(l2Num, "L2 is the leaf session's alias").toMatch(NUMERIC);
+    expect((await check(hubOper, X)).aliases.map(al => al.numeric), "the hub files L2 nowhere in its own").not.toContain(l2Num);
     await sleep(1500);
     await renick(p3, Y2);
     await sleep(1500);
 
-    // The hub's session ends (a KILL of its held ghost ends it, A2 too).
+    // The hub's session ends (a KILL of its primary).
     expect(await linkPresent(hubOper, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
     const sinceIso = new Date().toISOString();
-    const mA2 = a2.allParsedLines.length;
+    const mP1 = p1.allParsedLines.length;
     hubOper.send(`KILL ${X} :burst-held-alias: end the hub's session`);
     let gone: string[] = [];
     for (let i = 0; i < 16 && gone.length === 0; i++) {
       await sleep(500);
-      gone = closedOrKilled(a2, mA2);
+      gone = closedOrKilled(p1, mP1);
     }
-    expect(gone.length, "the hub's session ended, A2 with it").toBeGreaterThan(0);
-    bouncers.splice(bouncers.indexOf(a2), 1);
+    expect(gone.length, "the hub's session ended, P1 with it").toBeGreaterThan(0);
+    bouncers.splice(bouncers.indexOf(p1), 1);
     await sleep(2000);
 
     // The leaf announced its session to the hub again, L2 with it.
     const hubWire = parsedServerLines('nefarious', sinceIso);
-    expect.soft(bxcOf(hubWire, l2Num).map(bxcPrimary), "the re-announce told the hub of L2, P3's alias")
+    expect(bxcOf(hubWire, l2Num).map(bxcPrimary), "the re-announce told the hub of L2, P3's alias")
       .toContain(p3Num);
 
     // The hub's new record of the leaf's session lists L2, under Y2.
@@ -902,7 +923,7 @@ describe.skip('bouncer: the link burst announces a held session\'s live aliases'
     for (const [cl, t] of [[p3, 'bhp3'], [l2, 'bhl2'], [pf, 'bhpf']] as const) {
       expect(await answers(cl, t), `${t} answers`).toBe(true);
     }
-    expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
-    expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
   }, 300_000);
 });

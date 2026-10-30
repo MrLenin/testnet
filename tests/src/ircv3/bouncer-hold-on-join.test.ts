@@ -44,6 +44,7 @@ import { authenticateSaslPlain, authenticateSaslOAuthBearer } from '../helpers/s
 import { ensureWebhookListener, withoutWebhookListener } from '../helpers/keycloak-listener';
 import { createRawSocketClient } from '../helpers/ircv3-client';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { netemOn, netemOffAll } from '../helpers/netem.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -229,10 +230,11 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
 
   // The Keycloak cases switch the realm's webhook listener off for a
   // DELETE and a POST: a run that died inside that window is healed here.
-  beforeAll(async () => { await ensureWebhookListener(); }, 60_000);
-  afterAll(async () => { await ensureWebhookListener(); }, 60_000);
+  beforeAll(async () => { netemOffAll(); await ensureWebhookListener(); }, 60_000);
+  afterAll(async () => { netemOffAll(); await ensureWebhookListener(); }, 60_000);
 
   afterEach(async () => {
+    netemOffAll();
     for (const f of features) {
       try {
         const { host, port } = f.where === 'hub' ? PRIMARY_SERVER : leafAddress();
@@ -1553,5 +1555,90 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
         }
       }
     }
+  }, 240_000);
+
+  /**
+   * W3 12c design test 9: a late BS X does not end the joiner. J, on the
+   * leaf, leaves a session of its own and joins the account's session at
+   * once; the BS X ending J's old session (its old session id) is delayed
+   * on the leaf's link (netem, 1.5 s), so the hub handles it -- and the
+   * re-announce it sets off toward the leaf, as the end of a session kept
+   * apart from the hub's -- after J's join was made. J stays connected and
+   * a member of the account's session on both servers.
+   *
+   * How J gets a session of its own beside the account's mirrored one: on
+   * the prod graph only the oper's BOUNCER TOKEN makes one (a +b or a login
+   * of a client in no session joins the mirrored session since U3, and
+   * every member end gives the ex-member an id of its own, so a client in
+   * no session never carries an id another server's session has).
+   */
+  it("design test 9: a joiner leaves its own session and joins the account's at once; the BS X of its old session reaches the hub after the join, and the joiner stays a member", async (ctx) => {
+    const { account, password } = await prodGraph(ctx);
+    const { hubOp, leafOp } = await opers();
+    const X = uniqueNick('tx');
+    const J0 = uniqueNick('tj');
+    const hubZ0 = await stableCounters(hubOp);
+    const leafZ0 = await stableCounters(leafOp);
+
+    await holdOff(account, password);
+    const j = await plainLogin(account, password, 'leaf', J0);
+    const p = await plainLogin(account, password, 'hub', X);
+    expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
+    const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    expect(sess, "P's session").not.toBe('');
+    const pNum = await numericOf(hubOp, X);
+    const jNum = await numericOf(leafOp, J0);
+    await sleep(1500);
+
+    // J's own session beside it (oper BOUNCER TOKEN), which the hub keeps
+    // apart from P's.
+    j.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+    await j.waitForNumeric('381', 8000);
+    expect(await reply(j, 'BOUNCER TOKEN', r => / NOTE BOUNCER SESSION_CREATED | FAIL BOUNCER /.test(r)),
+      "setup: J's own session").toMatch(/SESSION_CREATED/);
+    j.send(`MODE ${J0} -o`);
+    await sleep(1500);
+    const jSess = (await bouncerInfo(j))?.sessionId ?? '';
+    expect(jSess, "setup: J's session is its own").not.toBe('');
+    expect(jSess, "setup: J's session is not P's").not.toBe(sess);
+    expect(await accountRows(leafOp, account), 'setup: the leaf has both').toHaveLength(2);
+    expect(await accountRows(hubOp, account), "setup: the hub keeps J's apart").toHaveLength(1);
+
+    // The leaf's lines to the hub take 1.5 s. J ends its own session and
+    // turns +b at once: the join is made on the leaf before the hub reads
+    // the BS X of J's old session.
+    const since = new Date().toISOString();
+    const mJ = j.allParsedLines.length;
+    netemOn(1500, 'nefarious2', 'nefarious');
+    try {
+      expect(await reply(j, 'BOUNCER SET HOLD off', r => / (NOTE|FAIL) BOUNCER /.test(r)),
+        "J's own session ends").toMatch(/NOTE BOUNCER/);
+      j.send(`MODE ${J0} +b`);
+      expect(await seen(j, mJ, raw => / NOTE BOUNCER ALIAS_ATTACHED /.test(raw)), "J joins P's session on the leaf").toBe(true);
+      expect(parsedServerLines('nefarious', since).filter(l => l.includes(` BS X ${account} ${jSess}`)),
+        'the hub has not read the BS X of J\'s old session yet: the join came first').toEqual([]);
+      await sleep(5000);
+    } finally {
+      netemOffAll();
+    }
+    await sleep(2000);
+    expect(parsedServerLines('nefarious', since).filter(l => l.includes(` BS X ${account} ${jSess}`)).length,
+      "the hub read the BS X of J's old session").toBeGreaterThan(0);
+
+    // J stays connected and a member, on both servers.
+    expect(closedOrKilled(j, mJ), 'J stays connected').toEqual([]);
+    expect(lastNick(j).toLowerCase(), "J carries P's nick").toBe(X.toLowerCase());
+    expect((await bouncerInfo(j))?.sessionId, "J is in P's session").toBe(sess);
+    expect((await check(leafOp, X))?.aliases.find(a => a.numeric === jNum)?.primaryNumeric,
+      "the leaf files J as P's alias").toBe(pNum);
+    expect((await check(hubOp, X))?.aliases.find(a => a.numeric === jNum)?.primaryNumeric,
+      "the hub files J as P's alias").toBe(pNum);
+    expect(await accountRows(hubOp, account), 'one session on the hub').toHaveLength(1);
+    expect(await accountRows(leafOp, account), 'one session on the leaf').toHaveLength(1);
+    j.send('PING :t9-j');
+    expect((await j.waitForParsedLine(m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === 't9-j', 8000)
+      .catch(() => null))?.command, 'J answers').toBe('PONG');
+    await countersMatch(hubOp, leafOp, hubZ0, leafZ0,
+      [{ role: 'live', home: HUB_NAME }, { role: 'alias', home: LEAF_NAME }], 'after the late BS X');
   }, 240_000);
 });
