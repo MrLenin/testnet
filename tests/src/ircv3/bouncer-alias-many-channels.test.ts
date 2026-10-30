@@ -171,16 +171,49 @@ describe('bouncer: a device of a primary in many channels', () => {
     await restoreLinks([LEAF_NAME, SLOT_NAME]);
   }, 180_000);
 
-  /** How many alias rows of `nick` ("~nick") CHECK of each channel in `chans` lists on `op`'s server. */
+  /**
+   * The lines of the first complete CHECK reply for channel `ch` in `lines`:
+   * from its "Information for channel <ch>" (286) to the end of that check
+   * (291), or null while no such reply has come in whole. A reply is told
+   * by its channel, so a late reply to an earlier CHECK (another channel)
+   * is never read as this one's, and a second reply to this channel (a
+   * CHECK asked again) is never added to the first.
+   */
+  function checkReply(lines: string[], ch: string): string[] | null {
+    const head = new RegExp(` 286 \\S+ :Information for channel ${reEscape(ch)}\\s*$`, 'i');
+    const start = lines.findIndex(l => head.test(l));
+    if (start < 0) return null;
+    const end = lines.findIndex((l, i) => i > start && / 291 /.test(l));
+    return end < 0 ? null : lines.slice(start, end + 1);
+  }
+
+  /**
+   * How many alias rows of `nick` ("~nick") CHECK of each channel in
+   * `chans` lists on `op`'s server. A CHECK the server has not answered in
+   * 15 s (a main-loop stall: the chathistory retention purge stalls the hub
+   * ~20 s) is asked again, up to three times; one never answered fails the
+   * case with "CHECK ... unanswered" rather than reading as 0 rows, which
+   * looked like a filing gap (W3 Task 12c-4 round, +Z case).
+   */
   async function aliasRowCounts(op: RawSocketClient, chans: string[], nick: string): Promise<number[]> {
     const counts: number[] = [];
     const row = new RegExp(` 287 \\S+ :.*~${reEscape(nick)} `, 'i');
+    const TRIES = 3;
+    const WAIT = 15_000;
     for (const ch of chans) {
       op.clearRawBuffer();
       const m0 = op.allLines.length;
-      op.send(`CHECK ${ch}`);
-      await op.waitForLine(/Total users::/, 8000).catch(() => '');
-      counts.push(op.allLines.slice(m0).filter(l => row.test(l)).length);
+      let reply: string[] | null = null;
+      for (let attempt = 1; attempt <= TRIES && !reply; attempt++) {
+        op.send(`CHECK ${ch}`);
+        const deadline = Date.now() + WAIT;
+        while (!(reply = checkReply(op.allLines.slice(m0), ch)) && Date.now() < deadline) await sleep(200);
+      }
+      if (!reply) {
+        throw new Error(`CHECK ${ch} unanswered: no complete reply in ${TRIES} tries of ${WAIT / 1000} s each `
+          + `(a main-loop stall on that server?); not read as 0 rows of ~${nick}`);
+      }
+      counts.push(reply.filter(l => row.test(l)).length);
     }
     op.clearRawBuffer();
     return counts;
