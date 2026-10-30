@@ -76,6 +76,12 @@ export async function saslHeldAtCap(
  * released together. The delay is cleared before this returns, after the
  * crossing lines have landed. Throws (a missed setup) when a login is not
  * welcomed.
+ *
+ * `leafAfterMs` waits that long between the two connections (both are
+ * still released together). A client's nick timestamp is its connect
+ * time, in seconds: 1100 or more makes the hub's login strictly older,
+ * so a same-nick meeting of the two keeps the hub's primary and the leaf
+ * swaps (the verdict's tie-break is the lower numeric, the leaf's).
  */
 export async function loginRace(
   account: string,
@@ -83,8 +89,10 @@ export async function loginRace(
   hubNick: string,
   leafNick: string,
   ms = 1500,
+  leafAfterMs = 0,
 ): Promise<{ hub: RawSocketClient; leaf: RawSocketClient }> {
   const hub = await saslHeldAtCap(PRIMARY_SERVER, account, password, hubNick);
+  if (leafAfterMs > 0) await sleep(leafAfterMs);
   const leaf = await saslHeldAtCap(SECONDARY_SERVER, account, password, leafNick);
   hubLeafDelay(ms);
   try {
