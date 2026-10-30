@@ -404,8 +404,10 @@ export async function restoreP10MessageTags(
       try {
         last = await getP10MessageTags(server);
         if (/: TRUE$/.test(last)) break;
-        last = await setP10MessageTags(server, 'TRUE');
+        // Noted before the set: a set whose read-back times out, then a
+        // retry that reads TRUE, still had to set it (W3 12c-4 fix 1, M2).
         if (!changed.includes(server.name)) changed.push(server.name);
+        last = await setP10MessageTags(server, 'TRUE');
         if (/: TRUE$/.test(last)) break;
       } catch (err) {
         last = `no answer (${(err as Error).message})`;

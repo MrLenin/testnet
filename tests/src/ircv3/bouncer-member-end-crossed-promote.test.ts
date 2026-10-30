@@ -466,13 +466,47 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     }
   }
 
+  /** The hub returned the end exactly once, toward the device its
+   * promote handed the session to, and the leaf returned nothing (the
+   * return is bounded: W3 12c-4 fix 1, M1). */
+  async function returnedOnce(sess: string, name: string): Promise<void> {
+    const parts = [`session ${sess} (${name})`, 'its holder now; returned to it'];
+    expect((await waitUserLog(HUB_CONTAINER, [LEAF_NAME, ...parts])).length,
+      'the hub returned the end to the device its promote handed the session to').toBeGreaterThan(0);
+    await sleep(1500);
+    expect(userLog(HUB_CONTAINER, [LEAF_NAME, ...parts]).length, 'the hub returned it once').toBe(1);
+    expect(userLog(LEAF_CONTAINER, parts), 'the leaf returned nothing').toEqual([]);
+  }
+
+  /** The leaf dropped the returned end: its record keeps the old face for
+   * the crossed promote (HOLD_OLD), whose primary is back toward the hub. */
+  async function leafDroppedReturn(sess: string, name: string): Promise<void> {
+    expect((await waitUserLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, DROPPED])).length,
+      'the leaf dropped the returned end (its kept old face)').toBeGreaterThan(0);
+  }
+
+  /** Trigger (b)'s crossing (a session move): the hub exits its held ghost
+   * by BX X right after the BX P, so the leaf's kept old face goes with it
+   * and the leaf's copy is left with no primary. The returned end then ends
+   * that copy there ("it ends here": nobody holds it) instead of being
+   * dropped -- a second end of the same session, whose effects (the
+   * hold preference 0, the BS X) are the hub's own (W3 12c-4 fix 1,
+   * finding). Never returned again. */
+  async function leafEndedItsPrimarylessCopy(sess: string, name: string): Promise<void> {
+    expect((await waitUserLog(LEAF_CONTAINER, [`session ${sess}`, 'which already left here'])).length,
+      'the leaf kept the old face when the BX P named the departed login').toBeGreaterThan(0);
+    expect((await waitUserLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, 'it ends here'])).length,
+      'the leaf ended its copy, left with no primary by the ghost\'s BX X').toBeGreaterThan(0);
+    expect(userLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, DROPPED]),
+      'the leaf did not also drop it').toEqual([]);
+  }
+
   /** The hub did not drop the end and returned it to the leaf, which ended the session. */
   async function returnedAndEnded(sess: string, kind: Kind | 'R'): Promise<void> {
     const name = KIND_NAME[kind];
     expect(userLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (${name})`, DROPPED]),
       'the hub did not drop the end').toEqual([]);
-    expect((await waitUserLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (${name})`, 'returned to it'])).length,
-      'the hub returned the end to the device its promote handed the session to').toBeGreaterThan(0);
+    await returnedOnce(sess, name);
     expect((await waitUserLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, 'it ends here'])).length,
       'the leaf, the holder now, ended the session').toBeGreaterThan(0);
   }
@@ -770,7 +804,14 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     expect(userLog(HUB_CONTAINER, [`session ${sess}`, 'takes over']), 'the hub did not hand the session to E').toEqual([]);
     expect((await waitUserLog(HUB_CONTAINER, [`session ${sess}`, 'the end it asked for (reset), returned to it, ends the session'])).length,
       'the hub ended the session by the noted reset').toBeGreaterThan(0);
-    expect(await errorLine(e, mE, 6000), 'E, the surviving device, exits with the session').toMatch(/Bouncer session (reset|ended)/);
+    await returnedOnce(sess, 'reset');
+    await leafDroppedReturn(sess, 'reset');
+    // INTERIM TRIPWIRE (W3 12c-4 fix 1, M4; register row "A KILL-class
+    // end's devices on another server get the generic end text"): E is
+    // exited by the hub's BX X, which carries no reason, so its own server
+    // closes it with the generic text. Flip to the reset's reason if a
+    // reason ever goes on the wire.
+    expect(await errorLine(e, mE, 6000), 'E, the surviving device, exits with the session (INTERIM: the generic text)').toMatch(/Bouncer session ended/);
     expect(await nickGone(hubOp, X), 'X is gone from the hub').toBe(true);
     expect(await nickGone(leafOp, X), 'X is gone from the leaf').toBe(true);
     expect(await nickGone(slotOp, X), 'X is gone from the slot').toBe(true);
@@ -814,8 +855,8 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     // with a generic end, and the preference stayed on).
     expect(await nickGone(hubOp, X), 'X is gone from the hub').toBe(true);
     await holdOffBoth(account, password);
-    expect((await waitUserLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (hold off)`, 'returned to it'])).length,
-      'the hub returned the end').toBeGreaterThan(0);
+    await returnedOnce(sess, 'hold off');
+    await leafEndedItsPrimarylessCopy(sess, 'hold off');
     expect((await waitUserLog(HUB_CONTAINER, [`session ${sess}`, 'the end it asked for (hold off), returned to it, ends the session'])).length,
       'the hub ended the session by the noted end').toBeGreaterThan(0);
     expect(await nickGone(leafOp, X), 'X is gone from the leaf').toBe(true);
@@ -863,8 +904,8 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
       ls => ls.some(l => / Q :(K-lined|Bouncer session ended)$/.test(l)), 10_000);
     expect(slotLines.filter(l => / Q :(K-lined|Bouncer session ended)$/.test(l)),
       "the slot heard the stale face's QUIT with the ban's reason").toEqual([expect.stringMatching(/ Q :K-lined$/)]);
-    expect((await waitUserLog(HUB_CONTAINER, [LEAF_NAME, `session ${sess} (reset)`, 'returned to it'])).length,
-      'the hub returned the ban').toBeGreaterThan(0);
+    await returnedOnce(sess, 'reset');
+    await leafEndedItsPrimarylessCopy(sess, 'reset');
     expect((await waitUserLog(HUB_CONTAINER, [`session ${sess}`, 'the end it asked for (reset), returned to it, ends the session'])).length,
       'the hub ended the session by the noted ban').toBeGreaterThan(0);
     expect(await nickGone(hubOp, X), 'X is gone from the hub').toBe(true);
