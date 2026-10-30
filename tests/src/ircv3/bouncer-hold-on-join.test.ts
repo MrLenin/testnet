@@ -1570,7 +1570,10 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
    * the prod graph only the oper's BOUNCER TOKEN makes one (a +b or a login
    * of a client in no session joins the mirrored session since U3, and
    * every member end gives the ex-member an id of its own, so a client in
-   * no session never carries an id another server's session has).
+   * no session never carries an id another server's session has).  So on
+   * F1+F2 a BS X for a joiner's old id after the join needs the oper's
+   * BOUNCER TOKEN; links deliver in order otherwise (reading confirmed by
+   * the controller, W3 12c-3 NEEDS_CONTEXT round 1; register row 423).
    */
   it("design test 9: a joiner leaves its own session and joins the account's at once; the BS X of its old session reaches the hub after the join, and the joiner stays a member", async (ctx) => {
     const { account, password } = await prodGraph(ctx);

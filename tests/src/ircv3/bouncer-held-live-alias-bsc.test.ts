@@ -14,6 +14,7 @@ import {
   parsedServerLines,
   type Counters,
   type CountedMember,
+  type IRCMessage,
   getTestAccount,
   releaseTestAccount,
   uniqueNick,
@@ -773,11 +774,11 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
    * primary; T12-2 re-points the loser's devices): the loser's device
    * follows the survivor. NAMES agree on
    * the hub, the leaf and the slot for the survivor's own channel and the
-   * one both were in. The loser's own channel does not agree (W3 12c-3:
-   * NEEDS_CONTEXT, register row 371(1)): an interim tripwire pins today's
-   * state until the target is ruled.
+   * one both were in; the session is in no channel only the loser joined
+   * (ruling W3-T12c-3-a: L heard the loser's face QUIT), and the loser's
+   * socket and device are told they left it.
    */
-  it("design test 8: two logins on the hub and the leaf within one round trip stay apart; the slot's end of burst changes nothing; the next hub-leaf burst converges them: one id, one primary, the loser's device follows, NAMES agree (but the loser's own channel: tripwire)", async (ctx) => {
+  it("design test 8: two logins on the hub and the leaf within one round trip stay apart; the slot's end of burst changes nothing; the next hub-leaf burst converges them: one id, one primary, the loser's device follows, NAMES agree everywhere, the loser's own channel left", async (ctx) => {
     if (!(await isSecondaryServerAvailable()) || !(await slotUp())) {
       console.warn('SKIPPED: needs the leaf and the slot');
       ctx.skip();
@@ -873,6 +874,8 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     // The next hub-leaf burst converges the pair: the cross-sessid rename
     // (one id), then the post-burst reconcile demote (one primary).
     const sinceBurst = new Date().toISOString();
+    const bMarks = new Map<RawSocketClient, number>();
+    for (const c of [h, h2, j, j2, ...observers]) bMarks.set(c, c.allParsedLines.length);
     await acrossASplit(hub, LEAF_NAME, async () => {});
     await sleep(6000);
     const burstLog = (ctr: 'nefarious' | 'nefarious2', re: RegExp): string[] => {
@@ -939,25 +942,49 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
       expect(v.hub, `${ch} lists the survivor`).toContain(N);
       expect(v.hub, `${ch} no longer lists the loser's nick`).not.toContain(loserNick.toLowerCase());
     }
-    // INTERIM TRIPWIRE, not the target (W3 12c-3: NEEDS_CONTEXT; register
-    // row 371(1)). The loser's own channel (joined while the pair was kept
-    // apart): the survivor's server converts the loser's replica in place
-    // (bounce_alias_create's convert branch) and keeps its membership as a
-    // real one, under the survivor's nick; the loser's server keeps the
-    // demoted client as an alias member only, and the slot had the loser's
-    // Q -- so only the survivor's server lists the survivor there. The
-    // reconcile demote hands no channel to the survivor (only the D.2 swap
-    // does, legacy_done). Flip this to agreement once the target is ruled
-    // (alias-only everywhere, or the survivor takes the channel
-    // everywhere).
+    // The loser's own channel (joined while the pair was kept apart): the
+    // session is not in it (ruling W3-T12c-3-a: every server agrees with
+    // L, which heard the loser's face QUIT). No session user on any
+    // server; the loser's socket and its device are told they left it
+    // (PART, as U1's joiner is); every server's members of it saw the
+    // loser's face leave once, with L's text. Before the fix the survivor's
+    // server kept the converted face there as a real member, under the
+    // survivor's nick (register row 371(1)).
     {
       const v = views[loserOwn];
-      const survivorView = survivorOnHub ? v.hub : v.leaf;
-      const loserView = survivorOnHub ? v.leaf : v.hub;
-      expect(survivorView, `tripwire: the survivor's server lists the survivor in the loser's own ${loserOwn}`).toContain(N);
-      expect(loserView, `tripwire: the loser's server does not`).not.toContain(N);
-      expect(v.slot, 'tripwire: nor does the slot').not.toContain(N);
+      const loser = survivorOnHub ? j : h;
+      const partsOf = (c: RawSocketClient): string[] => c.allParsedLines.slice(bMarks.get(c) ?? 0)
+        .filter(m => m.command === 'PART' && (m.params[0] ?? '').toLowerCase() === loserOwn.toLowerCase()).map(m => m.raw);
+      // What an observer saw of the loser's face since the relink: the
+      // split's QUIT and the netjoin's JOIN came first where the loser is
+      // remote (the hub's and the slot's view when the leaf loses), so
+      // count from the face's last JOIN into the channel, if any.
+      const leavesSeen = (o: RawSocketClient): string[] => {
+        const lines = o.allParsedLines.slice(bMarks.get(o) ?? 0);
+        const isLoser = (m: IRCMessage): boolean =>
+          (m.source?.nick ?? '').toLowerCase() === loserNick.toLowerCase();
+        let from = 0;
+        lines.forEach((m, i) => {
+          if (m.command === 'JOIN' && isLoser(m)
+              && (m.params[0] ?? '').toLowerCase() === loserOwn.toLowerCase()) from = i + 1;
+        });
+        return lines.slice(from).filter(m => isLoser(m) && (m.command === 'QUIT'
+          || (m.command === 'PART' && (m.params[0] ?? '').toLowerCase() === loserOwn.toLowerCase()))).map(m => m.raw);
+      };
+      const seen = observers.map(leavesSeen);
+      console.log(`the loser's face leaving, as each observer saw it (hub, leaf, slot): ${JSON.stringify(seen)}; `
+        + `the loser's PARTs: ${JSON.stringify(partsOf(loser))}, its device's: ${JSON.stringify(partsOf(loserDevice))}`);
+      expect(v.leaf, `the leaf's NAMES ${loserOwn} agree with the hub's`).toEqual(v.hub);
+      expect(v.slot, `the slot's NAMES ${loserOwn} agree with the hub's`).toEqual(v.hub);
+      expect([...v.hub, ...v.leaf, ...v.slot], `no server lists the survivor in the loser's own ${loserOwn}`).not.toContain(N);
       expect([...v.hub, ...v.leaf, ...v.slot], `no server lists the loser's nick in ${loserOwn}`).not.toContain(loserNick.toLowerCase());
+      expect(partsOf(loser), `the loser's socket is told it left ${loserOwn}`).toHaveLength(1);
+      expect(partsOf(loserDevice), `so is the loser's device`).toHaveLength(1);
+      for (const [i, where] of [[0, 'hub'], [1, 'leaf'], [2, 'slot']] as const)
+        expect(seen[i], `the ${where}'s member of ${loserOwn} saw the loser's face leave once`).toHaveLength(1);
+      const text = (raw: string): string => raw.replace(/^(@\S+ )?:\S+ QUIT :?/, '');
+      expect(text(seen[0][0] ?? ''), "the hub's members were told L's QUIT text").toBe(text(seen[2][0] ?? '-'));
+      expect(text(seen[1][0] ?? ''), "the leaf's members were told L's QUIT text").toBe(text(seen[2][0] ?? '-'));
     }
     for (const [c, t] of [[h, 'rch'], [h2, 'rch2'], [j, 'rcj'], [j2, 'rcj2']] as const) {
       c.send(`PING :${t}`);
