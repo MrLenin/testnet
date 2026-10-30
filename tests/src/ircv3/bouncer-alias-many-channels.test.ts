@@ -19,6 +19,7 @@ import {
   linkPresent,
   acrossASplit,
   runCheck,
+  disconnectAbruptly,
   recountDrift,
   NO_DRIFT,
 } from '../helpers/index.js';
@@ -308,6 +309,17 @@ describe('bouncer: a device of a primary in many channels', () => {
     return ra.client;
   }
 
+  /** NAMES `chan` as `c` sees it: the member nicks (status prefixes stripped), lower case. */
+  async function names(c: RawSocketClient, chan: string): Promise<string[]> {
+    c.clearRawBuffer();
+    const mark = c.allParsedLines.length;
+    c.send(`NAMES ${chan}`);
+    await c.waitForParsedLine(m => m.command === '366', 15_000);
+    return c.allParsedLines.slice(mark).filter(m => m.command === '353')
+      .flatMap(m => (m.params[m.params.length - 1] ?? '').split(' ').filter(Boolean))
+      .map(n => n.replace(/^[@%+~&!]+/, '').toLowerCase());
+  }
+
   /** O speaks once in each channel (one target per line: the bed sets
    * NOMULTITARGETS; an oper is fake-lagged). Waits until `witness` has
    * heard the last one; returns, for each of `hearers`, the channels whose
@@ -409,6 +421,52 @@ describe('bouncer: a device of a primary in many channels', () => {
     expect(await aliasRowCounts(hubOp, chans, P), 'the hub files both devices in the 25').toEqual(chans.map(() => 2));
     const [missed] = await speakAndMiss(o, O, chans, pt.lines, [rawOf(a)]);
     expect(missed, 'channels whose line the plaintext device did not hear').toEqual([]);
+    expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+  }, 300_000);
+
+  /**
+   * A session move with more channels than the cut (W3 Task 12c-3 fix 2,
+   * M-b; the Task 12 closing re-review): P, on the hub in 25 channels with
+   * hold on, drops; a login on the leaf takes the session over (the hub's
+   * BX C receiver promotes the device in place of its held ghost, turning
+   * the device's memberships real). The device's memberships are its
+   * primary's here (item 6's mirror), not the cut BX C list's, so the hub
+   * lists the moved primary in all 25 and the new primary hears every
+   * channel's line.
+   */
+  it('a session move to the leaf of a primary in 25 channels: the hub lists the moved primary in all 25, and it hears every channel\'s line', async (ctx) => {
+    const { account, password, hubOp, leafOp, chans, X, o, O, p } = await setup(ctx);
+
+    // P drops: the hub holds the session in its 25 channels.
+    await sleep(1000);
+    disconnectAbruptly(p);
+    let held = '';
+    for (let i = 0; i < 10 && !/HOLDING/.test(held); i++) {
+      held = (await runCheck(hubOp, X, 15_000)).rawLines.find(l => /Session state::/.test(l)) ?? '';
+      if (!/HOLDING/.test(held)) await sleep(500);
+    }
+    expect(held, 'the hub holds the session').toMatch(/HOLDING/);
+
+    // A login on the leaf: the session moves there.
+    const d = await createSaslBouncerClient(account, password,
+      { host: LEAF.host, port: LEAF.port, nick: uniqueNick('amm') });
+    clients.push(d.client);
+    let server = '';
+    for (let i = 0; i < 20 && server !== LEAF_NAME; i++) {
+      server = (await runCheck(hubOp, X, 15_000)).primary?.server ?? '';
+      if (server !== LEAF_NAME) await sleep(500);
+    }
+    expect(server, 'the session moved to the leaf').toBe(LEAF_NAME);
+    await sleep(2000);
+
+    const unlisted: string[] = [];
+    for (const ch of chans) {
+      if (!(await names(o, ch)).includes(X.toLowerCase())) unlisted.push(ch);
+    }
+    expect(unlisted, `channels whose NAMES on the hub do not list ${X}`).toEqual([]);
+    const [missed] = await speakAndMiss(o, O, chans, rawOf(o), [rawOf(d.client)]);
+    expect(missed, 'channels whose line the moved primary did not hear').toEqual([]);
     expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
     expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
   }, 300_000);

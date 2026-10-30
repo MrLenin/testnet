@@ -491,14 +491,20 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
    * that copy there ("it ends here": nobody holds it) instead of being
    * dropped -- a second end of the same session, whose effects (the
    * hold preference 0, the BS X) are the hub's own (W3 12c-4 fix 1,
-   * finding). Never returned again. */
+   * finding). Never returned again.
+   *
+   * INTERIM (W3 Task 12c-3 fix 2, N-2; register row 435, "In trigger (b)'s
+   * session move the leaf ENDs its primaryless copy on the returned end"):
+   * this pins today's outcome, not the design's (the design DROPs the
+   * returned line at the device's server). Flip it to leafDroppedReturn()
+   * if row 435 is ever changed to the design's DROP. */
   async function leafEndedItsPrimarylessCopy(sess: string, name: string): Promise<void> {
     expect((await waitUserLog(LEAF_CONTAINER, [`session ${sess}`, 'which already left here'])).length,
       'the leaf kept the old face when the BX P named the departed login').toBeGreaterThan(0);
     expect((await waitUserLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, 'it ends here'])).length,
-      'the leaf ended its copy, left with no primary by the ghost\'s BX X').toBeGreaterThan(0);
+      'the leaf ended its copy, left with no primary by the ghost\'s BX X (INTERIM, row 435)').toBeGreaterThan(0);
     expect(userLog(LEAF_CONTAINER, [HUB_NAME, `session ${sess} (${name})`, DROPPED]),
-      'the leaf did not also drop it').toEqual([]);
+      'the leaf did not also drop it (INTERIM, row 435)').toEqual([]);
   }
 
   /** The hub did not drop the end and returned it to the leaf, which ended the session. */
