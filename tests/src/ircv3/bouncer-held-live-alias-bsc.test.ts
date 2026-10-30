@@ -871,6 +871,12 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
     expect(await accountSessions(leafOper, account), 'the leaf still lists only its own').toEqual([sessJ]);
     expect(sessionSlot(await check(hub, X)), "the hub's primary is still H").toBe((await check(hub, X)).primary?.numeric);
 
+    // Each primary's numeric, to find the losing face's Q on the slot.
+    const hNum = (await check(hub, X)).primary?.numeric ?? '';
+    const jNum = (await check(leafOper, Y)).primary?.numeric ?? '';
+    expect(hNum, "H's numeric").toMatch(NUMERIC);
+    expect(jNum, "J's numeric").toMatch(NUMERIC);
+
     // The next hub-leaf burst converges the pair: the cross-sessid rename
     // (one id), then the post-burst reconcile demote (one primary).
     const sinceBurst = new Date().toISOString();
@@ -909,8 +915,20 @@ describe('bouncer: BS C keeps a held session that still has a live device', () =
       expect(st.aliases.filter(al => al.primaryNumeric !== pNum).map(al => al.numeric),
         `every device the ${where} files follows the survivor`).toEqual([]);
     }
-    // The loser's device follows the survivor (T12-2).
     const survivorOnHub = hubSt.primary?.server === HUB_NAME;
+    // L heard the losing face leave once: exactly one Q for its numeric
+    // (W3 12c-3 fix 1, M-3; the split took the leaf's users from L by its
+    // SQUIT, not by Q lines).
+    {
+      const faceNum = survivorOnHub ? jNum : hNum;
+      const slotLines = await waitParsedServerLines(SLOT.container, sinceBurst,
+        ls => quitsOf(ls, faceNum).length > 0, 10_000);
+      await sleep(1000);
+      expect(quitsOf(parsedServerLines(SLOT.container, sinceBurst), faceNum),
+        `the slot got one Q for the losing face ${faceNum}`).toHaveLength(1);
+      void slotLines;
+    }
+    // The loser's device follows the survivor (T12-2).
     const loserDevice = survivorOnHub ? j2 : h2;
     expect(lastNick(loserDevice).toLowerCase(), "the loser's device carries the survivor's nick").toBe(N);
     expect((await bouncerInfo(loserDevice))?.sessionId, "the loser's device is in the survivor's session").toBe(survivorId);

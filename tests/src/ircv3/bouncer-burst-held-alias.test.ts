@@ -900,6 +900,15 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     const hubL2 = hubY2.aliases.find(al => al.numeric === l2Num);
     expect(hubL2?.primaryNumeric, "the hub files L2 as P3's alias").toBe(p3Num);
     expect(hubL2?.nick, "the hub's copy of L2 carries Y2").toBe(Y2);
+    // ...and holds its alias membership in P3's channel (W3 12c-3 fix 1,
+    // M-3): CHECK of the channel lists L2's row as "~Y2".
+    hubOper.clearRawBuffer();
+    const mChan = hubOper.allLines.length;
+    hubOper.send(`CHECK ${chan}`);
+    await hubOper.waitForLine(/Total users::/, 10_000);
+    expect(hubOper.allLines.slice(mChan).filter(l => new RegExp(` 287 \\S+ :.*~${reEscape(Y2)} `, 'i').test(l)).length,
+      `the hub holds L2's alias membership in ${chan}`).toBe(1);
+    hubOper.clearRawBuffer();
 
     // A hub user in the channel hears L2 as Y2. (A remote alias's line is
     // delivered under its primary, so this holds with a stale copy too.)
