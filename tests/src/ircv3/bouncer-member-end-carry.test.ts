@@ -29,6 +29,8 @@ import {
   linkPresent,
   waitLink,
   setP10MessageTags,
+  restoreP10MessageTags,
+  SECONDARY_SERVER,
   parsedServerLines,
   recountDrift,
   NO_DRIFT,
@@ -279,29 +281,47 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     leafUnpaused();
     netemOff();
-    if (!hub2Stopped) return;
+    // Both fork servers read P10_MESSAGE_TAGS TRUE when the file ends (one
+    // that had to be set again is relinked), or the file fails loudly
+    // (register row 424).
+    let changed: string[] = [];
+    let failure: Error | null = null;
     try {
-      execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
+      changed = await restoreP10MessageTags([PRIMARY_SERVER, SECONDARY_SERVER]);
+      if (changed.length) await relinkLeaf();
     } catch (err) {
-      console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
+      failure = err as Error;
     }
-  }, 60_000);
+    if (hub2Stopped) {
+      try {
+        execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
+      } catch (err) {
+        console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
+      }
+    }
+    if (failure) throw failure;
+    expect(changed, 'P10_MESSAGE_TAGS was TRUE on both fork servers when the file ended').toEqual([]);
+  }, 180_000);
 
   afterEach(async () => {
     leafUnpaused();
     netemOff();
+    // Retried until GET reads TRUE; when it cannot, the case fails loudly
+    // after the rest of the cleanup, never leaving the hub without flag H
+    // for later files (register row 424). The leaf relinks so the link
+    // announces H again.
+    let tagsFailure: Error | null = null;
     if (hubTagsOff) {
+      hubTagsOff = false;
       try {
-        const r = await setP10MessageTags(PRIMARY_SERVER, 'TRUE');
-        if (!/: TRUE$/.test(r)) console.warn(`the hub's P10_MESSAGE_TAGS is not back on: ${r}`);
+        await restoreP10MessageTags([PRIMARY_SERVER]);
         await relinkLeaf();
       } catch (err) {
-        console.warn(`could not restore the hub's P10_MESSAGE_TAGS: ${(err as Error).message}`);
+        tagsFailure = err as Error;
       }
-      hubTagsOff = false;
     }
     if (leafKill) {
       // Take the Kill block out and have the leaf read its conf again.
@@ -358,6 +378,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     for (const a of pool) releaseTestAccount(a);
     pool.length = 0;
     await restoreLinks([LEAF_NAME, SLOT_NAME]);
+    if (tagsFailure) throw tagsFailure;
   }, 180_000);
 
   /** Drop the leaf's link and bring it back, so the hub announces its

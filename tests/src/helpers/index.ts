@@ -294,6 +294,7 @@ export {
   fenceSlot,
   longLine,
   setP10MessageTags,
+  restoreP10MessageTags,
 } from './s2s-wire.js';
 
 export {

@@ -363,6 +363,63 @@ export async function setP10MessageTags(
   }
 }
 
+/** GET P10_MESSAGE_TAGS on `server` (as an oper there): GET's text. */
+async function getP10MessageTags(server: ServerConfig): Promise<string> {
+  const oper = await createIrcOper(server);
+  try {
+    oper.send('GET P10_MESSAGE_TAGS');
+    const r = await oper.waitForParsedLine(
+      x => x.command === '284' && /P10_MESSAGE_TAGS/.test(x.params[x.params.length - 1]),
+      5000,
+    );
+    return r.params[r.params.length - 1];
+  } finally {
+    oper.send('QUIT');
+    oper.close();
+  }
+}
+
+/**
+ * Make P10_MESSAGE_TAGS read TRUE on each of `servers` (the bed's confs set
+ * it TRUE; a suite that turned it off restores it here). Each server is
+ * read first and set only when it is not TRUE; a read or a set that fails
+ * -- a history-purge stall can time the oper's connection out -- is tried
+ * again, up to `tries` times, `pauseMs` apart. Returns the names of the
+ * servers it had to set (a link to such a server announced no flag H while
+ * the flag was off: relink it). Throws, naming every server still not
+ * TRUE, when it cannot: a later file would otherwise run against a hub
+ * that announces no flag H and pass or fail for that reason (register row
+ * 424, found in W3 12c-3).
+ */
+export async function restoreP10MessageTags(
+  servers: ServerConfig[],
+  tries = 6,
+  pauseMs = 5000,
+): Promise<string[]> {
+  const changed: string[] = [];
+  const failed: string[] = [];
+  for (const server of servers) {
+    let last = '';
+    for (let i = 0; i < tries; i++) {
+      try {
+        last = await getP10MessageTags(server);
+        if (/: TRUE$/.test(last)) break;
+        last = await setP10MessageTags(server, 'TRUE');
+        if (!changed.includes(server.name)) changed.push(server.name);
+        if (/: TRUE$/.test(last)) break;
+      } catch (err) {
+        last = `no answer (${(err as Error).message})`;
+      }
+      await sleep(pauseMs);
+    }
+    if (!/: TRUE$/.test(last)) failed.push(`${server.name}: ${last}`);
+  }
+  if (failed.length) {
+    throw new Error(`P10_MESSAGE_TAGS could not be restored to TRUE: ${failed.join('; ')}`);
+  }
+  return changed;
+}
+
 /**
  * Return text ending in `marker`, padded with `x` so that
  * `(prefix + <result>).length === total`. Used to build a client line

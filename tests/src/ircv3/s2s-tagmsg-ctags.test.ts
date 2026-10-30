@@ -16,6 +16,7 @@ import {
   fenceSlot,
   ownNick,
   setP10MessageTags,
+  restoreP10MessageTags,
   parsedServerLines,
   LEAF_NAME,
 } from '../helpers/index.js';
@@ -209,19 +210,12 @@ describe('TAGMSG keeps the body form when P10_MESSAGE_TAGS is off', () => {
       }
     }
     clients.length = 0;
-    // Each server restored on its own: a failed hub restore must never
-    // leave the leaf at FALSE (or the other way round).
-    const restored: string[] = [];
-    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
-      try {
-        restored.push(`${server.name}: ${await setP10MessageTags(server, 'TRUE')}`);
-      } catch (err) {
-        restored.push(`${server.name}: restore failed: ${(err as Error).message}`);
-      }
-    }
-    // Loud on purpose: the bed must not be left with S2S tags off.
-    for (const r of restored) expect(r).toMatch(/: TRUE$/);
-  }, 30_000);
+    // Each server restored on its own and retried until GET reads TRUE: a
+    // failed hub restore must never leave the leaf at FALSE (or the other
+    // way round). Loud on purpose (it throws): the bed must not be left
+    // with S2S tags off (register row 424).
+    await restoreP10MessageTags([PRIMARY_SERVER, SECONDARY_SERVER]);
+  }, 90_000);
 
   it(
     'a channel TAGMSG from the leaf reaches a hub user (origin) and a hub2 user (relayed by the hub)',

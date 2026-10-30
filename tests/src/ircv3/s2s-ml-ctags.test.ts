@@ -9,6 +9,7 @@ import {
   longLine,
   ownNick,
   setP10MessageTags,
+  restoreP10MessageTags,
 } from '../helpers/index.js';
 
 /**
@@ -178,18 +179,11 @@ describe('a tags-off multiline start line never cuts its target', () => {
       }
     }
     clients.length = 0;
-    // Each server restored on its own, so a failed restore on one never
-    // leaves the other at FALSE.
-    const restored: string[] = [];
-    for (const server of [PRIMARY_SERVER, SECONDARY_SERVER]) {
-      try {
-        restored.push(`${server.name}: ${await setP10MessageTags(server, 'TRUE')}`);
-      } catch (err) {
-        restored.push(`${server.name}: restore failed: ${(err as Error).message}`);
-      }
-    }
-    for (const r of restored) expect(r).toMatch(/: TRUE$/);
-  }, 30_000);
+    // Each server restored on its own and retried until GET reads TRUE
+    // (a failed restore on one never leaves the other at FALSE); throws
+    // when it cannot (register row 424).
+    await restoreP10MessageTags([PRIMARY_SERVER, SECONDARY_SERVER]);
+  }, 90_000);
 
   it(
     'a start line whose client tag would push the 510 cut into the target lands in its own channel, without the tag',
