@@ -340,4 +340,110 @@ describe('bouncer: another server\'s device is never filed in a local (&) channe
     expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
     expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
   }, 240_000);
+
+  /**
+   * M-4 (W3 Task 11 fix 1): the exception the guards keep. A device of OUR
+   * primary is filed in our local channel: P and a device of P both on the
+   * hub, P in &x -- CHECK &x lists the device's ~ row, and the device
+   * hears a hub user's line in &x.
+   */
+  it('a device on the hub of a primary on the hub keeps the local channel: CHECK lists its ~ row, and it hears a hub user\'s line there', async (ctx) => {
+    const { account, password, hubOp, leafOp, X, p, u, chan } = await setup(ctx);
+    const r = await createSaslBouncerClient(account, password, { nick: uniqueNick('ald') });
+    bouncers.push(r.client);
+    const d = r.client;
+    let n = 0;
+    for (let i = 0; i < 10 && n !== 2; i++) {
+      n = (await bouncerInfo(p))?.live ?? 0;
+      if (n !== 2) await sleep(500);
+    }
+    expect(n, 'the hub login is a device of P (live=2)').toBe(2);
+    await sleep(1500);
+
+    const rows = await checkChannelRows(hubOp, chan);
+    expect(rows.filter(l => new RegExp(`~${reEscape(X)} `, 'i').test(l)),
+      `the hub files the device of ${X} in ${chan}`).toHaveLength(1);
+    const tag = `w3locmine-${Date.now()}`;
+    const mark = d.allLines.length;
+    u.send(`PRIVMSG ${chan} :${tag}`);
+    const deadline = Date.now() + 10_000;
+    while (!d.allLines.slice(mark).some(l => l.includes(tag)) && Date.now() < deadline) await sleep(200);
+    expect(d.allLines.slice(mark).some(l => l.includes(tag)), `the device hears U's line in ${chan}`).toBe(true);
+    expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+  }, 240_000);
+
+  /**
+   * Ruling W3-T11-f1a: a device on the hub of a primary on the LEAF cannot
+   * join the hub's local channel. Its JOIN is its primary's, and the
+   * primary's server has no such channel; the hub answers 403 to the device
+   * that asked, as the leaf would. Before the fix the hub put the leaf's
+   * primary into &y (a client of another server in a channel only the hub
+   * has): a hub user's line in &y was routed to the leaf, which answered 403.
+   */
+  it('a device on the hub of a primary on the leaf JOINs a local channel of the hub: 403, and nothing of the leaf is filed there', async (ctx) => {
+    if (!(await isSecondaryServerAvailable())) {
+      console.warn('SKIPPED: needs the leaf');
+      ctx.skip();
+    }
+    const acc = await getTestAccount();
+    if (acc.fromPool) pool.push(acc.account);
+    accounts.push({ account: acc.account, password: acc.password });
+    const hubOp = await ircOper();
+    clients.push(hubOp);
+    expect(await linkPresent(hubOp, HUB2_NAME, 5000), 'hub2 is not linked').not.toBe(true);
+    const leafOp = (await createLeafOperClient(LEAF.host, LEAF.port)) as unknown as RawSocketClient;
+    clients.push(leafOp);
+    const chan = `&w3locy-${uniqueNick('l').slice(-6)}`;
+
+    // U, a hub user, makes &y.
+    const u = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+    clients.push(u);
+    await u.capLs();
+    u.capEnd();
+    const U = uniqueNick('alu');
+    u.register(U);
+    await u.waitForNumeric('001', 20_000);
+    await sleep(500);
+    u.clearRawBuffer();
+    u.send(`JOIN ${chan}`);
+    await u.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 10_000);
+
+    // P, the primary, on the leaf (hold on); D, its device, on the hub.
+    const X = uniqueNick('alx');
+    const rp = await createSaslBouncerClient(acc.account, acc.password, { host: LEAF.host, port: LEAF.port, nick: X });
+    bouncers.push(rp.client);
+    expect(rp.nick, 'P registered as X on the leaf').toBe(X);
+    expect(await bouncerEnableHold(rp.client), 'P turns hold on').toBe(true);
+    await sleep(1500);
+    const rd = await createSaslBouncerClient(acc.account, acc.password, { nick: uniqueNick('ald') });
+    bouncers.push(rd.client);
+    const d = rd.client;
+    let n = 0;
+    for (let i = 0; i < 10 && n !== 2; i++) {
+      n = (await bouncerInfo(rp.client))?.live ?? 0;
+      if (n !== 2) await sleep(500);
+    }
+    expect(n, 'the hub login is a device of P (live=2)').toBe(2);
+    await sleep(1500);
+
+    const mD = d.allLines.length;
+    d.send(`JOIN ${chan}`);
+    const deadline = Date.now() + 10_000;
+    const is403 = new RegExp(` 403 \\S+ ${reEscape(chan)} `, 'i');
+    while (!d.allLines.slice(mD).some(l => is403.test(l)) && Date.now() < deadline) await sleep(200);
+    expect.soft(d.allLines.slice(mD).filter(l => is403.test(l)), `the device is told 403 for ${chan}`).toHaveLength(1);
+    expect.soft(d.allLines.slice(mD).filter(l => new RegExp(` JOIN :?${reEscape(chan)}`, 'i').test(l)),
+      `the device is not told it joined ${chan}`).toEqual([]);
+    await sleep(1000);
+
+    const rows = await checkChannelRows(hubOp, chan);
+    expect.soft(rows.filter(l => new RegExp(`${reEscape(X)} `, 'i').test(l)),
+      `the hub files nothing of ${X} in ${chan}`).toEqual([]);
+    expect.soft(rows, `${chan} holds U alone`).toHaveLength(1);
+    const got403 = await speakAndFence(u, U, leafOp, chan, 2);
+    expect(got403, `U's lines in ${chan} draw no 403 from the leaf`).toEqual([]);
+    expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+  }, 240_000);
 });

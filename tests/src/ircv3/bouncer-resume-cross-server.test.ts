@@ -17,6 +17,7 @@ import {
   LEAF_NAME,
   HUB_NAME,
   SLOT_NAME,
+  SLOT,
   IRC_OPER,
   ircOper,
   restoreLinks,
@@ -102,6 +103,25 @@ function valgrindErrorsSince(log: string, mark: number): string[] {
   return (r.stdout ?? '').split('\n').filter(l => l.trim() !== '');
 }
 
+/**
+ * A mark in the hub's valgrind log, or null (with a warning, once per case)
+ * when the hub does not run under valgrind: then only the valgrind
+ * assertions are skipped, never the case (W3 Task 11 fix 1, M-3).
+ */
+function valgrindMark(): { log: string; at: number } | null {
+  const log = hubValgrindLog();
+  if (!log) {
+    console.warn('the hub does not run under valgrind (NEFARIOUS_VALGRIND=1): its memory-error assertions are skipped');
+    return null;
+  }
+  return { log, at: valgrindLogSize(log) };
+}
+
+/** The memory errors valgrind wrote since `mark` ([] when there is no valgrind). */
+function valgrindErrors(mark: { log: string; at: number } | null): string[] {
+  return mark ? valgrindErrorsSince(mark.log, mark.at) : [];
+}
+
 /** runCheck() on a clean wait buffer; null when the nick is not there. */
 async function check(op: RawSocketClient, nick: string): Promise<CheckBouncerState | null> {
   op.clearRawBuffer();
@@ -144,6 +164,17 @@ async function reply(c: RawSocketClient, line: string, done: (raw: string) => bo
     if (Date.now() >= deadline) return '';
     await sleep(100);
   }
+}
+
+/** NAMES `chan` as `c` sees it: the member nicks (status prefixes stripped), lower case. */
+async function names(c: RawSocketClient, chan: string): Promise<string[]> {
+  c.clearRawBuffer();
+  const mark = c.allParsedLines.length;
+  c.send(`NAMES ${chan}`);
+  await c.waitForParsedLine(m => m.command === '366', 10_000);
+  return c.allParsedLines.slice(mark).filter(m => m.command === '353')
+    .flatMap(m => (m.params[m.params.length - 1] ?? '').split(' ').filter(Boolean))
+    .map(n => n.replace(/^[@%+~&!]+/, '').toLowerCase());
 }
 
 /** Whether `c` answers a PING within 8 s. */
@@ -202,17 +233,22 @@ describe('bouncer: BOUNCER RESUME by token', () => {
     for (const a of accounts) {
       for (const where of [PRIMARY_SERVER, LEAF]) {
         try {
-          const r = await createSaslBouncerClient(a.account, a.password,
-            { host: where.host, port: where.port, nick: uniqueNick('rsc') });
-          await bouncerDisableHold(r.client);
-          const left = (await bouncerInfo(r.client))?.sessionId;
-          if (left) {
-            r.client.send(`BOUNCER RESET ${left}`);
-            await sleep(1000);
+          // A case can leave two sessions of the account (M-2's): a
+          // RESET per pass, until a login finds none.
+          for (let pass = 0; pass < 3; pass++) {
+            const r = await createSaslBouncerClient(a.account, a.password,
+              { host: where.host, port: where.port, nick: uniqueNick('rsc') });
+            await bouncerDisableHold(r.client);
+            const left = (await bouncerInfo(r.client))?.sessionId;
+            if (left) {
+              r.client.send(`BOUNCER RESET ${left}`);
+              await sleep(1000);
+            }
+            try { r.client.send('QUIT'); } catch { /* reset closed it */ }
+            r.client.close();
+            await sleep(500);
+            if (!left) break;
           }
-          try { r.client.send('QUIT'); } catch { /* reset closed it */ }
-          r.client.close();
-          await sleep(500);
         } catch { /* best effort */ }
       }
     }
@@ -264,7 +300,7 @@ describe('bouncer: BOUNCER RESUME by token', () => {
    * session's id and the ghost's numeric.
    */
   async function tokenHeldOnHub(account: string, password: string, X: string, hubOp: RawSocketClient,
-    leafOp: RawSocketClient): Promise<{ token: string; sess: string; ghost: string }> {
+    leafOp: RawSocketClient, chan?: string): Promise<{ token: string; sess: string; ghost: string }> {
     const r = await createSaslBouncerClient(account, password, { nick: X });
     const p = r.client;
     expect(r.nick, 'P registered as X').toBe(X);
@@ -278,6 +314,11 @@ describe('bouncer: BOUNCER RESUME by token', () => {
     const token = m![2];
     p.send(`MODE ${X} -o`);
     await sleep(1000);
+    if (chan) {
+      p.clearRawBuffer();
+      p.send(`JOIN ${chan}`);
+      await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 10_000);
+    }
     expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
     expect((await bouncerInfo(p))?.sessionId, "P is the session's primary").toBe(sess);
     await sleep(1500);
@@ -349,8 +390,6 @@ describe('bouncer: BOUNCER RESUME by token', () => {
   it('a RESUME on the leaf of a session the hub holds is refused with SESSION_REMOTE, and nothing changes', async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const { hubOp, leafOp } = await opers();
-    const vg = hubValgrindLog();
-    expect(vg, 'the hub runs under valgrind (NEFARIOUS_VALGRIND=1)').not.toBeNull();
     const hubZ0 = await stableCounters(hubOp);
     const leafZ0 = await stableCounters(leafOp);
     const X = uniqueNick('rsx');
@@ -362,7 +401,7 @@ describe('bouncer: BOUNCER RESUME by token', () => {
     const lNum = (await check(leafOp, Lnick))?.rawLines.map(l => /^\s*Nick::\s*\S+\s+\(([A-Za-z0-9[\]]{5})\)/.exec(l)?.[1])
       .find(Boolean) ?? '';
 
-    const vgMark = valgrindLogSize(vg!);
+    const vg = valgrindMark();
     const since = new Date().toISOString();
     const mL = L.allParsedLines.length;
     const got = await reply(L, `BOUNCER RESUME ${token}`,
@@ -398,7 +437,7 @@ describe('bouncer: BOUNCER RESUME by token', () => {
 
     await countersMatch(hubOp, leafOp, hubZ0, leafZ0,
       [{ role: 'held', home: HUB_NAME }, { role: 'live', home: LEAF_NAME }], 1, 'after the refusal');
-    expect(valgrindErrorsSince(vg!, vgMark), 'no memory error on the hub').toEqual([]);
+    expect(valgrindErrors(vg), 'no memory error on the hub').toEqual([]);
   }, 240_000);
 
   /**
@@ -414,8 +453,6 @@ describe('bouncer: BOUNCER RESUME by token', () => {
   it('a RESUME on the hub of a session the hub holds with no device resumes it, and writes no freed memory', async (ctx) => {
     const { account, password } = await twoServers(ctx);
     const { hubOp, leafOp } = await opers();
-    const vg = hubValgrindLog();
-    expect(vg, 'the hub runs under valgrind (NEFARIOUS_VALGRIND=1)').not.toBeNull();
     const hubZ0 = await stableCounters(hubOp);
     const leafZ0 = await stableCounters(leafOp);
     const X = uniqueNick('rsx');
@@ -428,14 +465,14 @@ describe('bouncer: BOUNCER RESUME by token', () => {
       .find(Boolean) ?? '';
     expect(nNum, "N's numeric").toMatch(NUMERIC);
 
-    const vgMark = valgrindLogSize(vg!);
+    const vg = valgrindMark();
     const since = new Date().toISOString();
     const mN = N.allParsedLines.length;
     const got = await reply(N, `BOUNCER RESUME ${token}`, raw => / (FAIL|NOTE) BOUNCER /.test(raw));
     expect(got, 'the hub resumes the session for N').toMatch(
       new RegExp(` NOTE BOUNCER SESSION_RESUMED ${reEscape(sess)} :Session resumed$`));
     await sleep(2000);
-    expect(valgrindErrorsSince(vg!, vgMark), 'no memory error on the hub (register row 346)').toEqual([]);
+    expect(valgrindErrors(vg), 'no memory error on the hub (register row 346)').toEqual([]);
 
     const info = await bouncerInfo(N);
     expect(info?.state, "N's session is active").toBe('active');
@@ -474,6 +511,89 @@ describe('bouncer: BOUNCER RESUME by token', () => {
       'the leaf did not end its copy on the ghost\'s QUIT (no BS X to the hub)').toEqual([]);
 
     await countersMatch(hubOp, leafOp, hubZ0, leafZ0, [{ role: 'live', home: HUB_NAME }], 1, 'after the resume');
-    expect(valgrindErrorsSince(vg!, vgMark), 'still no memory error on the hub').toEqual([]);
+    expect(valgrindErrors(vg), 'still no memory error on the hub').toEqual([]);
+  }, 240_000);
+
+  /**
+   * Ruling W3-T11-f1c: the held ghost is in a channel. The attach would move
+   * its membership to the resuming client on the hub only -- the leaf and
+   * the slot would never learn of it -- so the RESUME is refused before any
+   * change, with the exact FAIL. The ghost stays in the channel on every
+   * server, the record stays held under it, and the asker stays outside.
+   */
+  it('a RESUME of a session the hub holds in a channel is refused with SESSION_HAS_CHANNELS, and nothing changes', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const { hubOp, leafOp } = await opers();
+    const X = uniqueNick('rsx');
+    const Nnick = uniqueNick('rsn');
+    const chan = `#w3rs-${uniqueNick('c').slice(-6)}`;
+    const slotObs = await ircOper(SLOT.host, SLOT.port);
+    clients.push(slotObs);
+
+    await noSession(account, password);
+    const { token, sess, ghost } = await tokenHeldOnHub(account, password, X, hubOp, leafOp, chan);
+    const N = await authServOper(account, password, PRIMARY_SERVER, Nnick, hubOp);
+
+    const vg = valgrindMark();
+    const since = new Date().toISOString();
+    const mN = N.allParsedLines.length;
+    const got = await reply(N, `BOUNCER RESUME ${token}`, raw => / (FAIL|NOTE) BOUNCER /.test(raw));
+    expect(got, 'the hub refuses the RESUME: the held ghost is in a channel').toMatch(
+      new RegExp(` FAIL BOUNCER SESSION_HAS_CHANNELS ${reEscape(sess)} :Session is held in channels; reconnect with SASL to attach$`));
+    await sleep(1500);
+
+    // Nothing changed: the ghost holds the session and its channel on
+    // every server; N is in neither.
+    expect(await sessionLine(hubOp, X), "the hub's record still holds its ghost").toEqual([sess, 'HOLDING', ghost]);
+    expect((await sessionLine(leafOp, X)).slice(0, 2), "the leaf's copy is still held").toEqual([sess, 'HOLDING']);
+    for (const [op, where] of [[hubOp, 'hub'], [leafOp, 'leaf'], [slotObs, 'slot']] as const) {
+      const members = await names(op, chan);
+      expect(members, `the ${where}'s NAMES ${chan} lists the ghost X`).toContain(X.toLowerCase());
+      expect(members, `the ${where}'s NAMES ${chan} does not list N`).not.toContain(Nnick.toLowerCase());
+    }
+    expect(parsedServerLines('nefarious', since).filter(l => / BX P | BS A /.test(l) && l.includes(sess)),
+      'no BX P or BS A of the session went out').toEqual([]);
+    expect(closedOrKilled(N, mN), 'N stays connected').toEqual([]);
+    expect((await bouncerInfo(N))?.state, "the account's session is still held").toBe('holding');
+    const nSess = (await check(hubOp, Nnick))?.rawLines.find(l => /Session ID::/.test(l)) ?? '';
+    expect(nSess, 'N does not carry the session id').not.toContain(sess);
+    expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+    expect(valgrindErrors(vg), 'no memory error on the hub').toEqual([]);
+  }, 240_000);
+
+  /**
+   * M-2 (W3 Task 11 fix 1): a client that already belongs to a session
+   * cannot RESUME another. N, a same-account oper on the hub, takes a
+   * session of its own by BOUNCER TOKEN (it is that session's primary),
+   * then sends BOUNCER RESUME with the token of the session the hub holds
+   * for P: refused before any change, with the exact FAIL. Before the fix
+   * N became the primary of both sessions.
+   */
+  it('a RESUME from a client that is already a session\'s primary is refused with SESSION_CONFLICT, and nothing changes', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const { hubOp, leafOp } = await opers();
+    const X = uniqueNick('rsx');
+    const Nnick = uniqueNick('rsn');
+
+    await noSession(account, password);
+    const { token, sess, ghost } = await tokenHeldOnHub(account, password, X, hubOp, leafOp);
+    const N = await authServOper(account, password, PRIMARY_SERVER, Nnick, hubOp);
+    const t = await reply(N, 'BOUNCER TOKEN', raw => / 781 /.test(raw) || / FAIL BOUNCER /.test(raw));
+    const own = / 781 \S+ (\S+) :?\S+/.exec(t)?.[1] ?? '';
+    expect(own, `N's own session (BOUNCER TOKEN answered ${t})`).not.toBe('');
+    expect(own, "N's session is not P's").not.toBe(sess);
+    await sleep(1500);
+
+    const mN = N.allParsedLines.length;
+    const got = await reply(N, `BOUNCER RESUME ${token}`, raw => / (FAIL|NOTE) BOUNCER /.test(raw));
+    expect(got, "the hub refuses: N already belongs to a session").toMatch(
+      new RegExp(` FAIL BOUNCER SESSION_CONFLICT ${reEscape(sess)} :This connection already belongs to a session$`));
+    await sleep(1500);
+    expect(await sessionLine(hubOp, X), "P's session is still held by its ghost").toEqual([sess, 'HOLDING', ghost]);
+    expect((await sessionLine(hubOp, Nnick)).slice(0, 2), "N is still its own session's live primary").toEqual([own, 'ACTIVE']);
+    expect(closedOrKilled(N, mN), 'N stays connected').toEqual([]);
+    expect(await recountDrift(hubOp), "the hub's recount").toEqual(NO_DRIFT);
+    expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
   }, 240_000);
 });
