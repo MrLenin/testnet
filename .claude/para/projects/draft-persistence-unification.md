@@ -182,3 +182,20 @@ Don't actually remove the old surface in this plan — that's a future cleanup.
 - Multi-session-per-account (the gist's LIST/ATTACH supports the wire format for it, but the in-house redesign defers multi-session-per-account architectural work — see [project_bouncer_multi_session_neutral](../../memory/project_bouncer_multi_session_neutral.md)).  Phase 4 LIST will return 0 or 1 sessions in practice.
 - Cross-server PERSISTENCE LIST consistency (LIST returns whatever the local server sees; HELD sessions on remote servers are visible via the normal replication).
 - Oper-scoped session kill (per [project_persistence_oper_detach](../../memory/project_persistence_oper_detach.md), implement as Nefarious extension separately).
+
+## Deviations from the spec
+
+Until the spec proposal and our extensions to it are separated (user, 2026-10-29: its own project after W3, registered), `PERSISTENCE SET` follows the spec on its own subcommand and the deviations are listed here.
+
+- **`PERSISTENCE SET ON` that the bouncer refuses (W3 12c-2b, ruling W3-T12c-2b-f1a).** Turning hold on joins the account's one session; when that join is refused, the effective setting does not change, so per the spec the server sends no `FAIL` and sends `PERSISTENCE STATUS` with the unchanged settings, preceded by `WARN PERSISTENCE <reason> SET :<text>` saying why. The reason words are ours:
+
+  | WARN code | When |
+  |---|---|
+  | `SESSION_CONFLICT` | the session and this connection belong to different identities: the account's session belongs to another Keycloak user, its primary is now another identity (an account change under the session), or this connection is itself still in a session of the account it had before (W3 12c-2b fix 2, N4). Text: "The session and this connection belong to different identities; ask an operator" |
+  | `SESSION_FULL` | the session has no room for another connection |
+  | `TLS_REQUIRED` | the session requires TLS (`BOUNCER_REQUIRE_TLS`) and the connection is plaintext |
+  | `TRY_AGAIN` | a passing state: a server link is mid-burst, or the session's primary is leaving |
+  | `SESSION_UNREACHABLE` | the session cannot be joined from this server as it stands: no primary to be found (an orphan), a held session passed over, a primary homed on a legacy server, or an alias in the primary's slot. Not a passing state, and the text promises nothing: a reconnect would register in no session in the passed-over and alias cases (W3 12c-2b fix 2, N6). Text: "The account's session cannot be joined from here" |
+
+  Two departures from the extension draft's `SET` text (`.claude/para/projects/persistence-spec.md`): the client setting is **not** recorded (user decision U2: a refused hold-on sets nothing and puts nothing on the wire), and the `PERSISTENCE SET ON` acknowledgement is **not** sent -- only the `WARN` and the `STATUS`.
+- `MODE +b` and `BOUNCER SET HOLD on` are our own surface: a refusal there is `FAIL MODE|BOUNCER <reason> ...` with the same reason words.
