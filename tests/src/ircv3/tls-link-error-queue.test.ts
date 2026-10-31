@@ -79,7 +79,7 @@ async function clearOfPeriodicSync(needS: number): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   const log = hubLog(now - SYNC_INTERVAL_S - 5);
   const stamps = [...log.matchAll(
-    /^\[(\d{4})-(\d\d)-(\d\d) (\d+):(\d\d):(\d\d)\] DEBUG \[DEBUG\]: history: purging/gm)]
+    /^\[(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\] DEBUG \[DEBUG\]: history: purging/gm)]
     .map(m => Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000);
   if (stamps.length === 0) return;
   const last = stamps[stamps.length - 1];
