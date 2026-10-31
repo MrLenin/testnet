@@ -32,6 +32,7 @@ import {
   lastNick,
   createSaslBouncerClient,
   waitLink,
+  bouncerInfo,
   type Counters,
   type CountedMember,
   type CheckBouncerState,
@@ -226,6 +227,71 @@ async function accountRows(op: RawSocketClient, account: string): Promise<string
 function hubUserLogSince(since: string, parts: string[]): string[] {
   const from = since.slice(0, 19).replace('T', ' ');
   return hubUserLog(parts).filter(l => (/^\[([^\]]+)\]/.exec(l)?.[1] ?? '').replace(/ (\d):/, ' 0$1:') >= from);
+}
+
+/** The hub container's IP on the compose network, or null (best effort;
+ * narrows the leaf's `ss` check below to the hub's own connection). */
+function hubContainerIp(): string | null {
+  try {
+    const out = execFileSync('docker', ['inspect', '-f',
+      '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}', HUB], { encoding: 'utf8' }).trim();
+    return out.split(/\s+/)[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The leaf's STATS l SendQ toward the server named `peerName` (the
+ * field after the name: "<name> <SendQ> <SendM> <SendKBytes> <RcveM>
+ * <RcveKBytes> :<openSince>", ircd/s_stats.c stats_links); null when the
+ * row is not found (so a caller treats "unknown" as "do not block"). */
+async function leafStatsSendQ(leafOp: RawSocketClient, peerName: string): Promise<number | null> {
+  leafOp.clearRawBuffer();
+  const mark = leafOp.allParsedLines.length;
+  leafOp.send('STATS l');
+  await leafOp.waitForParsedLine(m => m.command === '219', 3000).catch(() => null);
+  const row = leafOp.allParsedLines.slice(mark)
+    .find(m => m.command === '211' && m.params[1] === peerName);
+  leafOp.clearRawBuffer();
+  if (!row) return null;
+  const n = Number(row.params[2]);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** The leaf container's kernel Send-Q (`ss -tn`) summed over its
+ * established connection(s) to `hubIp`; null when `ss` is unavailable or
+ * no such connection is up. */
+function leafKernelSendQ(hubIp: string): number | null {
+  try {
+    const out = execFileSync('docker', ['exec', 'nefarious2', 'ss', '-tn'], { encoding: 'utf8' });
+    const rows = out.split('\n').filter(l => l.includes(hubIp) && /^ESTAB/.test(l.trim()));
+    if (rows.length === 0) return null;
+    let total = 0;
+    for (const l of rows) {
+      const n = Number(l.trim().split(/\s+/)[2]);
+      if (Number.isFinite(n)) total += n;
+    }
+    return total;
+  } catch {
+    return null;
+  }
+}
+
+/** Tighten the setup before the hub thaws (best effort, never fails the
+ * test): wait up to `timeoutMs` for the leaf's own queue toward the hub
+ * -- its userland SendQ (STATS l) and the kernel Send-Q (`ss`, inside the
+ * leaf container) -- to drain to 0 or go unreadable. Makes a deferred
+ * login's "peer sendq" miss (the leaf's BS C/N/BS A still queued on the
+ * leaf's own side when the hub reads) rare rather than common. */
+async function drainLeafSendQ(leafOp: RawSocketClient, hubIp: string | null, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const userq = await leafStatsSendQ(leafOp, HUB_NAME);
+    const kernelq = hubIp === null ? null : leafKernelSendQ(hubIp);
+    if ((userq === 0 || userq === null) && (kernelq === 0 || kernelq === null)) return;
+    if (Date.now() >= deadline) return;
+    await sleep(100);
+  }
 }
 
 /** The P10 lines among `lines` that a server sent as its own QUIT: a Q
@@ -547,6 +613,7 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
       let leafLogin: RawSocketClient | null = null;
       const text = `leaf-${uniqueId()}`;
       const mark = op.allParsedLines.length;
+      const hubIp = sameNick ? hubContainerIp() : null;
       await loginWhileLinkUnread(hubLogin, leafOp, chan, text, DEFER_LINES, async () => {
         // The leaf's login, while the hub is frozen: its BS C, N and BS A
         // queue on the link behind the flood.
@@ -554,7 +621,15 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
           { host: SECONDARY_SERVER.host, port: SECONDARY_SERVER.port, nick: leafNick });
         leafLogin = track(r.client);
         expect(r.nick, 'setup: the leaf login registered under its nick').toBe(leafNick);
-        await sleep(500);
+        // Tighten the setup (one-nick variant only; best effort, never
+        // fails the test): wait for the leaf's own queue toward the hub --
+        // its userland SendQ (STATS l) and the kernel Send-Q (`ss`, inside
+        // the leaf container) -- to drain to 0, so the BS C/N/BS A this
+        // login just made are out of the leaf's own sendq by the time the
+        // hub thaws and reads (FIONREAD cannot see a peer's sendq: that is
+        // what makes the miss below rare rather than common).
+        if (sameNick) await drainLeafSendQ(leafOp, hubIp);
+        else await sleep(500);
       });
       const leaf = leafLogin as RawSocketClient | null;
       expect(leaf, 'setup: the leaf login').not.toBeNull();
@@ -568,31 +643,64 @@ describe('bouncer: a deferred login waits only on a link that can carry a BS C, 
       expect(await received(op, mark, text, DEFER_LINES), "setup: the leaf's WALLHOPS came over the link").toBe(DEFER_LINES);
       await sleep(3000);
 
+      // Detect a missed defer precisely (ruling W3-FINAL-b): the hub logs
+      // "<peer>'s new session <sessid> of <account> stays apart from ours
+      // <sessid>" (BS C, bounce_bsc_fresh_apart) only when its own
+      // deferred login already drained and made a live session of its own
+      // before the leaf's BS C -- still behind this login's own N and BS A
+      // in the leaf's sendq; FIONREAD cannot see a peer's sendq -- was read
+      // here. One-nick variant only: with two nicks there is no collision
+      // to converge the two sessions under, so a miss there would stay
+      // apart instead (not this case).
+      const missedDefer = sameNick
+        && hubUserLogSince(since, [acc.account, 'stays apart from ours']).length > 0;
+
       // One primary, one id, on both servers: the leaf login, with the hub
-      // login its alias.
+      // login its alias -- unless the defer missed (below).
       const leafNum = (await check(leafOp, leafNick))?.primary?.numeric ?? '';
       expect(leafNum, "the leaf login's numeric").toMatch(/^[A-Za-z0-9[\]]{5}$/);
       const hubSt = await check(op, leafNick);
       const leafSt = await check(leafOp, leafNick);
-      expect(hubSt?.primary?.numeric, "the hub's primary is the leaf login").toBe(leafNum);
-      expect(leafSt?.primary?.numeric, "the leaf's primary is the leaf login").toBe(leafNum);
-      expect(hubSt?.aliases.filter(a => a.locality === 'local').length, 'the hub login is its alias on the hub').toBe(1);
-      expect(leafSt?.aliases.length, 'the leaf files one alias').toBe(1);
-      expect(hubSt?.primary?.sessid, 'one session id').toBe(leafSt?.primary?.sessid);
-      expect(await accountRows(op, acc.account), 'one session on the hub').toHaveLength(1);
-      expect(await accountRows(leafOp, acc.account), 'one session on the leaf').toHaveLength(1);
       expect(lastNick(hubLogin).toLowerCase(), "the hub login carries the primary's nick").toBe(leafNick.toLowerCase());
       expect(hubLogin.allParsedLines.slice(hMark).filter(m => m.command === 'ERROR'), 'the hub login stays connected').toEqual([]);
       expect(hubUserLogSince(since, ['reclaiming orphaned ACTIVE session']), 'nothing reclaimed the fresh session as an orphan').toEqual([]);
       expect.soft(hubUserLogSince(since, [`the link to ${LEAF_NAME} has no unread bytes left: draining`]).length,
         "the drain ran when the leaf's bytes were read").toBeGreaterThan(0);
 
-      const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
-      expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
-      const leafWant = expectedCounters(leafZ0, LEAF_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
-      expect.soft(await settledCounters(leafOp, leafWant), "the leaf's counters").toEqual(leafWant);
-      expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
-      expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+      if (missedDefer) {
+        // Ruling W3-FINAL-b: a missed defer must be reported precisely and
+        // must never hide a regression -- assert the state the N
+        // collision's D.2 swap converges to (one id since `2a12b2bc`), not
+        // the clean defer's fixed alias shape (which side ends up primary
+        // is not guaranteed by this path).
+        const hubInfo = await bouncerInfo(hubLogin);
+        const leafInfo = await bouncerInfo(leaf as RawSocketClient);
+        expect(hubInfo?.sessionId, 'one session id on both servers (BOUNCER INFO)')
+          .toBe(leafInfo?.sessionId);
+        expect(hubSt?.primary?.numeric, 'one primary, agreed by both servers')
+          .toBe(leafSt?.primary?.numeric);
+        expect(hubSt?.primary?.numeric, 'one primary').toMatch(/^[A-Za-z0-9[\]]{5}$/);
+        expect(await accountRows(op, acc.account), "one row in the account's session list on the hub").toHaveLength(1);
+        expect(await accountRows(leafOp, acc.account), "one row in the account's session list on the leaf").toHaveLength(1);
+        expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+        expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+        console.log('setup: the defer missed (peer sendq); converged under one id');
+      } else {
+        expect(hubSt?.primary?.numeric, "the hub's primary is the leaf login").toBe(leafNum);
+        expect(leafSt?.primary?.numeric, "the leaf's primary is the leaf login").toBe(leafNum);
+        expect(hubSt?.aliases.filter(a => a.locality === 'local').length, 'the hub login is its alias on the hub').toBe(1);
+        expect(leafSt?.aliases.length, 'the leaf files one alias').toBe(1);
+        expect(hubSt?.primary?.sessid, 'one session id').toBe(leafSt?.primary?.sessid);
+        expect(await accountRows(op, acc.account), 'one session on the hub').toHaveLength(1);
+        expect(await accountRows(leafOp, acc.account), 'one session on the leaf').toHaveLength(1);
+
+        const hubWant = expectedCounters(hubZ0, HUB_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
+        expect.soft(await settledCounters(op, hubWant), "the hub's counters").toEqual(hubWant);
+        const leafWant = expectedCounters(leafZ0, LEAF_NAME, [{ role: 'live', home: LEAF_NAME }, { role: 'alias', home: HUB_NAME }]);
+        expect.soft(await settledCounters(leafOp, leafWant), "the leaf's counters").toEqual(leafWant);
+        expect(await recountDrift(op), "the hub's recount").toEqual(NO_DRIFT);
+        expect(await recountDrift(leafOp), "the leaf's recount").toEqual(NO_DRIFT);
+      }
       await hubStillUp(op, since);
       for (const c of [leaf, hubLogin]) {
         try { if (c) await bouncerDisableHold(c); } catch { /* */ }
