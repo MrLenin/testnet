@@ -8,8 +8,9 @@
  * `fuzz.fractalrealities.net`) the way a real sender will once Tasks 8-10
  * land:
  *
- *  1. `MD !<sessid> <key> * :v` applied to exactly one unauthenticated
- *     local client, which sees the change (its own subscribed notify).
+ *  1. `MD !<sessid> <key> * :v` applied to an Fz-introduced unauthenticated
+ *     user that is actually behind Fz (the only legitimate shape -- the
+ *     origin guard in case 7 requires it), visible via GET.
  *  2. 0 matches, and >=2 matches (a second client introduced by the fake
  *     server sharing the first one's session id via its own `,S` tag):
  *     neither is applied.
@@ -23,13 +24,26 @@
  *     numeric, arriving over the fake server's connection) is ignored.
  *  6. A pull reply never reaches a non-IRCv3-aware link (fake server
  *     linked with no flags): nothing comes back at all, not even `MD .`.
+ *  7. (security fix round 1, HIGH) `MD !sessid` for a client that lives on
+ *     the HUB, not on Fz, is not applied -- and the leaf never even sees
+ *     it relayed (grepped from the leaf container's own DEBUG parse log,
+ *     not just "the leaf didn't apply it").
+ *  8. (security fix round 1, MEDIUM) an over-limit value from a
+ *     legitimate sender (an Fz-introduced user, same shape as case 1) is
+ *     not applied.
  *
- * The session id for a real client comes from the hub's own burst of its
- * N introduction to the fake server: every N carries a `,S<sessid>`
- * compact-tag segment (bounce_set_n_sessid_hint; P10_MESSAGE_TAGS is on
- * in data/ircd.conf and data/ircd2.conf).
+ * The session id for a real HUB-local client comes from the hub's own
+ * burst of its N introduction to the fake server: every N carries a
+ * `,S<sessid>` compact-tag segment (bounce_set_n_sessid_hint;
+ * P10_MESSAGE_TAGS is on in data/ircd.conf and data/ircd2.conf). For an
+ * Fz-introduced user (cases 1, 8) the sessid is instead chosen by the test
+ * and placed on Fz's own N line's `,S` tag -- make_client's remote-client
+ * branch adopts `cli_s2s_sessid` verbatim regardless of which link carried
+ * it, so this gives full, deterministic control over the sessid without
+ * needing to discover a hub-minted one.
  */
 import { describe, it, expect, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import {
   RawSocketClient, createRawSocketClient, PRIMARY_SERVER,
   uniqueId, uniqueNick, uniqueChannel,
@@ -42,6 +56,18 @@ import { FakeServer, linkFakeServer, p10b64 } from '../helpers/fake-server.js';
 type Client = RawSocketClient;
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+/** The combined stdout+stderr of `docker logs --since <since> <container>`.
+ * nefarious/nefarious2 log every incoming S2S line verbatim at DEBUG
+ * ("Server Parsing: <line>", ircd/parse.c) -- used to prove a line was
+ * never even RECEIVED by the leaf, which checking its applied state alone
+ * cannot: the leaf runs the identical origin guard, so even a hub bug that
+ * incorrectly relayed a line would likely be caught again at the leaf,
+ * masking the hub-side regression this case exists to catch. */
+function dockerLogsSince(container: string, since: string): string {
+  const r = spawnSync('docker', ['logs', '--since', since, container], { encoding: 'utf8' });
+  return (r.stdout ?? '') + (r.stderr ?? '');
+}
 
 /** The session id out of a `,S<sessid>` compact-tag segment on a raw P10
  * line (the `@A<time_7><msgid_14>,S<sessid>[,...]` format; see send.c). */
@@ -71,10 +97,12 @@ async function neverSees(c: Client, pattern: RegExp, ms = 1500): Promise<boolean
   }
 }
 
-/** An unauthenticated local client with draft/metadata-2, subscribed to
- * `key` so it sees its own session-targeted notify. Returns the client,
- * its nick and (once the fake server has seen its burst N) its session id. */
-async function sessionClient(fake: FakeServer, key: string, nickPrefix = 'w4se'): Promise<{ c: Client; nick: string; sessid: string }> {
+/** A real, unauthenticated local client with draft/metadata-2, living on
+ * the HUB (never on Fz) -- i.e. NOT a legitimate target of an
+ * Fz-attributed `MD !sessid` write (see the origin guard, case 7).
+ * Returns the client, its nick and (once the fake server has seen its
+ * burst N) its session id. */
+async function hubLocalClient(fake: FakeServer, nickPrefix = 'w4hl'): Promise<{ c: Client; nick: string; sessid: string }> {
   const from = fake.mark();
   const c = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
   await c.capLs();
@@ -84,10 +112,44 @@ async function sessionClient(fake: FakeServer, key: string, nickPrefix = 'w4se')
   c.register(nick);
   await c.waitForNumeric('001', 15000);
   const sessid = await sessidOfNick(fake, nick, from);
+  c.clearRawBuffer();
+  return { c, nick, sessid };
+}
+
+/** hubLocalClient, additionally subscribed to `key` so it sees its own
+ * session-targeted notify live (used by cases 2 and 3, which test
+ * "never applied" shapes the origin guard never even reaches). */
+async function sessionClient(fake: FakeServer, key: string, nickPrefix = 'w4se'): Promise<{ c: Client; nick: string; sessid: string }> {
+  const { c, nick, sessid } = await hubLocalClient(fake, nickPrefix);
   c.send(`METADATA * SUB ${key}`);
   await c.waitForLine(/ 770 /, 5000); // RPL_METADATASUBOK
   c.clearRawBuffer();
   return { c, nick, sessid };
+}
+
+/** Introduce a brand-new user ON Fz carrying `sessid` via Fz's own N
+ * line's `,S` compact-tag segment -- a legitimate target for an
+ * Fz-attributed `MD !sessid` write, since `cli_user(this)->server` really
+ * is Fz. @returns the introduced user's nick and P10 numeric. */
+function introduceSessionUser(fake: FakeServer, nick: string, sessid: string): { nick: string; numeric: string } {
+  const numeric = fake.numeric + p10b64(Math.floor(Math.random() * 4096), 3);
+  const ts = Math.floor(Date.now() / 1000);
+  const tag = `@A${p10b64(BigInt(Date.now()), 7)}${fake.msgid(Math.floor(Math.random() * 4096))},S${sessid} `;
+  fake.send(`${tag}${fake.numeric} N ${nick} 1 ${ts} fz fuzz.example +i B]AAAB ${numeric} :fake user`);
+  return { nick, numeric };
+}
+
+/** A plain local client with draft/metadata-2, for GET-only observation
+ * (no SUB, no particular nick). */
+async function plainClient(): Promise<Client> {
+  const c = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+  await c.capLs();
+  await c.capReq(['draft/metadata-2']);
+  c.capEnd();
+  c.register(uniqueNick('w4ob'));
+  await c.waitForNumeric('001', 15000);
+  c.clearRawBuffer();
+  return c;
 }
 
 /** A SASL-authenticated client with draft/metadata-2 (+batch,
@@ -144,21 +206,23 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     return c;
   }
 
-  it('1: MD !sessid applies to exactly one unauthenticated client, which sees it', async () => {
+  it('1: MD !sessid applies to an Fz-introduced user that is actually behind Fz', async () => {
     // 'v': the hub sends NO compact @A tag at all -- so no ,S sessid
     // segment either -- to a link that is not IRCv3-aware (matching
-    // fake-server.ts's own doc comment); we need the sessid off the N.
+    // fake-server.ts's own doc comment); we need to plant our own ,S tag
+    // on Fz's own N for the introduced user below.
     const fake = await fakeLink('v');
     const key = `w4s1${uniqueId().slice(0, 6)}`;
-    const { c, nick, sessid } = await sessionClient(fake, key);
-    track(c);
+    const nick = `fzu1${uniqueId().slice(0, 6)}`;
+    const sessid = `w4fzs1${uniqueId()}`;
+    introduceSessionUser(fake, nick, sessid);
+    await fake.roundTrip(); // the N above is fully processed before the next line
 
     fake.send(`${fake.numeric} MD !${sessid} ${key} * :hello-session`);
-    const notify = await c.waitForLine(new RegExp(`METADATA ${nick} ${key} \\* :hello-session`), 5000);
-    expect(notify).toBeTruthy();
-
     await fake.roundTrip();
-    expect(fake.alive).toBe(true);
+
+    const obs = track(await plainClient());
+    expect(await mdGet(obs, nick, key)).toBe('hello-session');
   });
 
   it('2: 0 matches, and >=2 matches, are neither applied nor seen', async () => {
@@ -278,5 +342,42 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     expect(anyMd).toBe(false);
 
     c.send(`METADATA * SET ${key}`); // cleanup
+  });
+
+  it('7: MD !sessid for a hub-local client is not applied, and the leaf never sees it', async () => {
+    const fake = await fakeLink('v');
+    const key = `w4o7${uniqueId().slice(0, 6)}`;
+    const { c, sessid } = await hubLocalClient(fake, 'w4o7');
+    track(c);
+
+    const since = new Date().toISOString();
+    // h lives on the HUB, not on Fz -- cli_user(h)->server is the hub's
+    // own Client, never Fz's, so the origin guard must drop this
+    // regardless of the (correct) single-match count.
+    fake.send(`${fake.numeric} MD !${sessid} ${key} * :illegal-write`);
+    await fake.roundTrip();
+    await sleep(500); // let the leaf's own log catch up
+
+    expect(await mdGet(c, '*', key)).toBeNull();
+
+    const leafLog = dockerLogsSince('nefarious2', since);
+    expect(leafLog.includes(key), 'the leaf never parsed a line naming this key').toBe(false);
+  });
+
+  it('8: an over-limit value from a legitimate sender is not applied', async () => {
+    const fake = await fakeLink('v');
+    const key = `w4o8${uniqueId().slice(0, 6)}`;
+    const nick = `fzu8${uniqueId().slice(0, 6)}`;
+    const sessid = `w4fzo8${uniqueId()}`;
+    introduceSessionUser(fake, nick, sessid);
+    await fake.roundTrip();
+
+    // FEAT_METADATA_MAX_VALUE_BYTES defaults to 300.
+    const big = 'x'.repeat(400);
+    fake.send(`${fake.numeric} MD !${sessid} ${key} * :${big}`);
+    await fake.roundTrip();
+
+    const obs = track(await plainClient());
+    expect(await mdGet(obs, nick, key)).toBeNull();
   });
 });
