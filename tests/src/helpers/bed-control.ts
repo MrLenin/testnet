@@ -8,10 +8,17 @@
  * beforeAll that touches containers, and never run them alongside anything
  * else: global setup and teardown are not safe to run concurrently.
  */
+import { expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { RawSocketClient } from './ircv3-client.js';
+
+export { LEAF_NAME } from './s2s-wire.js';
+import { LEAF_NAME } from './s2s-wire.js';
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 export function run(file: string, args: string[]): string {
   return execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -57,4 +64,47 @@ export function waitHealthy(container: string, timeoutMs: number): void {
     run('sleep', ['2']);
   }
   throw new Error(`${container} did not become healthy within ${timeoutMs}ms`);
+}
+
+/**
+ * Whether the primary's LINKS lists the leaf (the bed may link many other
+ * servers). Copied from keycloak-webhook-fanout.test.ts:209-241 so other W4
+ * tests don't each redefine it. `op`'s raw line buffer is a private field on
+ * RawSocketClient; this reaches it the same way that test does.
+ */
+export async function leafLinked(op: RawSocketClient): Promise<boolean> {
+  const lines = (op as unknown as { lines: { raw: string }[] }).lines;
+  op.clearRawBuffer();
+  const start = lines.length;
+  op.send('LINKS');
+  await op.waitForLine(/ 365 /, 8000);
+  return lines.slice(start).some((l) => / 364 /.test(l.raw) && l.raw.includes(` ${LEAF_NAME} `));
+}
+
+async function leafLinkWithin(op: RawSocketClient, want: boolean, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if ((await leafLinked(op)) === want) return true;
+    await sleep(2000);
+  }
+  return false;
+}
+
+/**
+ * Split the leaf away, run `during`, relink; the link always comes back.
+ * Unlike keycloak-webhook-fanout.test.ts's acrossASplit, this sleeps 5s
+ * after the link returns so EOB (end-of-burst) settles before the caller's
+ * assertions run -- W4's account-store sync rides EOB, not just the link.
+ */
+export async function acrossLeafSplit(hubOper: RawSocketClient, during: () => Promise<void>): Promise<void> {
+  hubOper.send(`SQUIT ${LEAF_NAME} :W4 account-state test`);
+  try {
+    expect(await leafLinkWithin(hubOper, false, 20000), 'the leaf split away').toBe(true);
+    await sleep(3000); // the leaf's dead-link detection lags the hub's SQUIT
+    await during();
+  } finally {
+    hubOper.send(`CONNECT ${LEAF_NAME}`);
+  }
+  expect(await leafLinkWithin(hubOper, true, 60000), 'the link came back').toBe(true);
+  await sleep(5000); // EOB settles
 }
