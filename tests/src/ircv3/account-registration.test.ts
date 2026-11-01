@@ -45,6 +45,7 @@ import {
   SECONDARY_SERVER,
   isSecondaryServerAvailable,
   uniqueId,
+  uniqueNick,
   getKeycloakAdminToken,
   authenticateSaslPlain,
   sendSaslPayload,
@@ -52,6 +53,7 @@ import {
   type ServerConfig,
   type IRCMessage,
 } from '../helpers/index.js';
+import { whoisAccount } from '../helpers/webhook-post.js';
 
 // ---------------------------------------------------------------------------
 // Keycloak admin REST — small local helpers targeting the real 'testnet'
@@ -349,6 +351,8 @@ async function quitAndClose(client: RawSocketClient): Promise<void> {
   client.close();
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 // =============================================================================
 // C-mode (verification OFF) -- against PRIMARY_SERVER (nefarious)
 // =============================================================================
@@ -583,6 +587,26 @@ describe('IRCv3 draft/account-registration (verification off — nefarious)', ()
     } finally {
       await quitAndClose(client);
     }
+  });
+
+  it('a REGISTER after connection registration is announced to the other servers', async () => {
+    const acct = uniqueAccount('w4reg'); const nick = uniqueNick('w4reg');
+    const c = await connectPreReg(PRIMARY_SERVER, ['draft/account-registration']);
+    try {
+      c.send('CAP END'); c.send(`NICK ${nick}`); c.send(`USER ${nick} 0 * :w4`);
+      await c.waitForLine(/ 001 /, 10000); await sleep(300);
+      c.send(`REGISTER ${acct} * ${PASSWORD}`);
+      await c.waitForParsedLine(m => m.command === 'REGISTER' && m.params[0] === 'SUCCESS', 15000);
+      trackCreatedAccount(acct);
+      const leaf = await createClientOnServer(SECONDARY_SERVER);
+      try {
+        // createClientOnServer only opens the socket -- register this probe
+        // client before WHOISing (an unregistered connection gets 451).
+        leaf.register(uniqueNick('w4regchk'));
+        await leaf.waitForNumeric('001', 10000);
+        expect(await whoisAccount(leaf, nick)).toBe(acct);
+      } finally { await quitAndClose(leaf); }
+    } finally { await quitAndClose(c); }
   });
 });
 
