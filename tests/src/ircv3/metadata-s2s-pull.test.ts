@@ -1,0 +1,282 @@
+/**
+ * W4 Task 4: the `MD !sessid` receiver and the `MD ?` pull responder
+ * (ms_metadata_session / ms_metadata_pull / mdsync_answer_pull).
+ *
+ * Tasks 8-10 add the senders of `!sessid` and `?`; today nothing on the
+ * bed emits either form, so every case here drives the hub directly
+ * through the fake P10 leaf (helpers/fake-server.ts, Connect block
+ * `fuzz.fractalrealities.net`) the way a real sender will once Tasks 8-10
+ * land:
+ *
+ *  1. `MD !<sessid> <key> * :v` applied to exactly one unauthenticated
+ *     local client, which sees the change (its own subscribed notify).
+ *  2. 0 matches, and >=2 matches (a second client introduced by the fake
+ *     server sharing the first one's session id via its own `,S` tag):
+ *     neither is applied.
+ *  3. An authenticated (SASL) client's session id is never written
+ *     through the session form -- the account form exists for that.
+ *  4. `MD ? <seq> A <account>` -- the fake server (linked IRCv3-aware,
+ *     flags `v`) gets the account's rows (including a tombstone) via
+ *     `MD =account ...`, its marker via `MR account target ts`, then
+ *     `MD . <seq>`.
+ *  5. `MD ?` whose P10 prefix is not the direct link (here: the hub's own
+ *     numeric, arriving over the fake server's connection) is ignored.
+ *  6. A pull reply never reaches a non-IRCv3-aware link (fake server
+ *     linked with no flags): nothing comes back at all, not even `MD .`.
+ *
+ * The session id for a real client comes from the hub's own burst of its
+ * N introduction to the fake server: every N carries a `,S<sessid>`
+ * compact-tag segment (bounce_set_n_sessid_hint; P10_MESSAGE_TAGS is on
+ * in data/ircd.conf and data/ircd2.conf).
+ */
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+  RawSocketClient, createRawSocketClient, PRIMARY_SERVER,
+  uniqueId, uniqueNick, uniqueChannel,
+  getTestAccount, releaseTestAccount,
+} from '../helpers/index.js';
+import { authenticateSaslPlain } from '../helpers/sasl.js';
+import { bouncerDisableHold } from '../helpers/bouncer.js';
+import { FakeServer, linkFakeServer, p10b64 } from '../helpers/fake-server.js';
+
+type Client = RawSocketClient;
+
+const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+/** The session id out of a `,S<sessid>` compact-tag segment on a raw P10
+ * line (the `@A<time_7><msgid_14>,S<sessid>[,...]` format; see send.c). */
+function sessidFromLine(line: string): string | undefined {
+  const m = line.match(/,S([^,\s]+)/);
+  return m?.[1];
+}
+
+/** Wait for the hub's burst of `nick`'s N introduction to `fake` (from
+ * index `from` on), and pull the session id off its `,S` tag. */
+async function sessidOfNick(fake: FakeServer, nick: string, from: number): Promise<string> {
+  const line = await fake.waitFor(l => new RegExp(` N ${nick} `).test(l), 10000, from);
+  const sessid = sessidFromLine(line);
+  if (!sessid) throw new Error(`no ,S segment on N line for ${nick}: ${line}`);
+  return sessid;
+}
+
+/** True if `c` does NOT see a line matching `pattern` within `ms` --
+ * the negative-result counterpart to waitForLine, for "this must not be
+ * applied/relayed" assertions. */
+async function neverSees(c: Client, pattern: RegExp, ms = 1500): Promise<boolean> {
+  try {
+    await c.waitForLine(pattern, ms);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/** An unauthenticated local client with draft/metadata-2, subscribed to
+ * `key` so it sees its own session-targeted notify. Returns the client,
+ * its nick and (once the fake server has seen its burst N) its session id. */
+async function sessionClient(fake: FakeServer, key: string, nickPrefix = 'w4se'): Promise<{ c: Client; nick: string; sessid: string }> {
+  const from = fake.mark();
+  const c = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+  await c.capLs();
+  await c.capReq(['draft/metadata-2']);
+  c.capEnd();
+  const nick = uniqueNick(nickPrefix);
+  c.register(nick);
+  await c.waitForNumeric('001', 15000);
+  const sessid = await sessidOfNick(fake, nick, from);
+  c.send(`METADATA * SUB ${key}`);
+  await c.waitForLine(/ 770 /, 5000); // RPL_METADATASUBOK
+  c.clearRawBuffer();
+  return { c, nick, sessid };
+}
+
+/** A SASL-authenticated client with draft/metadata-2 (+batch,
+ * draft/read-marker for the pull-responder cases), bouncer hold off so
+ * no ghost is left behind. */
+async function saslClient(acct: { account: string; password: string }, nick: string,
+                          caps: string[] = ['sasl', 'draft/metadata-2']): Promise<Client> {
+  const c = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+  await c.capLs();
+  await c.capReq(caps);
+  const result = await authenticateSaslPlain(c, acct.account, acct.password);
+  if (!result.success) {
+    c.close();
+    throw new Error(`SASL auth failed for ${acct.account}: ${result.error}`);
+  }
+  c.capEnd();
+  c.register(nick);
+  await c.waitForNumeric('001', 15000);
+  await bouncerDisableHold(c);
+  c.clearRawBuffer();
+  return c;
+}
+
+/** METADATA <target> GET <key>: the 761 value, or null on 766/FAIL. */
+async function mdGet(c: Client, target: string, key: string): Promise<string | null> {
+  c.clearRawBuffer();
+  c.send(`METADATA ${target} GET ${key}`);
+  const msg = await c.waitForParsedLine(
+    m => m.command === '761' || m.command === '766' || m.command === 'FAIL', 5000,
+  );
+  if (msg.command !== '761') return null;
+  return msg.trailing ?? '';
+}
+
+describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
+  const cleanup: Array<() => unknown> = [];
+  const poolAccounts: string[] = [];
+
+  afterEach(async () => {
+    for (const f of cleanup.splice(0).reverse()) {
+      try { await f(); } catch { /* */ }
+    }
+    for (const a of poolAccounts.splice(0)) releaseTestAccount(a);
+  });
+
+  async function fakeLink(flags = ''): Promise<FakeServer> {
+    const fake = await linkFakeServer({ flags });
+    cleanup.push(() => fake.squit());
+    return fake;
+  }
+
+  function track<T extends Client>(c: T): T {
+    cleanup.push(() => { try { c.send('QUIT'); } catch { /* */ } c.close(); });
+    return c;
+  }
+
+  it('1: MD !sessid applies to exactly one unauthenticated client, which sees it', async () => {
+    // 'v': the hub sends NO compact @A tag at all -- so no ,S sessid
+    // segment either -- to a link that is not IRCv3-aware (matching
+    // fake-server.ts's own doc comment); we need the sessid off the N.
+    const fake = await fakeLink('v');
+    const key = `w4s1${uniqueId().slice(0, 6)}`;
+    const { c, nick, sessid } = await sessionClient(fake, key);
+    track(c);
+
+    fake.send(`${fake.numeric} MD !${sessid} ${key} * :hello-session`);
+    const notify = await c.waitForLine(new RegExp(`METADATA ${nick} ${key} \\* :hello-session`), 5000);
+    expect(notify).toBeTruthy();
+
+    await fake.roundTrip();
+    expect(fake.alive).toBe(true);
+  });
+
+  it('2: 0 matches, and >=2 matches, are neither applied nor seen', async () => {
+    const fake = await fakeLink('v'); // needs the ,S tag on N bursts -- see case 1
+
+    // Zero matches: a session id nobody holds.
+    const key0 = `w4s2z${uniqueId().slice(0, 6)}`;
+    const { c: c0 } = await sessionClient(fake, key0, 'w4s2z');
+    track(c0);
+    fake.send(`${fake.numeric} MD !nosuchsession${uniqueId()} ${key0} * :zero-match`);
+    expect(await neverSees(c0, new RegExp(`${key0} \\* :zero-match`))).toBe(true);
+    await fake.roundTrip();
+    expect(fake.alive).toBe(true);
+
+    // >= 2 matches: a second (fake-introduced) client adopts the SAME
+    // session id via its own N's ,S tag -- now two IsUser && !IsAccount
+    // clients share it.
+    const key2 = `w4s2m${uniqueId().slice(0, 6)}`;
+    const { c: c2, sessid: sessid2 } = await sessionClient(fake, key2, 'w4s2m');
+    track(c2);
+    const remoteNick = `fzsh${uniqueId().slice(0, 6)}`;
+    const remoteNumeric = fake.numeric + p10b64(77, 3);
+    const ts = Math.floor(Date.now() / 1000);
+    const tag = `@A${p10b64(BigInt(Date.now()), 7)}${fake.msgid(50)},S${sessid2} `;
+    fake.send(`${tag}${fake.numeric} N ${remoteNick} 1 ${ts} fz fuzz.example +i B]AAAB ${remoteNumeric} :fake user`);
+    await fake.roundTrip(); // the N above is fully processed before the next line
+
+    fake.send(`${fake.numeric} MD !${sessid2} ${key2} * :multi-match`);
+    expect(await neverSees(c2, new RegExp(`${key2} \\* :multi-match`))).toBe(true);
+    await fake.roundTrip();
+    expect(fake.alive).toBe(true);
+  });
+
+  it('3: an authenticated client is never written from a session target', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink('v'); // needs the ,S tag on N bursts -- see case 1
+    const key = `w4s3${uniqueId().slice(0, 6)}`;
+    const nick = uniqueNick('w4s3');
+    const from = fake.mark();
+    const c = track(await saslClient(A, nick, ['sasl', 'draft/metadata-2']));
+    const sessid = await sessidOfNick(fake, nick, from);
+
+    fake.send(`${fake.numeric} MD !${sessid} ${key} * :should-not-apply`);
+    await fake.roundTrip();
+
+    expect(await mdGet(c, '*', key)).toBeNull();
+  });
+
+  it('4: MD ? seq A account returns rows, a tombstone, a marker and MD .', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink('v'); // IRCv3-aware: the hub will reply
+    const key1 = `w4p1${uniqueId().slice(0, 6)}`;
+    const key2 = `w4p2${uniqueId().slice(0, 6)}`;
+    const chan = uniqueChannel('w4pc');
+    const c = track(await saslClient(A, uniqueNick('w4p4'),
+      ['sasl', 'draft/metadata-2', 'batch', 'draft/read-marker']));
+
+    c.send(`METADATA * SET ${key1} :pull-value-1`);
+    await c.waitForLine(new RegExp(` 761 .*${key1}`), 5000);
+    c.send(`METADATA * SET ${key2} :temp`);
+    await c.waitForLine(new RegExp(` 761 .*${key2}`), 5000);
+    c.send(`METADATA * SET ${key2}`); // delete -> tombstone
+    await c.waitForLine(new RegExp(` 766 .*${key2}`), 5000);
+    c.send(`JOIN ${chan}`);
+    await c.waitForLine(new RegExp(` 366 \\S+ ${chan} `), 10000);
+    c.send(`MARKREAD ${chan} timestamp=2025-01-01T00:00:01.000Z`);
+    await c.waitForLine(/MARKREAD/, 5000);
+    await sleep(500); // let the stamped writes settle before pulling
+
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? 7 A ${A.account}`);
+    const row1 = await fake.waitFor(
+      l => new RegExp(`MD =${A.account} \\S+ ${key1} \\* :pull-value-1`).test(l), 10000, from);
+    const row2 = await fake.waitFor(
+      l => new RegExp(`MD =${A.account} \\S+ ${key2} D(\\s|$)`).test(l), 10000, from);
+    const marker = await fake.waitFor(
+      l => new RegExp(`MR ${A.account} ${chan} `).test(l), 10000, from);
+    const end = await fake.waitFor(l => / MD \. 7(\s|$)/.test(l), 10000, from);
+
+    expect(row1).toBeTruthy();
+    expect(row2).toBeTruthy();
+    expect(marker).toBeTruthy();
+    expect(end).toBeTruthy();
+
+    c.send(`METADATA * SET ${key1}`); // cleanup
+  });
+
+  it('5: MD ? from a non-direct source (not the link itself) is ignored', async () => {
+    const fake = await fakeLink('v');
+    const from = fake.mark();
+    // The prefix is the HUB's own numeric, not the fake server's -- sptr
+    // resolves to something other than cptr (the link this arrived on).
+    fake.send(`${fake.hubNumeric} MD ? 99 A nosuchaccount${uniqueId()}`);
+    await fake.roundTrip();
+
+    const anyReply = fake.lines.slice(from).some(l => / MD \. 99(\s|$)/.test(l));
+    expect(anyReply).toBe(false);
+    expect(fake.alive).toBe(true);
+  });
+
+  it('6: a pull reply never reaches a non-IRCv3-aware link', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink(); // no 'v' flag: not IRCv3-aware
+    const key = `w4p6${uniqueId().slice(0, 6)}`;
+    const c = track(await saslClient(A, uniqueNick('w4p6'), ['sasl', 'draft/metadata-2']));
+    c.send(`METADATA * SET ${key} :x`);
+    await c.waitForLine(new RegExp(` 761 .*${key}`), 5000);
+
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? 5 A ${A.account}`);
+    await fake.roundTrip();
+
+    const anyMd = fake.lines.slice(from).some(l => / MD [=.]/.test(l) || / MR /.test(l));
+    expect(anyMd).toBe(false);
+
+    c.send(`METADATA * SET ${key}`); // cleanup
+  });
+});
