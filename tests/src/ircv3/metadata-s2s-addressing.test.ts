@@ -282,4 +282,32 @@ describe('MD addressing across the fork link (W4)', () => {
     c.send(`PERSISTENCE PROFILE DELETE ${name}`);
     c.send('METADATA * SET zz.after');
   });
+
+  it("MD over this server's limits is not applied and opers are told (W4 Task 5)", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const nick = uniqueNick('w4big');
+    /* Lower the HUB's own METADATA_MAX_VALUE_BYTES well below the leaf's
+     * (still-default 300) so a write the leaf happily applies locally
+     * arrives at the hub, via the relayed MD, over the HUB's limit --
+     * the "limits differ between servers" case ms_metadata's nick-form
+     * branch now relays unapplied instead of silently dropping. */
+    hubOper.send('SET METADATA_MAX_VALUE_BYTES 50');
+    try {
+      const u = track(await mdClient(SECONDARY_SERVER, { nick }));
+      const big = 'a'.repeat(100);
+
+      hubOper.clearRawBuffer();
+      u.send(`METADATA * SET w4.big :${big}`);
+      await u.waitForLine(/ 761 .*w4\.big/, 5000); // the leaf applied it fine, under its own (default) limit
+
+      // mdsync_limit_notice's SNO_NETWORK notice -- throws (times out) if absent.
+      await hubOper.waitForLine(/exceeds this server's METADATA limits/, 5000);
+
+      const obs = track(await mdClient(PRIMARY_SERVER));
+      expect(await mdGet(obs, nick, 'w4.big')).toBeNull(); // relayed, but not applied on the hub
+    } finally {
+      hubOper.send('RESET METADATA_MAX_VALUE_BYTES');
+    }
+  });
 });

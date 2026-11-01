@@ -364,7 +364,7 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     expect(leafLog.includes(key), 'the leaf never parsed a line naming this key').toBe(false);
   });
 
-  it('8: an over-limit value from a legitimate sender is not applied', async () => {
+  it('8: an over-limit value from a legitimate sender is not applied, but is relayed (Task 5, W4 plan 1.8)', async () => {
     const fake = await fakeLink('v');
     const key = `w4o8${uniqueId().slice(0, 6)}`;
     const nick = `fzu8${uniqueId().slice(0, 6)}`;
@@ -374,10 +374,20 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
 
     // FEAT_METADATA_MAX_VALUE_BYTES defaults to 300.
     const big = 'x'.repeat(400);
+    const since = new Date().toISOString();
     fake.send(`${fake.numeric} MD !${sessid} ${key} * :${big}`);
     await fake.roundTrip();
 
     const obs = track(await plainClient());
     expect(await mdGet(obs, nick, key)).toBeNull();
+
+    // Task 5 (W4 plan 1.8) changed the rule from "dropped, not relayed"
+    // to "relayed, not applied" for every MD form, this one (!sessid)
+    // included: the hub's other IRCv3-aware server link (nefarious2,
+    // kept up and linked for this file's bed) must still see the line
+    // on its own wire, even though the hub itself never applied it.
+    await sleep(500); // let nefarious2's own parse log catch up
+    const leafLog = dockerLogsSince('nefarious2', since);
+    expect(leafLog.includes(key), 'nefarious2 still receives the now-relayed line').toBe(true);
   });
 });
