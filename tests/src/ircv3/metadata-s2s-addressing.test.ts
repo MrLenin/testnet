@@ -501,4 +501,89 @@ describe('MD addressing across the fork link (W4)', () => {
       x1.send(`PERSISTENCE PROFILE DELETE ${name}`);
     }
   });
+
+  /* W4 Task 8 fix round 1, I1: a mode line and a stamped write of the same
+   * key, sent in ONE socket write from a leaf user.  Only the user's own
+   * server writes the store row of a mode-synced key (single writer per
+   * mode event); a server that learns the mode from an IRCv3-aware link's
+   * M line changes memory only.  Before, the hub stored the M line's value
+   * under its OWN, later stamp, which beat the leaf's stamped row for the
+   * user's next command: the hub kept the earlier value for good (and a
+   * pull would spread it).  The hub's row is read whole over S2S. */
+
+  /** The user's own reply to a command, or a FAIL for it. */
+  async function replyOrFail(c: Client, ok: RegExp): Promise<string> {
+    return c.waitForLine(new RegExp(`${ok.source}|FAIL `), 8000);
+  }
+
+  it('MODE -b then PERSISTENCE SET ON in one write: the hub stores hold 1 (I1)', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const nick = uniqueNick('w4ib');
+    const x = track(await saslClient(SECONDARY_SERVER, A, nick, 'w4ib'));
+    try {
+      // +b first, so the -b below changes the mode and goes out as an M line.
+      x.send('PERSISTENCE SET ON');
+      expect(await replyOrFail(x, /PERSISTENCE SET ON/), 'precondition: hold on').not.toMatch(/FAIL /);
+      await sleep(1500);
+      expect(await poll(() => hubStoredValue(A.account, 'draft/persistence/hold'), (v) => v === '1', 8000),
+        'precondition: the hub stores hold 1').toBe(true);
+
+      x.clearRawBuffer();
+      x.send(`MODE ${nick} -b\r\nPERSISTENCE SET ON`);
+      expect(await replyOrFail(x, /PERSISTENCE SET ON/), 'the SET ON stands').not.toMatch(/FAIL /);
+      await sleep(1500);
+      expect(await poll(() => hubStoredValue(A.account, 'draft/persistence/hold'), (v) => v === '1', 8000),
+        "the hub stores the user's last command: hold 1").toBe(true);
+    } finally {
+      x.send('PERSISTENCE SET OFF');
+      await sleep(500);
+    }
+  });
+
+  it('MODE +b then BOUNCER SET HOLD off in one write: the hub stores hold 0 (I1)', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const nick = uniqueNick('w4ic');
+    const x = track(await saslClient(SECONDARY_SERVER, A, nick, 'w4ic')); // hold off, -b
+    expect(await poll(() => hubStoredValue(A.account, 'draft/persistence/hold'), (v) => v === '0', 8000),
+      'precondition: the hub stores hold 0').toBe(true);
+
+    x.clearRawBuffer();
+    x.send(`MODE ${nick} +b\r\nBOUNCER SET HOLD off`);
+    expect(await replyOrFail(x, /SETTINGS_UPDATED|Hold mode disabled/i), 'the HOLD off stands').not.toMatch(/FAIL /);
+    await sleep(1500);
+    expect(await poll(() => hubStoredValue(A.account, 'draft/persistence/hold'), (v) => v === '0', 8000),
+      "the hub stores the user's last command: hold 0").toBe(true);
+  });
+
+  it('MODE -i then METADATA SET umode.invisible in one write: the hub stores the SET (I1)', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const nick = uniqueNick('w4ii');
+    const x = track(await saslClient(SECONDARY_SERVER, A, nick, 'w4ii'));
+    try {
+      // +i first, so the -i below changes the mode and goes out as an M line.
+      x.send(`MODE ${nick} +i`);
+      await sleep(1500);
+      expect(await poll(() => hubStoredValue(A.account, 'umode.invisible'), (v) => v === '1', 8000),
+        'precondition: the hub stores umode.invisible 1').toBe(true);
+
+      x.clearRawBuffer();
+      x.send(`MODE ${nick} -i\r\nMETADATA * SET umode.invisible :1`);
+      await x.waitForLine(/ 761 .*umode\.invisible/, 5000);
+      await sleep(1500);
+      expect(await poll(() => hubStoredValue(A.account, 'umode.invisible'), (v) => v === '1', 8000),
+        "the hub stores the user's last command: umode.invisible 1").toBe(true);
+    } finally {
+      x.send(`MODE ${nick} -i`);
+      await sleep(500);
+    }
+  });
 });
