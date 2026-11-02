@@ -982,11 +982,33 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect(now, 'a new one').not.toBe(sess);
     const umode = await reply(p, `MODE ${X}`, r => / 221 /.test(r));
     expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
-    // The hub parsed no METADATA hold 0 for P from the leaf (the only fork
-    // link it has on this bed; the slot never sees the key).
-    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD ${reEscape(X)} draft/persistence/hold P :0$`, 'i');
+    // The hub parsed no METADATA hold 0 for the account from the leaf (the
+    // only fork link it has on this bed; the slot never sees the key).
+    // Since d86c41a5/9b0d9177 this tell goes by account ("*<account>"),
+    // never by nick, so that is the form a regression would reappear in.
+    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD \\*${reEscape(account)} draft/persistence/hold P :0$`, 'i');
     expect(parsedServerLines(HUB_CONTAINER, sinceIso).filter(l => md.test(l)),
-      'the leaf sent no hold 0 for P').toEqual([]);
+      'the leaf sent no hold 0 for the account').toEqual([]);
+
+    // Positive control: a genuine device trigger on the leaf DOES produce
+    // this same account-form line in this same capture (HUB_CONTAINER's
+    // wire), proving the negative assertion above is live -- not vacuously
+    // true because the capture or the regex never sees this tell at all.
+    const since2 = new Date().toISOString();
+    const { host: leafHost, port: leafPort } = leafAddress();
+    const ra = await createSaslBouncerClient(account, password,
+      { host: leafHost, port: leafPort, nick: uniqueNick('mfc') });
+    const a = ra.client;
+    bouncers.push(a);
+    await sleep(1000);
+    expect((await bouncerInfo(a))?.sessionId, "the control device joins P's current session").toBe(now);
+    expect(await reply(a, `MODE ${X} +b`, r => / MODE /.test(r) || / FAIL /.test(r) || / 50[12] /.test(r)),
+      'the leaf device took +b').not.toMatch(/FAIL/);
+    await sleep(1500);
+    const mdOn = new RegExp(`^(?:@\\S+ )?\\S+ MD \\*${reEscape(account)} draft/persistence/hold P :1$`, 'i');
+    expect(parsedServerLines(HUB_CONTAINER, since2).filter(l => mdOn.test(l)),
+      'control: a genuine device +b DOES reach this capture, so the assertion above is not blind').toHaveLength(1);
+
     await noDrift(ops.hubOp, ops.leafOp, 'after -b and +b');
   }, 120_000);
 
