@@ -84,7 +84,15 @@ export async function leafLinked(op: RawSocketClient): Promise<boolean> {
 async function leafLinkWithin(op: RawSocketClient, want: boolean, ms: number): Promise<boolean> {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    if ((await leafLinked(op)) === want) return true;
+    // leafLinked's own waitForLine can time out and throw -- e.g. the
+    // hub's periodic chathistory-purge stall (17-21s, once per 300s tick)
+    // delaying this LINKS reply past its 8s wait. This loop exists
+    // precisely to retry past a transient miss, so a single throw here
+    // is "not yet", not a reason to abort the whole wait (found 2026-11-02
+    // debugging W4 Task 9's much longer acrossLeafSplit callers).
+    try {
+      if ((await leafLinked(op)) === want) return true;
+    } catch { /* transient miss -- retry */ }
     await sleep(2000);
   }
   return false;
