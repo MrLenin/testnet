@@ -995,7 +995,6 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     // this same account-form line in this same capture (HUB_CONTAINER's
     // wire), proving the negative assertion above is live -- not vacuously
     // true because the capture or the regex never sees this tell at all.
-    const since2 = new Date().toISOString();
     const { host: leafHost, port: leafPort } = leafAddress();
     const ra = await createSaslBouncerClient(account, password,
       { host: leafHost, port: leafPort, nick: uniqueNick('mfc') });
@@ -1003,12 +1002,22 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     bouncers.push(a);
     await sleep(1000);
     expect((await bouncerInfo(a))?.sessionId, "the control device joins P's current session").toBe(now);
-    expect(await reply(a, `MODE ${X} +b`, r => / MODE /.test(r) || / FAIL /.test(r) || / 50[12] /.test(r)),
-      'the leaf device took +b').not.toMatch(/FAIL/);
+    a.send(`MODE ${X} -y`);   // the +y below then changes the flag
     await sleep(1500);
-    const mdOn = new RegExp(`^(?:@\\S+ )?\\S+ MD =${reEscape(account)} \\S+ draft/persistence/hold P :1$`, 'i');
+    const since2 = new Date().toISOString();
+    // The device's mode must really change a flag: since the push-2 final
+    // fix wave (M-d) a letter that leaves its flag where it was -- a +b on
+    // a session already +b, whose row already says 1 -- writes no row.
+    // +y is a mode-synced key the device path writes the same way
+    // (umode_md_write's device case), in the same account form.
+    expect(await reply(a, `MODE ${X} +y`, r => / MODE /.test(r) || / FAIL /.test(r) || / 50[12] /.test(r)),
+      'the leaf device took +y').not.toMatch(/FAIL/);
+    await sleep(1500);
+    const mdOn = new RegExp(`^(?:@\\S+ )?\\S+ MD =${reEscape(account)} \\S+ chathistory\\.pm \\* :0$`, 'i');
     expect(parsedServerLines(HUB_CONTAINER, since2).filter(l => mdOn.test(l)),
-      'control: a genuine device +b DOES reach this capture, so the assertion above is not blind').toHaveLength(1);
+      'control: a genuine device mode change DOES reach this capture, so the assertion above is not blind').toHaveLength(1);
+    a.send(`MODE ${X} -y`);
+    await sleep(1000);
 
     await noDrift(ops.hubOp, ops.leafOp, 'after -b and +b');
   }, 120_000);
