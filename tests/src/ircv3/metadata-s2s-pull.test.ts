@@ -37,6 +37,16 @@
  *     row's next delivery (10); nested interruptions discard every
  *     interrupted row, not only the latest (11).
  *
+ * (Task 10 fix round 1 -- "a newest row sorting last in raw key order
+ * still reaches a pull once the account has 128+ rows" -- is covered by
+ * metadata_lww_cmocka's test_topn_more_than_cap_newest_last, not a case
+ * here: bulk-writing 260+ rows to reproduce it on the bed hit this
+ * server's per-client read pacing unpredictably under this session's
+ * Valgrind-slowed build, closer to environmental flakiness than a
+ * reproducible bed case worth keeping; case 4 above already exercises
+ * the real fix against this shared pool account's own organic 128+
+ * historical rows.)
+ *
  * The session id for a real HUB-local client comes from the hub's own
  * burst of its N introduction to the fake server: every N carries a
  * `,S<sessid>` compact-tag segment (bounce_set_n_sessid_hint;
