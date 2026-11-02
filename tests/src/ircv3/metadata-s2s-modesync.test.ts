@@ -22,6 +22,7 @@
  * Needs the linked bed (nefarious2); skips when the leaf is unreachable.
  */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import {
   RawSocketClient,
   createClientOnServer,
@@ -40,6 +41,9 @@ import {
   createSaslBouncerClient,
 } from '../helpers/bouncer.js';
 import { leafAddress } from '../helpers/webhook-post.js';
+import { linkFakeServer } from '../helpers/fake-server.js';
+import { IRC_OPER } from '../helpers/x3-client.js';
+import { createRawSocketClient } from '../helpers/ircv3-client.js';
 
 type Client = RawSocketClient;
 
@@ -101,6 +105,60 @@ async function poll<T>(fn: () => Promise<T> | T, ok: (v: T) => boolean, ms: numb
     await sleep(500);
   }
   return false;
+}
+
+/** The combined stdout+stderr of `docker logs --since <since> <container>`
+ * (the ircd logs every parsed S2S line at DEBUG: "Server Parsing: ..."). */
+function dockerLogsSince(container: string, since: string): string {
+  const r = spawnSync('docker', ['logs', '--since', since, container], { encoding: 'utf8' });
+  return (r.stdout ?? '') + (r.stderr ?? '');
+}
+
+/** An oper on host:port. */
+async function oper(host: string, port: number): Promise<Client> {
+  const c = await createRawSocketClient(host, port);
+  await c.capLs();
+  c.capEnd();
+  c.register(uniqueNick('w4op'));
+  await c.waitForNumeric('001', 15000);
+  await sleep(1000);
+  c.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+  await c.waitForLine(/ 381 /, 5000);
+  return c;
+}
+
+/** The hub's STORED value of `account`'s `key`, read whole over S2S by a
+ * fake P10 leaf's pull (`MD ? <seq> R`, pieces reassembled); null when no
+ * live row. */
+async function hubStoredValue(account: string, key: string): Promise<string | null> {
+  const fake = await linkFakeServer({ flags: 'v' });
+  try {
+    const seq = Math.floor(Math.random() * 1e6);
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? ${seq} R ${account}`);
+    await fake.waitFor((l) => new RegExp(` MD \\. ${seq}(\\s|$)`).test(l), 10000, from);
+    const row = new RegExp(`MD =${reEscape(account)} \\S+ ${reEscape(key)} (\\S+)(?: :(.*))?$`, 'i');
+    let acc = '';
+    let value: string | null = null;
+    for (const line of fake.lines.slice(from)) {
+      const m = line.match(row);
+      if (!m) continue;
+      if (m[1] === 'D') { acc = ''; value = null; continue; }
+      acc += m[2] ?? '';
+      if (!m[1].endsWith('+')) { value = acc; acc = ''; }
+    }
+    return value;
+  } finally {
+    await fake.squit();
+  }
+}
+
+/** `c`'s own user modes (221 RPL_UMODEIS for MODE <nick>). */
+async function ownModes(c: Client, nick: string): Promise<string> {
+  c.clearRawBuffer();
+  c.send(`MODE ${nick}`);
+  const line = await c.waitForLine(/ 221 /, 5000);
+  return line.split(' ').slice(3).join(' ').replace(/^:/, '');
 }
 
 describe('mode-synced keys: account-wide, echoed (W4 Task 8 fix round 2)', () => {
@@ -233,5 +291,123 @@ describe('mode-synced keys: account-wide, echoed (W4 Task 8 fix round 2)', () =>
     expect(modeLines(dLeaf.client, p.nick, '+i', fromL), 'the leaf device: one MODE +i').toHaveLength(1);
     p.client.send(`MODE ${p.nick} -i`);
     await sleep(1000);
+  });
+
+  /* Fix round 3 (re-review of rounds 1 and 2). */
+
+  it("N1: a leaf device subscribed to the hold key is told when its hub primary sets it", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const p = await createSaslBouncerClient(A.account, A.password, { nick: uniqueNick('w4n1') });
+    bouncers.push(p.client);
+    expect(await bouncerEnableHold(p.client), 'P turns hold on').toBe(true);
+    const sess = (await bouncerInfo(p.client))?.sessionId ?? '';
+    const { host, port } = leafAddress();
+    const d = await createSaslBouncerClient(A.account, A.password,
+      { host, port, nick: uniqueNick('w4n1d'), extraCaps: ['draft/metadata-2', 'batch'] });
+    bouncers.push(d.client);
+    await sleep(1500);
+    expect((await bouncerInfo(d.client))?.sessionId, "D is P's device on the leaf").toBe(sess);
+    d.client.clearRawBuffer();
+    d.client.send('METADATA * SUB draft/persistence/hold');
+    await d.client.waitForLine(/ 770 /, 5000);
+
+    const from = d.client.allLines.length;
+    p.client.send('PERSISTENCE SET ON');
+    expect(await poll(() => d.client.allLines.slice(from)
+      .filter((l) => / METADATA \S+ draft\/persistence\/hold /i.test(l)).length, (n) => n >= 1, 8000),
+      'the device gets a METADATA line for draft/persistence/hold').toBe(true);
+  });
+
+  it("N2: with DERESTRICT_HIDECHANS off, an unprivileged user's +p is refused, writes no row, and METADATA SET umode.nochan does not grant it", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const { host, port } = leafAddress();
+    const hubOp = track(await oper(PRIMARY_SERVER.host, PRIMARY_SERVER.port));
+    const leafOp = track(await oper(host, port));
+    hubOp.send('SET DERESTRICT_HIDECHANS FALSE');
+    leafOp.send('SET DERESTRICT_HIDECHANS FALSE');
+    await sleep(1000);
+    try {
+      const x = await saslClient(SECONDARY_SERVER, A, uniqueNick('w4n2'));
+      track(x.c);
+      x.c.send('METADATA * SET umode.nochan');
+      x.c.send(`MODE ${x.nick} -p`);
+      await sleep(1500);
+
+      const from = x.c.allLines.length;
+      x.c.send(`MODE ${x.nick} +p`);
+      await sleep(2000);
+      expect(modeLines(x.c, x.nick, '+p', from), 'no MODE +p told').toHaveLength(0);
+      expect(await ownModes(x.c, x.nick), 'x is not +p').not.toMatch(/p/);
+      expect(await hubStoredValue(A.account, 'umode.nochan'), 'no umode.nochan=1 row').not.toBe('1');
+
+      const from2 = x.c.allLines.length;
+      x.c.send('METADATA * SET umode.nochan :1');
+      await x.c.waitForLine(/ 761 .*umode\.nochan/, 5000);
+      await sleep(2000);
+      expect(modeLines(x.c, x.nick, '+p', from2), 'METADATA SET: no MODE +p told').toHaveLength(0);
+      expect(await ownModes(x.c, x.nick), 'METADATA SET did not grant +p').not.toMatch(/p/);
+      x.c.send('METADATA * SET umode.nochan');
+      await sleep(500);
+    } finally {
+      hubOp.send('RESET DERESTRICT_HIDECHANS');
+      leafOp.send('RESET DERESTRICT_HIDECHANS');
+      await sleep(500);
+    }
+  });
+
+  it("M-a: a leaf device's hold flag follows its hub primary's PERSISTENCE SET DEFAULT / ON", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const p = await createSaslBouncerClient(A.account, A.password, { nick: uniqueNick('w4ma') });
+    bouncers.push(p.client);
+    expect(await bouncerEnableHold(p.client), 'P turns hold on').toBe(true);
+    const sess = (await bouncerInfo(p.client))?.sessionId ?? '';
+    const { host, port } = leafAddress();
+    const d = await createSaslBouncerClient(A.account, A.password, { host, port, nick: uniqueNick('w4mad') });
+    bouncers.push(d.client);
+    await sleep(1500);
+    expect((await bouncerInfo(d.client))?.sessionId, "D is P's device on the leaf").toBe(sess);
+
+    p.client.send('PERSISTENCE SET DEFAULT');
+    await sleep(2000);
+    expect(await ownModes(d.client, d.nick), 'DEFAULT: the device is -b').not.toMatch(/b/);
+    expect((await bouncerInfo(d.client))?.holdSource, 'DEFAULT: the device reads no account setting').not.toBe('account');
+
+    p.client.send('PERSISTENCE SET ON');
+    await sleep(2000);
+    expect(await ownModes(d.client, d.nick), 'ON: the device is +b').toMatch(/b/);
+    const info = await bouncerInfo(d.client);
+    expect(`${info?.hold}(${info?.holdSource})`, 'ON: the device reads the account setting on').toBe('on(account)');
+  });
+
+  it("N3: the user's own M line reaches the hub before the account row for the same MODE", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const x = await saslClient(SECONDARY_SERVER, A, uniqueNick('w4n3'));
+    track(x.c);
+    x.c.send(`MODE ${x.nick} -i`);
+    await sleep(1500);
+
+    const since = new Date(Date.now() - 1000).toISOString();
+    x.c.send(`MODE ${x.nick} +i`);
+    await sleep(2500);
+    const lines = dockerLogsSince('nefarious', since).split('\n').filter((l) => l.includes('Server Parsing:'));
+    const mIdx = lines.findIndex((l) => new RegExp(` M ${reEscape(x.nick)} :?\\+i`, 'i').test(l));
+    const rowIdx = lines.findIndex((l) => new RegExp(` MD =${reEscape(A.account)} \\S+ umode\\.invisible `, 'i').test(l));
+    expect(mIdx, "the hub parsed the user's M +i").toBeGreaterThanOrEqual(0);
+    expect(rowIdx, 'the hub parsed the umode.invisible row').toBeGreaterThanOrEqual(0);
+    expect(mIdx, 'the M line came first').toBeLessThan(rowIdx);
+    x.c.send(`MODE ${x.nick} -i`);
+    await sleep(500);
   });
 });
