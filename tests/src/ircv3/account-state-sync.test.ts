@@ -44,6 +44,7 @@ import { authenticateSaslPlain } from '../helpers/sasl.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import { leafAddress } from '../helpers/webhook-post.js';
 import { acrossLeafSplit } from '../helpers/bed-control.js';
+import { SLOT, LEAF_NAME, ensureLinked } from '../helpers/s2s-wire.js';
 import { execFileSync } from 'node:child_process';
 
 type Client = RawSocketClient;
@@ -70,6 +71,59 @@ async function saslClient(server: ServerConfig, acct: { account: string; passwor
   await client.waitForNumeric('001', 15000);
   await bouncerDisableHold(client);
   return client;
+}
+
+/** An unauthenticated client with draft/metadata-2 (plus batch, matching
+ * the sibling metadata-s2s-addressing.test.ts's own mdClient): used as an
+ * outside observer of an account's rows without being party to the
+ * split/relink sequence itself. */
+async function mdClient(server: ServerConfig, opts?: { nick?: string; ident?: string }): Promise<Client> {
+  const client = await createClientOnServer(server);
+  await client.capLs();
+  await client.capReq(['draft/metadata-2', 'batch']);
+  client.capEnd();
+  client.register(opts?.nick ?? uniqueNick('w4o'), opts?.ident);
+  await client.waitForNumeric('001', 15000);
+  return client;
+}
+
+/** W4 Task 10 Step 1b (hard mode, [[bed-restart-hard-mode]]): gates the
+ * simultaneous-restart case, which knocks every other test on the bed
+ * offline for the duration of the restart. */
+const RUN_RESTART_TESTS = process.env.RUN_RESTART_TESTS === '1';
+
+/** Wait for `container` to report healthy, then confirm its IRC port
+ * actually answers CAP LS -- "healthy" alone can precede the listener
+ * being ready to accept (mirrors bouncer-channel-restart.test.ts's
+ * waitForNefariousReady, generalized to either fork container). */
+async function waitForContainerReady(container: string, server: ServerConfig, timeoutMs = 90_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const status = execFileSync(
+        'docker', ['inspect', '-f', '{{.State.Health.Status}}', container],
+        { encoding: 'utf8' },
+      ).trim();
+      if (status === 'healthy') {
+        let probe: Client | null = null;
+        try {
+          probe = await createRawSocketClient(server.host, server.port);
+          await Promise.race([
+            probe.capLs(),
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cap ls timeout')), 3000)),
+          ]);
+          probe.capEnd();
+          probe.send('QUIT');
+          probe.close();
+          return;
+        } catch {
+          if (probe) probe.close();
+        }
+      }
+    } catch { /* docker inspect failed -- mid-restart */ }
+    await sleep(500);
+  }
+  throw new Error(`${container} did not become ready within ${timeoutMs}ms`);
 }
 
 /** METADATA <target> GET <key>: the 761 value, or null on 766/FAIL. */
@@ -264,4 +318,155 @@ describe('Account store across a split (W4)', () => {
     // 61s dedup-window wait + up to ~296s purge-tick alignment wait (worst
     // case, see waitForPurgeWindow) + the split sequence + assertions.
     }, 540_000);
+
+  /**
+   * W4 Task 10: the EOB (end-of-burst) re-pull.  mdsync_on_attach's pull
+   * is self-gated off while the introducing link is still mid-burst
+   * (metadata_sync.c's own comment: "a pull now would race the burst
+   * rather than fill a real gap"), and a burst itself carries no
+   * tombstones -- so a write made and then immediately undone (a DELETE,
+   * or a CLEAR) during a split, on the side that's cut off, would
+   * otherwise leave the OTHER side holding the stale live value forever
+   * once the link heals: the reintroducing burst re-attaches the account
+   * from local store (stale), and the one pull that would have asked a
+   * question is the one this task adds -- ms_end_of_burst's
+   * mdsync_link_eob(), which asks the just-relinked peer about every
+   * attached account once burst (not just attach) completes.
+   *
+   * Both cases write on the LEAF (cut off from the hub by the split) and
+   * observe from the HUB by nick -- the nick is gone from the hub's
+   * table for the duration of the split (SQUIT kills every client
+   * behind the squit link) and comes back only once `acrossLeafSplit`'s
+   * relink + burst finishes, so the post-split GET is necessarily
+   * reading the freshly re-attached (burst) + re-pulled (EOB) state, not
+   * some stale cached client object.
+   */
+  it('a delete made during a split survives the relink', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const X = uniqueNick('w4d');
+    const key = `w4.del.${uniqueId()}`;
+
+    const l = track(await saslClient(SECONDARY_SERVER, A, X, 'w4d'));
+    l.send(`METADATA * SET ${key} :old`);
+    await l.waitForLine(new RegExp(` 761 .*${key.replace(/\./g, '\\.')}`), 5000);
+
+    const obs = track(await mdClient(PRIMARY_SERVER));
+    expect(await poll(() => mdGet(obs, X, key), (v) => v === 'old', 5000)).toBe(true);
+
+    await acrossLeafSplit(hubOper, async () => {
+      l.send(`METADATA * SET ${key}`); // delete, still cut off from the hub
+      await sleep(500);
+    });
+
+    expect(await poll(() => mdGet(obs, X, key), (v) => v === null, 10000)).toBe(true);
+  }, 180_000);
+
+  it('a METADATA CLEAR during a split stays cleared after the relink', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const X = uniqueNick('w4c');
+    const id = uniqueId();
+    const keys = [`w4.c1.${id}`, `w4.c2.${id}`];
+
+    const l = track(await saslClient(SECONDARY_SERVER, A, X, 'w4c'));
+    for (const k of keys) {
+      l.send(`METADATA * SET ${k} :old`);
+      await l.waitForLine(new RegExp(` 761 .*${k.replace(/\./g, '\\.')}`), 5000);
+    }
+
+    const obs = track(await mdClient(PRIMARY_SERVER));
+    expect(await poll(() => mdGet(obs, X, keys[1]), (v) => v === 'old', 5000)).toBe(true);
+
+    await acrossLeafSplit(hubOper, async () => {
+      l.send('METADATA * CLEAR'); // still cut off from the hub
+      await sleep(500);
+    });
+
+    for (const k of keys) {
+      expect(await poll(() => mdGet(obs, X, k), (v) => v === null, 10000), k).toBe(true);
+    }
+  }, 180_000);
+
+  /**
+   * W4 Task 10 Step 1b (hard mode, coordinator review 2026-10-24,
+   * [[bed-restart-hard-mode]]): the EOB re-pull must also resolve a
+   * genuine two-sided conflict -- both servers wrote the SAME key for
+   * the SAME account while split, each only knowing its own write --
+   * once a simultaneous restart of BOTH fork containers forces a clean
+   * relink (no graceful SQUIT/CONNECT, no surviving in-memory state).
+   * LWW must pick the leaf's value (written second, so strictly newer)
+   * on both sides once their EOB queues exchange "=account" rows.
+   *
+   * Gated behind RUN_RESTART_TESTS=1: `docker restart nefarious
+   * nefarious2` knocks every other test on the bed offline for the
+   * duration. Never `down`, never `-v` (feedback_never_down_v).  Ranks
+   * below the two prod-shape cases above per the coordinator review: a
+   * failure only here does not block the task.
+   */
+  it('w4.hm set differently on hub and leaf during a split survives a simultaneous restart of both fork servers (hard mode)',
+    async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+    if (!RUN_RESTART_TESTS) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const key = `w4.hm.${uniqueId()}`;
+
+    // Split the leaf off, then write on each side while it's cut off --
+    // the leaf's write (second) must end up strictly newer.
+    hubOper.send(`SQUIT ${LEAF_NAME} :W4 Task 10 hard mode`);
+    await sleep(3000); // the leaf's dead-link detection lags the hub's SQUIT
+
+    const h = track(await saslClient(PRIMARY_SERVER, A, uniqueNick('w4ha'), 'w4ha'));
+    h.send(`METADATA * SET ${key} :a`);
+    await h.waitForLine(new RegExp(` 761 .*${key.replace(/\./g, '\\.')}`), 5000);
+    h.send('QUIT');
+
+    await sleep(1100); // the leaf's write strictly newer (HLC ms resolution)
+
+    const l = track(await saslClient(SECONDARY_SERVER, A, uniqueNick('w4hb'), 'w4hb'));
+    l.send(`METADATA * SET ${key} :b`);
+    await l.waitForLine(new RegExp(` 761 .*${key.replace(/\./g, '\\.')}`), 5000);
+    l.send('QUIT');
+
+    // Both fork servers down together -- neither side's in-memory state,
+    // nor the dead hubOper socket, survives this.
+    execFileSync('docker', ['restart', 'nefarious', 'nefarious2'], { encoding: 'utf8' });
+
+    await waitForContainerReady('nefarious', PRIMARY_SERVER, 120_000);
+    await waitForContainerReady('nefarious2', SECONDARY_SERVER, 120_000);
+
+    // The EOB re-pull walks GlobalClientList for ATTACHED accounts
+    // (mdsync_link_eob's own contract) -- both test clients above
+    // already QUIT before the restart, and the restart itself drops
+    // every other connection regardless, so without this nobody is
+    // attached to A anywhere once the servers come back and nothing
+    // would ever ask either side about it. Re-attach it on the hub
+    // BEFORE relinking: once the leaf's burst to the hub ends, the
+    // hub's mdsync_link_eob sees A attached (this client) and queues
+    // it, pulling the leaf's (newer, stored-only) value.
+    hubOper = await operClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+    const h2 = track(await saslClient(PRIMARY_SERVER, A, uniqueNick('w4hc'), 'w4hc'));
+
+    await ensureLinked(hubOper, SLOT.name);
+    await ensureLinked(hubOper, LEAF_NAME);
+
+    // Burst convergence + X3 reconnect pad (same 35s as
+    // bouncer-oper-restart.test.ts/bouncer-channel-restart.test.ts), plus
+    // whatever's left of the EOB re-pull itself.
+    await sleep(35_000);
+    void h2;
+
+    const obsHub = track(await mdClient(PRIMARY_SERVER));
+    const obsLeaf = track(await mdClient(SECONDARY_SERVER));
+    expect(await poll(() => mdGet(obsHub, A.account, key), (v) => v === 'b', 20_000),
+      'the hub answers b').toBe(true);
+    expect(await poll(() => mdGet(obsLeaf, A.account, key), (v) => v === 'b', 20_000),
+      'the leaf answers b').toBe(true);
+  }, 300_000);
 });
