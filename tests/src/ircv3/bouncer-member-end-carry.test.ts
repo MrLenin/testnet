@@ -984,9 +984,10 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect(umode, 'P is +b').toMatch(/ 221 \S+ :?\+\S*b/);
     // The hub parsed no METADATA hold 0 for the account from the leaf (the
     // only fork link it has on this bed; the slot never sees the key).
-    // Since d86c41a5/9b0d9177 this tell goes by account ("*<account>"),
-    // never by nick, so that is the form a regression would reappear in.
-    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD \\*${reEscape(account)} draft/persistence/hold P :0$`, 'i');
+    // Since d86c41a5/9b0d9177 this tell goes by account, never by nick;
+    // since W4 Task 8 as the stamped row ("=<account> <stamp>"), so that
+    // is the form a regression would reappear in.
+    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD =${reEscape(account)} \\S+ draft/persistence/hold P :0$`, 'i');
     expect(parsedServerLines(HUB_CONTAINER, sinceIso).filter(l => md.test(l)),
       'the leaf sent no hold 0 for the account').toEqual([]);
 
@@ -1005,7 +1006,7 @@ describe("bouncer: a member's end of a session is carried to the server that hol
     expect(await reply(a, `MODE ${X} +b`, r => / MODE /.test(r) || / FAIL /.test(r) || / 50[12] /.test(r)),
       'the leaf device took +b').not.toMatch(/FAIL/);
     await sleep(1500);
-    const mdOn = new RegExp(`^(?:@\\S+ )?\\S+ MD \\*${reEscape(account)} draft/persistence/hold P :1$`, 'i');
+    const mdOn = new RegExp(`^(?:@\\S+ )?\\S+ MD =${reEscape(account)} \\S+ draft/persistence/hold P :1$`, 'i');
     expect(parsedServerLines(HUB_CONTAINER, since2).filter(l => mdOn.test(l)),
       'control: a genuine device +b DOES reach this capture, so the assertion above is not blind').toHaveLength(1);
 

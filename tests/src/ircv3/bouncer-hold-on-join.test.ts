@@ -1171,9 +1171,9 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     expect((await bouncerInfo(p))?.hold, "P's hold preference on the hub").toBe('on');
     expect((await bouncerInfo(p))?.sessionId, 'the session stands').toBe(sess);
     // The leaf told it (its own server; the hub parsed the line from the
-    // leaf). Since d86c41a5/9b0d9177 this tell goes by account
-    // ("*<account>"), never by nick.
-    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD \\*${reEscape(account)} draft/persistence/hold P :1$`, 'i');
+    // leaf). Since d86c41a5/9b0d9177 this tell goes by account, never by
+    // nick; since W4 Task 8 as the stamped row ("=<account> <stamp>").
+    const md = new RegExp(`^(?:@\\S+ )?\\S+ MD =${reEscape(account)} \\S+ draft/persistence/hold P :1$`, 'i');
     expect(parsedServerLines('nefarious', since).filter(l => md.test(l)), 'the leaf sent hold 1').toHaveLength(1);
     await countersMatch(hubOp, leafOp, hubZ0, leafZ0,
       [{ role: 'live', home: HUB_NAME }, { role: 'alias', home: LEAF_NAME }], 'after the device +b');

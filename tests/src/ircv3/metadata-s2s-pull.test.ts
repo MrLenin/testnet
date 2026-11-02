@@ -31,6 +31,11 @@
  *  8. (security fix round 1, MEDIUM) an over-limit value from a
  *     legitimate sender (an Fz-introduced user, same shape as case 1) is
  *     not applied.
+ *  9-11. (W4 push-1 fix-wave N3) stamped-row reassembly against a
+ *     non-compliant sender: a head with no flags token does not leave its
+ *     tail to be merged (9); a refused last piece does not swallow the
+ *     row's next delivery (10); nested interruptions discard every
+ *     interrupted row, not only the latest (11).
  *
  * The session id for a real HUB-local client comes from the hub's own
  * burst of its N introduction to the fake server: every N carries a
@@ -389,5 +394,82 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     await sleep(500); // let nefarious2's own parse log catch up
     const leafLog = dockerLogsSince('nefarious2', since);
     expect(leafLog.includes(key), 'nefarious2 still receives the now-relayed line').toBe(true);
+  });
+
+  /* W4 push-1 fix-wave N3: the stamped "=account" row's chunk reassembly
+   * against a NON-compliant sender (a compliant one never interleaves two
+   * rows' pieces on one link, never drops a flags token). Rows go to a
+   * pool account with a live client on the hub, read back with GET *. */
+
+  /** A stamp the hub will not refuse as ahead of its clock (same host). */
+  function stampNow(offsetMs = 0): string {
+    return `${Date.now() + offsetMs}.0.4093`;
+  }
+
+  it('9: a row whose head has no flags token is not merged from its tail (N3(c))', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink('v');
+    const key = `w4n3c${uniqueId().slice(0, 6)}`;
+    const c = track(await saslClient(A, uniqueNick('w4n3c'), ['sasl', 'draft/metadata-2']));
+    const st = stampNow();
+
+    fake.send(`${fake.numeric} MD =${A.account} ${st} ${key}`);          // head: no flags token
+    fake.send(`${fake.numeric} MD =${A.account} ${st} ${key} * :tail`);  // its tail
+    await fake.roundTrip();
+    expect(await mdGet(c, '*', key), "the tail was not taken as the row's whole value").toBeNull();
+
+    // Positive control: a whole row (a newer stamp) on the same link is taken.
+    fake.send(`${fake.numeric} MD =${A.account} ${stampNow(1)} ${key} * :whole`);
+    await fake.roundTrip();
+    expect(await mdGet(c, '*', key)).toBe('whole');
+    fake.send(`${fake.numeric} MD =${A.account} ${stampNow(2)} ${key} D`); // cleanup
+    await fake.roundTrip();
+  });
+
+  it("10: a refused last piece does not swallow the row's next delivery (N3(b))", async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink('v');
+    const key = `w4n3b${uniqueId().slice(0, 6)}`;
+    const c = track(await saslClient(A, uniqueNick('w4n3b'), ['sasl', 'draft/metadata-2']));
+    const st = stampNow();
+
+    // "x" is no flags token, and a one-character token carries no "+":
+    // refused, and no piece of the row follows it.
+    fake.send(`${fake.numeric} MD =${A.account} ${st} ${key} x :v1`);
+    await fake.roundTrip();
+    expect(await mdGet(c, '*', key), 'the refused line was not applied').toBeNull();
+    // The same row again, well-formed: taken, not swallowed.
+    fake.send(`${fake.numeric} MD =${A.account} ${st} ${key} * :v1`);
+    await fake.roundTrip();
+    expect(await mdGet(c, '*', key)).toBe('v1');
+    fake.send(`${fake.numeric} MD =${A.account} ${stampNow(1)} ${key} D`); // cleanup
+    await fake.roundTrip();
+  });
+
+  it('11: nested interruptions discard each interrupted row (N3(a))', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const fake = await fakeLink('v');
+    const id = uniqueId().slice(0, 6);
+    const kx = `w4n3x${id}`, ky = `w4n3y${id}`, kz = `w4n3z${id}`;
+    const c = track(await saslClient(A, uniqueNick('w4n3a'), ['sasl', 'draft/metadata-2']));
+    const st = stampNow();
+    const md = (k: string, flags: string, piece: string) =>
+      fake.send(`${fake.numeric} MD =${A.account} ${st} ${k} ${flags} :${piece}`);
+
+    md(kx, '*+', 'xh'); // X starts
+    md(ky, '*+', 'yh'); // Y interrupts X
+    md(kz, '*+', 'zh'); // Z interrupts Y
+    md(kx, '*', 'xt');  // X's tail
+    md(ky, '*', 'yt');  // Y's tail
+    md(kz, '*', 'zt');  // Z completes
+    await fake.roundTrip();
+    expect(await mdGet(c, '*', kx), "X's tail was not taken as X's whole value").toBeNull();
+    expect(await mdGet(c, '*', ky), "Y's tail was not taken as Y's whole value").toBeNull();
+    expect(await mdGet(c, '*', kz), 'Z, never interrupted, arrives whole').toBe('zhzt');
+    fake.send(`${fake.numeric} MD =${A.account} ${stampNow(1)} ${kz} D`); // cleanup
+    await fake.roundTrip();
   });
 });
