@@ -19,6 +19,12 @@
  *  3. A bouncer session (primary on the hub, devices on the hub and on the
  *     leaf): the primary's MODE +i gives each device exactly one MODE line.
  *
+ * Push-2 final fix wave (I-1 + M-d): a NEW connection of the account
+ * registers with the account's modes (on the other server and on the
+ * same one), and nobody else is told anything; a client's own MODE +i
+ * right after connect, when the account is already +i, writes no row; a
+ * login after registration takes the account's modes with an echo.
+ *
  * Needs the linked bed (nefarious2); skips when the leaf is unreachable.
  */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
@@ -148,6 +154,32 @@ async function hubStoredValue(account: string, key: string): Promise<string | nu
       if (!m[1].endsWith('+')) { value = acc; acc = ''; }
     }
     return value;
+  } finally {
+    await fake.squit();
+  }
+}
+
+/** The hub's STORED row of `account`'s `key` as a fake leaf's pull sees
+ * it: the stamp token and the reassembled value (null for a tombstone);
+ * null when the reply has no row for the key. */
+async function hubStoredRow(account: string, key: string): Promise<{ stamp: string; value: string | null } | null> {
+  const fake = await linkFakeServer({ flags: 'v' });
+  try {
+    const seq = Math.floor(Math.random() * 1e6);
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? ${seq} R ${account}`);
+    await fake.waitFor((l) => new RegExp(` MD \\. ${seq}(\\s|$)`).test(l), 10000, from);
+    const row = new RegExp(`MD =${reEscape(account)} (\\S+) ${reEscape(key)} (\\S+)(?: :(.*))?$`, 'i');
+    let acc = '';
+    let out: { stamp: string; value: string | null } | null = null;
+    for (const line of fake.lines.slice(from)) {
+      const m = line.match(row);
+      if (!m) continue;
+      if (m[2] === 'D') { acc = ''; out = { stamp: m[1], value: null }; continue; }
+      acc += m[3] ?? '';
+      if (!m[2].endsWith('+')) { out = { stamp: m[1], value: acc }; acc = ''; }
+    }
+    return out;
   } finally {
     await fake.squit();
   }
@@ -409,5 +441,110 @@ describe('mode-synced keys: account-wide, echoed (W4 Task 8 fix round 2)', () =>
     expect(mIdx, 'the M line came first').toBeLessThan(rowIdx);
     x.c.send(`MODE ${x.nick} -i`);
     await sleep(500);
+  });
+
+  /* Push-2 final fix wave: I-1 (connect-time restore) and M-d (a letter
+   * that leaves the flag where it was writes nothing). */
+
+  it("I-1: a new connection registers with the account's modes, on either server, and nobody else is told", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const a = await saslClient(PRIMARY_SERVER, A, uniqueNick('w4ra'));
+    track(a.c);
+    try {
+      a.c.send(`MODE ${a.nick} -iY`);
+      await sleep(1000);
+      a.c.send(`MODE ${a.nick} +iY`);
+      expect(await poll(() => ownModes(a.c, a.nick), (m) => /i/.test(m) && /Y/.test(m), 8000),
+        'A is +iY').toBe(true);
+      await sleep(1500);
+
+      const fromA = a.c.allLines.length;
+      const b = await saslClient(SECONDARY_SERVER, A, uniqueNick('w4rb'));
+      track(b.c);
+      const c = await saslClient(PRIMARY_SERVER, A, uniqueNick('w4rc'));
+      track(c.c);
+      expect(await ownModes(b.c, b.nick), 'the leaf connection registered +i').toMatch(/i/);
+      expect(await ownModes(b.c, b.nick), 'the leaf connection registered +Y').toMatch(/Y/);
+      expect(await ownModes(c.c, c.nick), 'the hub connection registered +i').toMatch(/i/);
+      expect(await ownModes(c.c, c.nick), 'the hub connection registered +Y').toMatch(/Y/);
+      await sleep(1500);
+      expect(a.c.allLines.slice(fromA).filter((l) => new RegExp(` MODE ${reEscape(a.nick)} `, 'i').test(l)),
+        'A is told nothing').toHaveLength(0);
+    } finally {
+      a.c.send(`MODE ${a.nick} -iY`);
+      await sleep(1000);
+    }
+  });
+
+  it("I-1/M-d: a client's MODE +i right after connect, with the account already +i, writes no row and tells no one", async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const a = await saslClient(PRIMARY_SERVER, A, uniqueNick('w4da'));
+    track(a.c);
+    try {
+      a.c.send(`MODE ${a.nick} -i`);
+      await sleep(1000);
+      a.c.send(`MODE ${a.nick} +i`);
+      await sleep(1500);
+      const before = await hubStoredRow(A.account, 'umode.invisible');
+      expect(before?.value, 'the account is +i').toBe('1');
+
+      const fromA = a.c.allLines.length;
+      const d = await saslClient(PRIMARY_SERVER, A, uniqueNick('w4dd'));
+      track(d.c);
+      d.c.send(`MODE ${d.nick} +i`);   // a client's auto-mode at connect
+      await sleep(2000);
+      const after = await hubStoredRow(A.account, 'umode.invisible');
+      expect(after?.stamp, 'the stored stamp is unchanged').toBe(before?.stamp);
+      expect(await ownModes(d.c, d.nick), 'the new connection is +i').toMatch(/i/);
+      expect(a.c.allLines.slice(fromA).filter((l) => new RegExp(` MODE ${reEscape(a.nick)} `, 'i').test(l)),
+        'A is told nothing').toHaveLength(0);
+    } finally {
+      a.c.send(`MODE ${a.nick} -i`);
+      await sleep(1000);
+    }
+  });
+
+  it('I-1: a login after registration takes the account\'s modes, with an echo', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const a = await saslClient(PRIMARY_SERVER, A, uniqueNick('w4la'));
+    track(a.c);
+    try {
+      a.c.send(`MODE ${a.nick} -i`);
+      await sleep(1000);
+      a.c.send(`MODE ${a.nick} +i`);
+      await sleep(1500);
+
+      // Registered with no account, then logged in by SASL.
+      const e = track(await createClientOnServer(SECONDARY_SERVER));
+      await e.capLs();
+      await e.capReq(['sasl']);
+      e.capEnd();
+      const enick = uniqueNick('w4le');
+      e.register(enick);
+      const welcome = await e.waitForNumeric('001', 15000);
+      const nick = welcome.params[0] || enick;
+      e.send(`MODE ${nick} -i`);
+      await sleep(1500);
+      expect(await ownModes(e, nick), 'not +i before the login').not.toMatch(/i/);
+
+      const from = e.allLines.length;
+      const r = await authenticateSaslPlain(e, A.account, A.password);
+      expect(r.success, 'the post-registration login succeeds').toBe(true);
+      expect(await poll(() => modeLines(e, nick, '+i', from).length, (n) => n >= 1, 8000),
+        'told MODE +i at the login').toBe(true);
+      expect(await ownModes(e, nick), '+i after the login').toMatch(/i/);
+    } finally {
+      a.c.send(`MODE ${a.nick} -i`);
+      await sleep(1000);
+    }
   });
 });

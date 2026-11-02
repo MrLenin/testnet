@@ -44,6 +44,7 @@ import { authenticateSaslPlain } from '../helpers/sasl.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import { leafAddress } from '../helpers/webhook-post.js';
 import { acrossLeafSplit } from '../helpers/bed-control.js';
+import { linkFakeServer } from '../helpers/fake-server.js';
 import { SLOT, LEAF_NAME, ensureLinked } from '../helpers/s2s-wire.js';
 import { execFileSync } from 'node:child_process';
 
@@ -202,6 +203,41 @@ async function waitForPurgeWindow(): Promise<void> {
     if (s >= tick + 4 && s <= tick + 15) return;
     await sleep(3000);
   }
+}
+
+/** The hub's STORED value of `account`'s `key`, read whole over S2S by a
+ * fake P10 leaf's pull (`MD ? <seq> R`, pieces reassembled); null when no
+ * live row. */
+async function hubStoredValue(account: string, key: string): Promise<string | null> {
+  const fake = await linkFakeServer({ flags: 'v' });
+  try {
+    const seq = Math.floor(Math.random() * 1e6);
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? ${seq} R ${account}`);
+    await fake.waitFor((l) => new RegExp(` MD \\. ${seq}(\\s|$)`).test(l), 10000, from);
+    const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const row = new RegExp(`MD =${esc(account)} \\S+ ${esc(key)} (\\S+)(?: :(.*))?$`, 'i');
+    let acc = '';
+    let value: string | null = null;
+    for (const line of fake.lines.slice(from)) {
+      const m = line.match(row);
+      if (!m) continue;
+      if (m[1] === 'D') { acc = ''; value = null; continue; }
+      acc += m[2] ?? '';
+      if (!m[1].endsWith('+')) { value = acc; acc = ''; }
+    }
+    return value;
+  } finally {
+    await fake.squit();
+  }
+}
+
+/** `c`'s own user modes (221 RPL_UMODEIS for MODE <nick>). */
+async function ownModes(c: Client, nick: string): Promise<string> {
+  c.clearRawBuffer();
+  c.send(`MODE ${nick}`);
+  const line = await c.waitForLine(/ 221 /, 5000);
+  return line.split(' ').slice(3).join(' ').replace(/^:/, '');
 }
 
 /** An oper on `host`:`port` -- needed by acrossLeafSplit (SQUIT/CONNECT). */
@@ -391,6 +427,47 @@ describe('Account store across a split (W4)', () => {
       expect(await poll(() => mdGet(obs, X, k), (v) => v === null, 10000), k).toBe(true);
     }
   }, 180_000);
+
+  /**
+   * Push-2 final review M-9: a mode-synced key changed during a split
+   * reaches the other side by the relink's burst/pull, and is applied
+   * there the account-wide way -- the hub's own connection of the
+   * account is told (MODE +i) and the hub's row matches.
+   */
+  it('a mode-synced key changed on the leaf during a split reaches the hub connection with its echo', async (ctx) => {
+    if (!secondaryAvailable) { ctx.skip(); return; }
+
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const hn = uniqueNick('w4mh');
+    const ln = uniqueNick('w4ml');
+    const h = track(await saslClient(PRIMARY_SERVER, A, hn, 'w4mh'));
+    const l = track(await saslClient(SECONDARY_SERVER, A, ln, 'w4ml'));
+    try {
+      h.send(`MODE ${hn} -i`);
+      l.send(`MODE ${ln} -i`);
+      await sleep(2000);
+      expect(await ownModes(h, hn), 'the hub connection starts -i').not.toMatch(/i/);
+
+      await waitForPurgeWindow();
+      const fromH = h.allLines.length;
+      await acrossLeafSplit(hubOper, async () => {
+        l.send(`MODE ${ln} +i`);   // the hub cannot hear this
+        await l.waitForLine(new RegExp(` MODE ${ln} :?\\+i`), 5000);
+      });
+
+      const told = (): number => h.allLines.slice(fromH)
+        .filter((r) => new RegExp(` MODE ${hn} :?\\+i(\\s|$)`).test(r)).length;
+      expect(await poll(async () => told(), (n) => n >= 1, 15000), 'the hub connection is told MODE +i').toBe(true);
+      expect(await ownModes(h, hn), 'the hub connection is +i').toMatch(/i/);
+      expect(await poll(() => hubStoredValue(A.account, 'umode.invisible'), (v) => v === '1', 10000),
+        "the hub's row is umode.invisible=1").toBe(true);
+      expect(told(), 'told once').toBe(1);
+    } finally {
+      h.send(`MODE ${hn} -i`);
+      await sleep(1000);
+    }
+  }, 540_000);
 
   /**
    * W4 Task 10 Step 1b (hard mode, coordinator review 2026-10-24,

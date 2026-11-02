@@ -36,6 +36,9 @@
  *     tail to be merged (9); a refused last piece does not swallow the
  *     row's next delivery (10); nested interruptions discard every
  *     interrupted row, not only the latest (11).
+ *  12. (push-2 final fix wave, M-2) the internal key last_present never
+ *     rides a burst row or a pull reply, and a METADATA CLEAR leaves it
+ *     (no tombstone goes out); an ordinary key beside it does all three.
  *
  * (Task 10 fix round 1 -- "a newest row sorting last in raw key order
  * still reaches a pull once the account has 128+ rows" -- is covered by
@@ -481,5 +484,47 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     expect(await mdGet(c, '*', kz), 'Z, never interrupted, arrives whole').toBe('zhzt');
     fake.send(`${fake.numeric} MD =${A.account} ${stampNow(1)} ${kz} D`); // cleanup
     await fake.roundTrip();
+  });
+
+  it('12: last_present rides no burst row or pull reply, and CLEAR leaves it (M-2)', async () => {
+    const A = await getTestAccount();
+    if (A.fromPool) poolAccounts.push(A.account);
+    const ctl = `w4m2${uniqueId().slice(0, 6)}`;
+    const c = track(await saslClient(A, uniqueNick('w4m2'),
+      ['sasl', 'draft/metadata-2', 'batch']));
+    // The account has a last_present row (the only live way to make one:
+    // account_conn.c, its old writer, is not in the build) and an
+    // ordinary key beside it.
+    c.send('METADATA * SET last_present :1700000000');
+    await c.waitForLine(/ 761 .*last_present/, 5000);
+    c.send(`METADATA * SET ${ctl} :control`);
+    await c.waitForLine(new RegExp(` 761 .*${ctl}`), 5000);
+    await sleep(500);
+    cleanup.push(() => {
+      try { c.send('METADATA * SET last_present'); c.send(`METADATA * SET ${ctl}`); } catch { /* */ }
+    });
+
+    // Burst: the fake links after the writes, so the hub bursts c with
+    // the account's rows.
+    const fake = await fakeLink('v');
+    const lp = new RegExp(`MD =${A.account} \\S+ last_present `, 'i');
+    const ctlRow = new RegExp(`MD =${A.account} \\S+ ${ctl} `, 'i');
+    expect(fake.lines.some(l => ctlRow.test(l)), 'the burst carries the ordinary key').toBe(true);
+    expect(fake.lines.filter(l => lp.test(l)), 'the burst carries no last_present row').toHaveLength(0);
+
+    // Pull reply.
+    const from = fake.mark();
+    fake.send(`${fake.numeric} MD ? 12 R ${A.account}`);
+    await fake.waitFor(l => / MD \. 12(\s|$)/.test(l), 10000, from);
+    const reply = fake.lines.slice(from);
+    expect(reply.some(l => ctlRow.test(l)), 'the pull reply carries the ordinary key').toBe(true);
+    expect(reply.filter(l => lp.test(l)), 'the pull reply carries no last_present row').toHaveLength(0);
+
+    // CLEAR: the ordinary key goes out as a tombstone, last_present does not.
+    const from2 = fake.mark();
+    c.send('METADATA * CLEAR');
+    await fake.waitFor(l => new RegExp(`MD =${A.account} \\S+ ${ctl} D(\\s|$)`, 'i').test(l), 10000, from2);
+    await sleep(1500);
+    expect(fake.lines.slice(from2).filter(l => lp.test(l)), 'CLEAR sends no last_present tombstone').toHaveLength(0);
   });
 });
