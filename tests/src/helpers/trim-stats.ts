@@ -18,6 +18,12 @@
  *                                                (phases: ageout, backfill,
  *                                                 scan, evict, tsweep,
  *                                                 cleanup, incarnation, none)
+ *   H :  Max slice: <ms> ms (<phase>): walk <us> us, commit <us> us, cleanup <us> us, hint <us> us, <n> seeks
+ *   H :  Memtable deletes: messages=<n> msgid_index=<n> reply_index=<n> by_time=<n> by_owner=<n>
+ *                                                (Task 8 fix round: the
+ *                                                 longest slice broken down;
+ *                                                 tombstones still in each
+ *                                                 trimmed CF's memtables)
  *   H :  Deleted: ageout=<n> owner=<n> oldest=<n> emergency=<n> backfill=<n> incarnation=<n>
  *                                                (Task 7)
  *   H :  Logical size: <total> bytes of cap <cap> bytes (<pct>%), high=<h>% low=<l>%, eviction <idle|draining>
@@ -87,6 +93,10 @@ export interface TrimStats {
   draining?: boolean;
   /** `Top owners:` -- up to five, largest first ([] for `none`). */
   topOwners?: { owner: string; bytes: number }[];
+  /** `Max slice:` -- where the longest slice's time went (undefined without the line). */
+  maxBreakdown?: { walkUs: number; commitUs: number; cleanupUs: number; hintUs: number; seeks: number };
+  /** `Memtable deletes:` -- per CF name (undefined without the line). */
+  memtableDeletes?: Record<string, number>;
   /** Every 249 text of the reply, in order. */
   raw: string[];
 }
@@ -118,6 +128,9 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
   const lsz = raw.map(l => /Logical size: (\d+) bytes of cap (\d+) bytes \(\d+%\), high=(\d+)% low=(\d+)%, eviction (idle|draining)/.exec(l))
     .find(m => m);
   const top = raw.map(l => /Top owners:(.*)$/.exec(l)).find(m => m);
+  const mx = raw.map(l => /Max slice: \d+ ms \(\w+\): walk (\d+) us, commit (\d+) us, cleanup (\d+) us, hint (\d+) us, (\d+) seeks/.exec(l))
+    .find(m => m);
+  const md = raw.map(l => /Memtable deletes:(.*)$/.exec(l)).find(m => m);
   return {
     acctLoaded: raw.some(l => /Trim: .*accounting loaded/.test(l)),
     backfillDone: raw.some(l => /Trim: backfill done/.test(l)),
@@ -145,6 +158,15 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
           const eq = t.lastIndexOf('=');
           return { owner: t.slice(0, eq), bytes: Number(t.slice(eq + 1)) };
         })
+      : undefined,
+    maxBreakdown: mx
+      ? { walkUs: Number(mx[1]), commitUs: Number(mx[2]), cleanupUs: Number(mx[3]), hintUs: Number(mx[4]), seeks: Number(mx[5]) }
+      : undefined,
+    memtableDeletes: md
+      ? Object.fromEntries(md[1].trim().split(/\s+/).filter(t => t.includes('=')).map(t => {
+          const eq = t.lastIndexOf('=');
+          return [t.slice(0, eq), Number(t.slice(eq + 1))];
+        }))
       : undefined,
     raw,
   };

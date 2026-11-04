@@ -65,7 +65,7 @@ async function statsRetry(op: RawSocketClient): Promise<TrimStats | undefined> {
 
 function trimLines(s: TrimStats | undefined): string {
   if (!s) return '(none)';
-  return s.raw.filter(l => /Retention|Trim:|Backlog|Last slice|Deleted/.test(l)).join(' | ');
+  return s.raw.filter(l => /Retention|Trim:|Backlog|Last slice|Max slice|Memtable|Deleted/.test(l)).join(' | ');
 }
 
 describe('chathistory trim: age-out never stalls the main loop', () => {

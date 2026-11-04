@@ -64,7 +64,7 @@ const ceilMiB = (x: number): number => Math.ceil(x / MiB) * MiB;
 
 function trimLines(s: TrimStats | undefined): string {
   if (!s) return '(none)';
-  return s.raw.filter(l => /Logical size|Top owners|Trim:|Backlog|Last slice|Deleted/.test(l)).join(' | ');
+  return s.raw.filter(l => /Logical size|Top owners|Trim:|Backlog|Last slice|Max slice|Memtable|Deleted/.test(l)).join(' | ');
 }
 
 /** 300 random characters (they do not compress: every row is ~as big). */
