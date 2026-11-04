@@ -13,6 +13,10 @@
  *   H :  Owner <key> = <bytes> bytes              (`STATS chathistory
  *                                                 <server> <owner|me>`: the
  *                                                 one line of that form)
+ *   H :  Backlog: age-out <yes|no>, oldest indexed row <S|unknown>s old
+ *   H :  Last slice: <ms> ms (<ageout|backfill|scan|evict|none>), max <ms> ms (<phase>)
+ *   H :  Deleted: ageout=<n> owner=<n> oldest=<n> emergency=<n> backfill=<n> incarnation=<n>
+ *                                                (Task 7)
  *
  * The bed charges opers fake lag, so every poll here sends ONE command and
  * waits for its 219 before the next.
@@ -25,10 +29,20 @@ export { HUB_NAME };
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
-/** How long one STATS reply may take: the bed hub runs under valgrind and
- * its retention purge stalls the main loop ~20 s every 5 min until the
- * trimmer's age-out replaces it (Task 7). */
+/** How long one STATS reply may take: the bed hub runs under valgrind, and
+ * a hub older than Task 7 stalls its main loop ~20 s every 5 min in the
+ * full-scan retention purge the trimmer's age-out replaced. */
 const STATS_REPLY_MS = 45_000;
+
+/** `Deleted:` -- the rows each trim path has deleted since the start. */
+export interface TrimDeleted {
+  ageout: number;
+  owner: number;
+  oldest: number;
+  emergency: number;
+  backfill: number;
+  incarnation: number;
+}
 
 export interface TrimStats {
   /** The boot accounting scan has finished (owner totals are complete). */
@@ -39,6 +53,21 @@ export interface TrimStats {
   backfillRows?: number;
   /** `Retention: N days`, when the line is present. */
   retentionDays?: number;
+  /** `Backlog: age-out yes|no` (undefined without the line). */
+  ageoutBacklog?: boolean;
+  /** `oldest indexed row <S>s old`: the first row the last age-out slice
+   * read (undefined when `unknown` or without the line). */
+  oldestIndexedAgeS?: number;
+  /** `Last slice: <ms> ms (<phase>)`. */
+  lastSliceMs?: number;
+  lastSlicePhase?: string;
+  /** `max <ms> ms`: the longest slice since the start or the last reset
+   * (setting CHATHISTORY_TRIM_SLICE_MS resets it). */
+  maxSliceMs?: number;
+  /** The phase that slice ran (`max <ms> ms (<phase>)`). */
+  maxSlicePhase?: string;
+  /** `Deleted:` (undefined without the line). */
+  deleted?: TrimDeleted;
   /** Every 249 text of the reply, in order. */
   raw: string[];
 }
@@ -62,24 +91,56 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
   const raw = await statsLines(op, `STATS chathistory ${server}`);
   const ret = raw.map(l => /Retention: (\d+) days/.exec(l)).find(m => m);
   const bf = raw.map(l => /Trim: backfill running \((\d+) rows\)/.exec(l)).find(m => m);
+  const bl = raw.map(l => /Backlog: age-out (yes|no), oldest indexed row (\d+|unknown)s old/.exec(l))
+    .find(m => m);
+  const ls = raw.map(l => /Last slice: (\d+) ms \((\w+)\), max (\d+) ms(?: \((\w+)\))?/.exec(l)).find(m => m);
+  const dl = raw.map(l => /Deleted: ageout=(\d+) owner=(\d+) oldest=(\d+) emergency=(\d+) backfill=(\d+) incarnation=(\d+)/.exec(l))
+    .find(m => m);
   return {
     acctLoaded: raw.some(l => /Trim: .*accounting loaded/.test(l)),
     backfillDone: raw.some(l => /Trim: backfill done/.test(l)),
     backfillRows: bf ? Number(bf[1]) : undefined,
     retentionDays: ret ? Number(ret[1]) : undefined,
+    ageoutBacklog: bl ? bl[1] === 'yes' : undefined,
+    oldestIndexedAgeS: bl && bl[2] !== 'unknown' ? Number(bl[2]) : undefined,
+    lastSliceMs: ls ? Number(ls[1]) : undefined,
+    lastSlicePhase: ls ? ls[2] : undefined,
+    maxSliceMs: ls ? Number(ls[3]) : undefined,
+    maxSlicePhase: ls ? ls[4] : undefined,
+    deleted: dl
+      ? {
+          ageout: Number(dl[1]), owner: Number(dl[2]), oldest: Number(dl[3]),
+          emergency: Number(dl[4]), backfill: Number(dl[5]), incarnation: Number(dl[6]),
+        }
+      : undefined,
     raw,
   };
+}
+
+/** Rows deleted by the paths that subtract from the owner totals (every
+ * path but the backfill's: it only deletes rows it never counted). */
+export function countedDeletes(s: TrimStats): number | undefined {
+  const d = s.deleted;
+  return d ? d.ageout + d.owner + d.oldest + d.emergency + d.incarnation : undefined;
 }
 
 /** `STATS chathistory <server> <owner>` (`me` = the asking client's own
  * bucket): the owner's accounted bytes.  Throws when the reply has no
  * Owner line (a server without the trimmer answers with the full report). */
 export async function ownerBytes(op: RawSocketClient, owner: string, server = HUB_NAME): Promise<number> {
+  return (await ownerLine(op, owner, server)).bytes;
+}
+
+/** `STATS chathistory <server> <owner>`'s Owner line: the owner key the
+ * server looked up (for `me`, the asker's own bucket) and its bytes. */
+export async function ownerLine(
+  op: RawSocketClient, owner: string, server = HUB_NAME,
+): Promise<{ key: string; bytes: number }> {
   const raw = await statsLines(op, `STATS chathistory ${server} ${owner}`);
   const m = raw.map(l => /Owner (\S+) = (\d+) bytes/.exec(l)).find(x => x);
   if (!m)
     throw new Error(`no Owner line for ${owner} in: ${raw.join(' | ')}`);
-  return Number(m[2]);
+  return { key: m[1], bytes: Number(m[2]) };
 }
 
 /** Poll trimStats every 3 s until `ok`, or throw `<what> not seen within <ms> ms`. */

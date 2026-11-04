@@ -19,9 +19,16 @@
  *     `s:fuzz.fractalrealities.net`.
  *
  * The thresholds are deliberately loose (each stored row accounts well over
- * 100 bytes: key, value, both index keys, the owner and a fixed 48), and
- * only ever grow under concurrent bed traffic: nothing subtracts from the
- * totals until the trimmer deletes (Tasks 7-8).
+ * 100 bytes: key, value, both index keys, the owner and a fixed 48).
+ *
+ * Isolation (Task 7): age-out, and later the cap, subtract from the totals
+ * while they run, and the IP bucket and the fake server's `s:` bucket are
+ * shared with every other test's rows (the stall test's 10000 `s:` rows
+ * age out on the bed hours later).  So each growth is measured in a window
+ * no counted delete fell into -- the hub's `Deleted:` counters (all but the
+ * backfill's, which never touch a total) read the same before and after
+ * it -- and measured again when one did.  The CH W account is unique per
+ * run, a bucket with no rows but this test's.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
@@ -31,7 +38,9 @@ import {
 import { createSaslBouncerClient } from '../helpers/bouncer.js';
 import { connectClient, createIrcOper } from '../helpers/s2s-wire.js';
 import { linkFakeServer, type FakeServer } from '../helpers/fake-server.js';
-import { ownerBytes, waitTrim, chW } from '../helpers/trim-stats.js';
+import {
+  ownerBytes, ownerLine, waitTrim, trimStats, countedDeletes, chW,
+} from '../helpers/trim-stats.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -43,8 +52,11 @@ describe('chathistory trim: rows land in their owner bucket', () => {
 
   beforeAll(async () => {
     op = await createIrcOper(PRIMARY_SERVER);
-    await waitTrim(op, s => s.acctLoaded, 60_000, 'accounting loaded');
-  }, 120_000);
+    /* After a redeploy the boot accounting scan re-reads all of by_owner
+     * at 15 ms of slice a second: minutes to tens of minutes under
+     * valgrind. */
+    await waitTrim(op, s => s.acctLoaded, 1_800_000, 'accounting loaded');
+  }, 1_900_000);
 
   afterEach(async () => {
     for (const c of clients) {
@@ -64,6 +76,24 @@ describe('chathistory trim: rows land in their owner bucket', () => {
     try { op?.send('QUIT'); op?.close(); } catch { /* */ }
   });
 
+  /** How much `owner` grew over `write(attempt)`, in a window no counted
+   * trim delete fell into (see the file comment); up to 3 attempts. */
+  async function growthOver(owner: string, write: (attempt: number) => Promise<void>): Promise<number> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const d0 = countedDeletes(await trimStats(op));
+      const b0 = await ownerBytes(op, owner);
+      await write(attempt);
+      const b1 = await ownerBytes(op, owner);
+      const d1 = countedDeletes(await trimStats(op));
+      if (d0 === undefined || d1 === undefined)
+        throw new Error('STATS chathistory has no Deleted: line');
+      if (d1 === d0)
+        return b1 - b0;
+      console.log(`${owner}: ${d1 - d0} counted trim deletes during attempt ${attempt + 1}; measuring again`);
+    }
+    throw new Error(`${owner}: no window without counted trim deletes in 3 attempts`);
+  }
+
   /** PRIVMSG `text` to `chan` and wait for its echo-message copy. */
   async function say(c: RawSocketClient, chan: string, text: string): Promise<void> {
     c.send(`PRIVMSG ${chan} :${text}`);
@@ -72,6 +102,12 @@ describe('chathistory trim: rows land in their owner bucket', () => {
   }
 
   it('rows of a SASL account land in its a: bucket', async () => {
+    /* A pool account: getTestAccount({ requireFresh: true }) only mints a
+     * name (SASL then fails "bad credentials"), and a fresh registration
+     * scrapes its activation cookie within 5 s, which a busy valgrind hub
+     * misses ("Could not find activation cookie").  growthOver's window
+     * keeps the pool account's older rows out of the delta: they can only
+     * leave the bucket through a counted delete. */
     const acc = await getTestAccount();
     if (acc.fromPool) pool.push(acc.account);
     const owner = `a:${acc.account.toLowerCase()}`;
@@ -80,70 +116,73 @@ describe('chathistory trim: rows land in their owner bucket', () => {
     });
     clients.push(client);
 
-    const b0 = await ownerBytes(op, owner);
     const chan = `#trimown-${uniqueId()}`;
     client.send(`JOIN ${chan}`);
     await client.waitForJoin(chan, undefined, 20_000);
-    for (let i = 0; i < 3; i++)
-      await say(client, chan, `owner row ${i} ${uniqueId()}`);
-    await sleep(500);
-
-    const b1 = await ownerBytes(op, owner);
-    expect(b1 - b0, `${owner} grew ${b0} -> ${b1}`).toBeGreaterThanOrEqual(300);
-  }, 120_000);
+    const grew = await growthOver(owner, async () => {
+      for (let i = 0; i < 3; i++)
+        await say(client, chan, `owner row ${i} ${uniqueId()}`);
+      await sleep(500);
+    });
+    expect(grew, `${owner} grew ${grew}`).toBeGreaterThanOrEqual(300);
+  }, 300_000);
 
   it('unauthenticated clones and a reconnect share one IP bucket', async () => {
-    const b0 = await ownerBytes(op, 'me');
-    const chan = `#trimip-${uniqueId()}`;
+    /* `me` is the asking oper's own bucket: unauthenticated, on the test
+     * host's address. */
+    const me = await ownerLine(op, 'me');
+    expect(me.key, 'the asker\'s bucket is an IP bucket').toMatch(/^i:([0-9a-f]{8}|[0-9a-f]{16})$/);
 
-    const c1 = await connectClient(PRIMARY_SERVER, 'trip1', ['echo-message', 'message-tags']);
-    clients.push(c1);
-    const c2 = await connectClient(PRIMARY_SERVER, 'trip2', ['echo-message', 'message-tags']);
-    clients.push(c2);
-    for (const c of [c1, c2]) {
-      c.send(`JOIN ${chan}`);
-      await c.waitForJoin(chan, undefined, 20_000);
-    }
-    for (let i = 0; i < 5; i++) {
-      await say(c1, chan, `clone one ${i} ${uniqueId()}`);
-      await say(c2, chan, `clone two ${i} ${uniqueId()}`);
-      await sleep(600);
-    }
+    const grew = await growthOver('me', async (attempt) => {
+      const chan = `#trimip-${uniqueId()}`;
+      const c1 = await connectClient(PRIMARY_SERVER, 'trip1', ['echo-message', 'message-tags']);
+      clients.push(c1);
+      const c2 = await connectClient(PRIMARY_SERVER, 'trip2', ['echo-message', 'message-tags']);
+      clients.push(c2);
+      for (const c of [c1, c2]) {
+        c.send(`JOIN ${chan}`);
+        await c.waitForJoin(chan, undefined, 20_000);
+      }
+      for (let i = 0; i < 5; i++) {
+        await say(c1, chan, `clone one ${i} ${attempt} ${uniqueId()}`);
+        await say(c2, chan, `clone two ${i} ${attempt} ${uniqueId()}`);
+        await sleep(600);
+      }
 
-    c1.send('QUIT :reconnecting');
-    await sleep(500);
-    const c3 = await connectClient(PRIMARY_SERVER, 'trip3', ['echo-message', 'message-tags']);
-    clients.push(c3);
-    c3.send(`JOIN ${chan}`);
-    await c3.waitForJoin(chan, undefined, 20_000);
-    for (let i = 0; i < 5; i++) {
-      await say(c3, chan, `reconnected ${i} ${uniqueId()}`);
-      await sleep(600);
-    }
-    await sleep(500);
-
-    const b1 = await ownerBytes(op, 'me');
-    expect(b1 - b0, `the test host's IP bucket grew ${b0} -> ${b1}`).toBeGreaterThanOrEqual(1500);
-  }, 180_000);
+      c1.send('QUIT :reconnecting');
+      await sleep(500);
+      const c3 = await connectClient(PRIMARY_SERVER, 'trip3', ['echo-message', 'message-tags']);
+      clients.push(c3);
+      c3.send(`JOIN ${chan}`);
+      await c3.waitForJoin(chan, undefined, 20_000);
+      for (let i = 0; i < 5; i++) {
+        await say(c3, chan, `reconnected ${i} ${attempt} ${uniqueId()}`);
+        await sleep(600);
+      }
+      await sleep(500);
+    });
+    expect(grew, `the test host's IP bucket ${me.key} grew ${grew}`).toBeGreaterThanOrEqual(1500);
+  }, 600_000);
 
   it('CH W rows: the account when one is given, else the forwarding server', async () => {
     const id = uniqueId();
     const acctOwner = `a:cw${id}`;
     const srvOwner = 's:fuzz.fractalrealities.net';
     fake = await linkFakeServer();
-
-    const a0 = await ownerBytes(op, acctOwner);
-    const s0 = await ownerBytes(op, srvOwner);
+    const f = fake;
     const chan = `#trimcw-${id}`;
-    for (let i = 0; i < 3; i++)
-      chW(fake, chan, fake.msgid(i), Date.now(), `cw${id}`, 'hello');
-    for (let i = 3; i < 6; i++)
-      chW(fake, chan, fake.msgid(i), Date.now(), '*', 'hello');
-    await fake.roundTrip(30_000);
 
-    const a1 = await ownerBytes(op, acctOwner);
-    const s1 = await ownerBytes(op, srvOwner);
-    expect(a1 - a0, `${acctOwner} grew ${a0} -> ${a1}`).toBeGreaterThanOrEqual(300);
-    expect(s1 - s0, `${srvOwner} grew ${s0} -> ${s1}`).toBeGreaterThanOrEqual(300);
-  }, 120_000);
+    const grewAcct = await growthOver(acctOwner, async (attempt) => {
+      for (let i = 0; i < 3; i++)
+        chW(f, chan, f.msgid(attempt * 16 + i), Date.now(), `cw${id}`, 'hello');
+      await f.roundTrip(30_000);
+    });
+    const grewSrv = await growthOver(srvOwner, async (attempt) => {
+      for (let i = 3; i < 6; i++)
+        chW(f, chan, f.msgid(attempt * 16 + i), Date.now(), '*', 'hello');
+      await f.roundTrip(30_000);
+    });
+    expect(grewAcct, `${acctOwner} grew ${grewAcct}`).toBeGreaterThanOrEqual(300);
+    expect(grewSrv, `${srvOwner} grew ${grewSrv}`).toBeGreaterThanOrEqual(300);
+  }, 300_000);
 });
