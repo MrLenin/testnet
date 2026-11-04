@@ -14,9 +14,17 @@
  *                                                 <server> <owner|me>`: the
  *                                                 one line of that form)
  *   H :  Backlog: age-out <yes|no>, oldest indexed row <S|unknown>s old
- *   H :  Last slice: <ms> ms (<ageout|backfill|scan|evict|none>), max <ms> ms (<phase>)
+ *   H :  Last slice: <ms> ms (<phase>), max <ms> ms (<phase>)
+ *                                                (phases: ageout, backfill,
+ *                                                 scan, evict, tsweep,
+ *                                                 cleanup, incarnation, none)
  *   H :  Deleted: ageout=<n> owner=<n> oldest=<n> emergency=<n> backfill=<n> incarnation=<n>
  *                                                (Task 7)
+ *   H :  Logical size: <total> bytes of cap <cap> bytes (<pct>%), high=<h>% low=<l>%, eviction <idle|draining>
+ *   H :  Top owners: <owner>=<bytes> ...          (up to 5, largest first; ` none`)
+ *                                                (Task 8: they replace the
+ *                                                 `State:` and `Watermarks:`
+ *                                                 lines)
  *
  * The bed charges opers fake lag, so every poll here sends ONE command and
  * waits for its 219 before the next.
@@ -68,6 +76,17 @@ export interface TrimStats {
   maxSlicePhase?: string;
   /** `Deleted:` (undefined without the line). */
   deleted?: TrimDeleted;
+  /** `Logical size:` -- the bytes the trimmer accounts (undefined without the line). */
+  total?: number;
+  /** The cap in bytes (`HISTORY_MAP_SIZE_MB` << 20; 0 = no cap). */
+  cap?: number;
+  /** The watermarks as the trimmer applies them. */
+  highPct?: number;
+  lowPct?: number;
+  /** `eviction draining` (a drain is under way) vs `idle`. */
+  draining?: boolean;
+  /** `Top owners:` -- up to five, largest first ([] for `none`). */
+  topOwners?: { owner: string; bytes: number }[];
   /** Every 249 text of the reply, in order. */
   raw: string[];
 }
@@ -96,6 +115,9 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
   const ls = raw.map(l => /Last slice: (\d+) ms \((\w+)\), max (\d+) ms(?: \((\w+)\))?/.exec(l)).find(m => m);
   const dl = raw.map(l => /Deleted: ageout=(\d+) owner=(\d+) oldest=(\d+) emergency=(\d+) backfill=(\d+) incarnation=(\d+)/.exec(l))
     .find(m => m);
+  const lsz = raw.map(l => /Logical size: (\d+) bytes of cap (\d+) bytes \(\d+%\), high=(\d+)% low=(\d+)%, eviction (idle|draining)/.exec(l))
+    .find(m => m);
+  const top = raw.map(l => /Top owners:(.*)$/.exec(l)).find(m => m);
   return {
     acctLoaded: raw.some(l => /Trim: .*accounting loaded/.test(l)),
     backfillDone: raw.some(l => /Trim: backfill done/.test(l)),
@@ -112,6 +134,17 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
           ageout: Number(dl[1]), owner: Number(dl[2]), oldest: Number(dl[3]),
           emergency: Number(dl[4]), backfill: Number(dl[5]), incarnation: Number(dl[6]),
         }
+      : undefined,
+    total: lsz ? Number(lsz[1]) : undefined,
+    cap: lsz ? Number(lsz[2]) : undefined,
+    highPct: lsz ? Number(lsz[3]) : undefined,
+    lowPct: lsz ? Number(lsz[4]) : undefined,
+    draining: lsz ? lsz[5] === 'draining' : undefined,
+    topOwners: top
+      ? top[1].trim().split(/\s+/).filter(t => t && t !== 'none').map(t => {
+          const eq = t.lastIndexOf('=');
+          return { owner: t.slice(0, eq), bytes: Number(t.slice(eq + 1)) };
+        })
       : undefined,
     raw,
   };
