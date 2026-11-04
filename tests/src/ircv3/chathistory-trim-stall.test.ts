@@ -13,16 +13,21 @@
  * PING round trip for 90 s from an unauthenticated client while the
  * backlog drains.
  *
+ * The window starts only once the boot accounting scan has loaded (it
+ * takes tens of minutes at 15 ms slices under valgrind, so the wait runs
+ * with CHATHISTORY_TRIM_SLICE_MS at 200 -- a bed-only speedup -- and sets
+ * 15 again, which also resets the max slice, before the window).
+ *
  * Bounds (plan, Task 7):
- *   - max slice <= 100 ms: 15 ms of row work plus the commit and the
- *     emptied-target cleanup, which under valgrind stay below ~4x the
- *     budget.  This is the trim's own main-loop time, read off the hub.
+ *   - max slice <= 100 ms: the 15 ms budget covers the row work, the
+ *     commit and the emptied-target cleanup (the engine charges what they
+ *     cost ahead).  This is the trim's own main-loop time, read off the hub.
  *   - PING p99 <= 250 ms: 10-50 ms under valgrind plus at most one slice.
  *   - PING max <= 2000 ms: room for one spike from main-loop work the
  *     trimmer does not touch (GitSync's tick, the hourly metadata scans),
  *     and still more than 8x below the stall it replaces.
  *   - the window ran under a real backlog (age-out still pending at 45 s)
- *     and the trimmer deleted >= 500 rows in it.
+ *     and the trimmer deleted >= 100 rows in it.
  *
  * The rows stay on the bed after the test (retention goes back to its
  * value; they age out when they reach it).
@@ -31,7 +36,7 @@ import { describe, it, expect } from 'vitest';
 import { RawSocketClient, PRIMARY_SERVER, uniqueId } from '../helpers/index.js';
 import { connectClient, createIrcOper } from '../helpers/s2s-wire.js';
 import { linkFakeServer, type FakeServer } from '../helpers/fake-server.js';
-import { trimStats, setFeature, chW, type TrimStats } from '../helpers/trim-stats.js';
+import { trimStats, waitTrim, setFeature, chW, type TrimStats } from '../helpers/trim-stats.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -41,6 +46,8 @@ const MID_MS = 45_000;
 const SAMPLE_GAP_MS = 200;
 /** A PONG that never comes still yields a sample (the time waited). */
 const PONG_WAIT_MS = 60_000;
+/** The boot accounting scan, at 200 ms slices. */
+const ACCT_WAIT_MS = 1_800_000;
 
 function p99(xs: number[]): number {
   const s = [...xs].sort((a, b) => a - b);
@@ -74,6 +81,11 @@ describe('chathistory trim: age-out never stalls the main loop', () => {
     let s1: TrimStats | undefined;
 
     try {
+      /* Accounting loaded first: the window then shares its slices with
+       * the backfill alone.  200 ms slices are a bed-only speedup. */
+      await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 200);
+      await waitTrim(op, s => s.acctLoaded, ACCT_WAIT_MS, 'accounting loaded');
+
       fake = await linkFakeServer();
       const id = uniqueId();
       const chan = `#trimstall-${id}`;
@@ -87,10 +99,9 @@ describe('chathistory trim: age-out never stalls the main loop', () => {
 
       pinger = await connectClient(PRIMARY_SERVER, 'trpng', []);
 
-      /* A change of CHATHISTORY_TRIM_SLICE_MS resets the max slice (the
-       * notify fires on a change only): 16 then the default 15, so the
-       * max covers this window alone, not the boot scan or the backfill. */
-      await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 16);
+      /* Back to the default budget.  The change also resets the max slice
+       * (the notify fires on a change only), so the max covers this
+       * window alone, not the 200 ms slices before it. */
       await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 15);
       await setFeature(op, 'CHATHISTORY_MAINTENANCE_INTERVAL', 60);
       await setFeature(op, 'CHATHISTORY_RETENTION', 6);              // kicks an age-out pass
@@ -117,6 +128,7 @@ describe('chathistory trim: age-out never stalls the main loop', () => {
       console.log(`stall: mid ${trimLines(mid)}`);
       console.log(`stall: s1 ${trimLines(s1)}`);
     } finally {
+      try { await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 15); } catch { /* */ }
       try { await setFeature(op, 'CHATHISTORY_RETENTION', retention0); } catch { /* */ }
       try { await setFeature(op, 'CHATHISTORY_MAINTENANCE_INTERVAL', 300); } catch { /* */ }
       if (fake) { try { await fake.squit(); } catch { /* */ } }
@@ -134,6 +146,11 @@ describe('chathistory trim: age-out never stalls the main loop', () => {
     expect(p99(rtts)).toBeLessThanOrEqual(250);
     expect(mid?.ageoutBacklog, 'the window was measured under a real backlog').toBe(true);
     expect(s1?.maxSliceMs, `the trim's own main-loop time (the max slice ran ${s1?.maxSlicePhase})`).toBeLessThanOrEqual(100);
-    expect((s1?.deleted?.ageout ?? 0) - (s0?.deleted?.ageout ?? 0)).toBeGreaterThanOrEqual(500);
-  }, 1_200_000);
+    /* Work done under a real backlog, not a drain rate: the stall bounds
+     * above are the point.  The 15 ms budget now covers the commit and
+     * the cleanup too, so under valgrind an age-out slice stages ~5 rows,
+     * and age-out runs every other second beside the backfill: ~100-200
+     * rows in 90 s (natively the per-row cost is 30-50x lower). */
+    expect((s1?.deleted?.ageout ?? 0) - (s0?.deleted?.ageout ?? 0)).toBeGreaterThanOrEqual(100);
+  }, 2_400_000);
 });
