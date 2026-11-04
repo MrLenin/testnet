@@ -5,9 +5,11 @@
  * `STATS chathistory <server>` is answered with RPL_STATSDEBUG (249) lines
  * prefixed `H :` and ends with RPL_ENDOFSTATS (219).  The trimmer adds:
  *
- *   H :  Trim: accounting <loaded|scanning>      (Task 5; Task 6 prefixes
- *                                                 "backfill <..>, " -- so the
- *                                                 match below is unanchored)
+ *   H :  Trim: backfill <done|running (N rows)>, accounting <loaded|scanning>
+ *                                                (Task 5 printed the
+ *                                                 accounting part alone; the
+ *                                                 matches below are
+ *                                                 unanchored)
  *   H :  Owner <key> = <bytes> bytes              (`STATS chathistory
  *                                                 <server> <owner|me>`: the
  *                                                 one line of that form)
@@ -31,6 +33,10 @@ const STATS_REPLY_MS = 45_000;
 export interface TrimStats {
   /** The boot accounting scan has finished (owner totals are complete). */
   acctLoaded: boolean;
+  /** Every pre-existing row is indexed (`backfill done`). */
+  backfillDone: boolean;
+  /** `backfill running (N rows)`: the rows walked since the server started. */
+  backfillRows?: number;
   /** `Retention: N days`, when the line is present. */
   retentionDays?: number;
   /** Every 249 text of the reply, in order. */
@@ -55,8 +61,11 @@ async function statsLines(op: RawSocketClient, line: string): Promise<string[]> 
 export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise<TrimStats> {
   const raw = await statsLines(op, `STATS chathistory ${server}`);
   const ret = raw.map(l => /Retention: (\d+) days/.exec(l)).find(m => m);
+  const bf = raw.map(l => /Trim: backfill running \((\d+) rows\)/.exec(l)).find(m => m);
   return {
     acctLoaded: raw.some(l => /Trim: .*accounting loaded/.test(l)),
+    backfillDone: raw.some(l => /Trim: backfill done/.test(l)),
+    backfillRows: bf ? Number(bf[1]) : undefined,
     retentionDays: ret ? Number(ret[1]) : undefined,
     raw,
   };
