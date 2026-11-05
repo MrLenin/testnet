@@ -84,6 +84,8 @@ Channel, nick and account names are case-insensitive under the casemapping, but 
 - Build with `scripts/dc.sh -l up -d --build ...` (the wrapper sources `.env` + `.env.local`). The "NEVER build" rule applies only to **raw** `docker compose build` / `up --build`, which bypass `.env.local`. Building via the wrapper is allowed.
 - 2-server rebuild: `scripts/dc.sh -l up -d --build nefarious nefarious2`.
 - Submodule commits go in the submodule dir (`nefarious/`); the parent repo tracks the submodule pointer.
+- **Trap: host builds have no header dependency tracking.** Neither `ircd/Makefile` nor `ircd/test/Makefile` rebuilds an object when a header it includes changes. After editing a header (a struct in `client.h`, a frozen record in `bouncer_session.h`), a host `make` / `make test-cmocka` can link stale objects with the old layout: tests then pass vacuously (2026-11-05: an offset-pin test passed on a stale `.o`) or fail strangely (six `recv_classify` cases failed on a stale `recv_classify.o` after a `struct Connection` change). Remove the ircd objects AND the test objects (`rm -f ircd/*.o ircd/test/*.o`) before trusting a host run after a header change. The Docker image always builds clean, so the bed is unaffected.
+- A full host `make` may regenerate the tracked `configure` (automake maintainer-mode rules), and `autoreconf -fi` rewrites `aclocal.m4`, `config.guess`, `config.sub`, `install-sh`: check `git status` before each commit and never stage them.
 
 ### Stalls and hangs
 
