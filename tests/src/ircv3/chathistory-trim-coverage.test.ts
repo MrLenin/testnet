@@ -69,6 +69,12 @@ const DAY_MS = 86_400_000;
 const PRE_WAIT_MS = 600_000;
 const DRAIN_WAIT_MS = 1_200_000;
 const ROWS = 2000;
+/** The pre-drain leaf-matches-hub check can straddle a day boundary: the
+ * hub's own Coverage figure (htc_effective_days, clamped by "now") can
+ * tick over a day before the leaf's last CH A S/R catches up, and CH A R
+ * is only resent when a maintenance tick notices the floor aged a day.
+ * One maintenance interval (plus margin) covers that skew. */
+const MAINT_SKEW_WAIT_MS = 310_000;
 
 /** Top-level: describe.skipIf / a beforeAll would decide too late. */
 const leafUp = await isSecondaryServerAvailable();
@@ -127,10 +133,11 @@ describe('chathistory trim: peers see the coverage left after eviction', () => {
       /* The Coverage line first: a hub without it cannot pass, and the
        * drain below cannot be undone. */
       const first = await trimStats(hubOp);
-      leafBefore = await leafAdDays(leafOp, HUB_NAME);
-      console.log(`coverage: before -- hub ${trimLines(first)}; leaf holds ${leafBefore} days for ${HUB_NAME}`);
       expect(first.coverageDays, `STATS chathistory has a Coverage line: ${first.raw.join(' | ')}`).toBeDefined();
-      expect(leafBefore, 'the leaf holds the coverage the hub advertises now').toBe(first.coverageDays);
+      await expectWithin(MAINT_SKEW_WAIT_MS,
+        async () => (leafBefore = await leafAdDays(leafOp, HUB_NAME)) === first.coverageDays,
+        () => `the leaf holding ${first.coverageDays} days for ${HUB_NAME} before the drain (last seen ${leafBefore})`);
+      console.log(`coverage: before -- hub ${trimLines(first)}; leaf holds ${leafBefore} days for ${HUB_NAME}`);
 
       try {
         await setFeature(hubOp, 'CHATHISTORY_TRIM_SLICE_MS', 200);

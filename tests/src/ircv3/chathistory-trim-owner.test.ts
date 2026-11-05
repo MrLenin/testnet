@@ -39,7 +39,7 @@ import { createSaslBouncerClient } from '../helpers/bouncer.js';
 import { connectClient, createIrcOper } from '../helpers/s2s-wire.js';
 import { linkFakeServer, type FakeServer } from '../helpers/fake-server.js';
 import {
-  ownerBytes, ownerLine, waitTrim, trimStats, countedDeletes, chW,
+  ownerBytes, ownerLine, waitTrim, trimStats, countedDeletes, chW, setFeature,
 } from '../helpers/trim-stats.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
@@ -52,10 +52,19 @@ describe('chathistory trim: rows land in their owner bucket', () => {
 
   beforeAll(async () => {
     op = await createIrcOper(PRIMARY_SERVER);
-    /* After a redeploy the boot accounting scan re-reads all of by_owner
-     * at 15 ms of slice a second: minutes to tens of minutes under
-     * valgrind. */
-    await waitTrim(op, s => s.acctLoaded, 1_800_000, 'accounting loaded');
+    /* After a redeploy both a still-running backfill and the boot
+     * accounting scan re-read at the slice budget's rate: minutes to
+     * tens of minutes under valgrind at the default 15 ms.  Raise the
+     * budget for this wait only, as the stall/fairness/coverage files do
+     * (bed-only speedup); restore it before any test runs, and again in
+     * afterAll in case the wait itself throws. */
+    await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 200);
+    try {
+      await waitTrim(op, s => s.acctLoaded && s.backfillDone, 1_800_000,
+        'backfill done, accounting loaded');
+    } finally {
+      await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 15);
+    }
   }, 1_900_000);
 
   afterEach(async () => {
@@ -72,7 +81,8 @@ describe('chathistory trim: rows land in their owner bucket', () => {
     }
   });
 
-  afterAll(() => {
+  afterAll(async () => {
+    try { await setFeature(op, 'CHATHISTORY_TRIM_SLICE_MS', 15); } catch { /* */ }
     try { op?.send('QUIT'); op?.close(); } catch { /* */ }
   });
 
