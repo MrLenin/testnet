@@ -9,6 +9,7 @@ import {
 } from '../helpers/index.js';
 import {
   WebSocketTestClient,
+  WebSocketFrame,
   WS_OPCODE,
   buildFrame,
   buildUnmaskedFrame,
@@ -30,7 +31,8 @@ const WS_MAX_PAYLOAD = 16384;
  *  - Every client line meets two caps in read_packet (recv_classify): a
  *    tag region of at most 4095 bytes (with the `@`) and a body of at
  *    most 512.  A line over either is dropped as "Excess Flood: ...
- *    region too large".  A single WebSocket frame was classified; a
+ *    region too large", with Close 1009 (a message too big; it was the
+ *    farewell 1000).  A single WebSocket frame was classified; a
  *    message reassembled from fragments went straight to the recvQ, so
  *    splitting the same line across frames got it past both caps (bodies
  *    of several KB reached the command handlers).
@@ -53,7 +55,9 @@ const WS_MAX_PAYLOAD = 16384;
  *    hold does too; after a refusal's coded Close, or the answer to the
  *    client's own Close, that made two.  The first Close is now the only
  *    one, and a WebSocket that revives a held session (whose old socket
- *    already sent its Close) still gets its own.
+ *    already sent its Close) still gets its own.  It is also the last
+ *    frame: the "ERROR :Closing Link" line goes before it (it used to
+ *    follow it; websocket-close-handshake.test.ts covers the order).
  */
 
 describe('WebSocket fragmented messages: recv caps and framing refusals', () => {
@@ -112,33 +116,44 @@ describe('WebSocket fragmented messages: recv caps and framing refusals', () => 
     }
   }
 
+  /** Wait for the server to drop `ws` and return the frames it sent since
+   *  the last clearFrames(), checking that they end with exactly one Close
+   *  and nothing after it (RFC 6455 §5.5.1), the ERROR line included. */
+  async function framesToClose(ws: WebSocketTestClient, what: string): Promise<WebSocketFrame[]> {
+    await ws.waitForDisconnect(8000)
+      .catch(() => { throw new Error(`${what}: the server did not drop the connection`); });
+    expect(ws.isConnected(), `${what} disconnected`).toBe(false);
+    const frames = ws.getFrames();
+    const closes = frames.flatMap((f, i) => (f.opcode === WS_OPCODE.CLOSE ? [i] : []));
+    expect(closes.length, `${what}: exactly one Close`).toBe(1);
+    expect(closes[0], `${what}: nothing after the Close (RFC 6455 §5.5.1)`).toBe(frames.length - 1);
+    return frames;
+  }
+
   /** Register a client, send it `line` in `pieces` frames, and return the
-   *  reason of the ERROR :Closing Link it is dropped with (the connection
-   *  must then close). */
+   *  reason it is dropped with.  The drop is the ERROR :Closing Link line,
+   *  then one Close 1009 (a message too big) carrying the same reason. */
   async function dropReason(prefix: string, line: (nick: string) => string, pieces: number): Promise<string> {
     const { ws, nick } = await registered(prefix);
     sendMessage(ws, line(nick), pieces);
-    const err = await ws.waitForText(/(?:^|\n)ERROR :Closing Link: /, 8000)
-      .catch(() => { throw new Error(`${nick}: no ERROR :Closing Link after a ${pieces}-frame message`); });
-    const m = /ERROR :Closing Link: \S+ by \S+ \((.*)\)/.exec(err);
+    const frames = await framesToClose(ws, `${nick} after a ${pieces}-frame message`);
+    const err = frames.find(f => f.opcode === WS_OPCODE.TEXT
+      && /(?:^|\n)ERROR :Closing Link: /.test(f.payload.toString()))?.payload.toString();
+    expect(err, `${nick}: the ERROR :Closing Link before the Close`).toBeDefined();
+    const m = /ERROR :Closing Link: \S+ by \S+ \((.*)\)/.exec(err!);
     expect(m, `ERROR line: ${err}`).not.toBeNull();
-    await ws.waitForDisconnect(8000);
-    expect(ws.isConnected(), `${nick} disconnected`).toBe(false);
+    const close = frames[frames.length - 1].payload;
+    expect(close.length >= 2 ? close.readUInt16BE(0) : undefined, `${nick}: Close 1009`).toBe(1009);
+    expect(close.subarray(2).toString('utf8'), `${nick}: the Close carries the reason`).toBe(m![1]);
     return m![1];
   }
 
   /** The status of the one Close frame the server sends before it drops
-   *  `ws`.  A second Close after it (RFC 6455 §5.5.1) fails. */
+   *  `ws`.  A second Close, or any frame after it (RFC 6455 §5.5.1), fails. */
   async function closeStatus(ws: WebSocketTestClient): Promise<number | undefined> {
-    const close = await ws.waitForClose(8000)
-      .catch(() => { throw new Error('no Close frame from the server'); });
-    await ws.waitForDisconnect(8000);
-    expect(ws.isConnected(), 'disconnected after the Close').toBe(false);
-    const more = ws.getFrames()
-      .filter(f => f.opcode === WS_OPCODE.CLOSE)
-      .map(f => (f.payload.length >= 2 ? f.payload.readUInt16BE(0) : 'no status'));
-    expect(more, `no Close after the first (${close.code})`).toEqual([]);
-    return close.code;
+    const frames = await framesToClose(ws, 'the client');
+    const close = frames[frames.length - 1].payload;
+    return close.length >= 2 ? close.readUInt16BE(0) : undefined;
   }
 
   /** A WebSocket client logged in to `account` by SASL PLAIN, asking for
