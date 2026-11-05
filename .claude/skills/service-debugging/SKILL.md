@@ -180,3 +180,7 @@ dc down && dc up -d
 ## Trap: restarting the ircd containers alone can leave X3 exited
 
 `scripts/dc.sh -l up -d --no-deps nefarious nefarious2` recreates the ircds; X3 retries its uplink a few times, logs "All available uplinks exhausted; giving up." and exits (1). Anything that talks to AuthServ afterwards (the test account pool's REGISTER on startup) waits a timeout per account. After an ircd deploy, `scripts/dc.sh up -d --no-deps x3` and wait for a fresh `W: DH Z x3.services` / EB in `docker logs --since 45s x3` (older lines match too, so limit the window).
+
+## Trap: never cat/grep `ircd.log` inside the containers
+
+Inside `nefarious`/`nefarious2`, `/home/nefarious/ircd/ircd.log` is a link to `/dev/stdout`: `cat`, `grep`, `tail` on it (or on a glob like `ircd/*.log`) blocks forever, leaving a stray process in the container (hit twice on 2026-11-05). Read the server's own log with `scripts/dc.sh logs nefarious | grep ...` instead; the other files (`ircd-user.log`, `ircd-iauth.log`, the history/metadata RocksDB `LOG`s, `cores/valgrind.*.log`) are real files and safe to grep.
