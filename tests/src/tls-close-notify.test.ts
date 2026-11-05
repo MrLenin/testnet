@@ -34,6 +34,13 @@ import { IRC_OPER, getTestAccount, releaseTestAccount } from './helpers/index.js
  * A failed TLS accept (plaintext on the TLS port) is only provable by
  * strace: what the client sees depends on whether the bytes were there at
  * accept.
+ *
+ * A QUIT with more records behind it pins the drain and the one-way
+ * close_notify (nefarious "ssl: a teardown's close_notify is one-way"): the
+ * unread records are drained so the close sends a FIN, and the teardown
+ * never reads after its close_notify.  The read it used to do is visible
+ * only to strace (OpenSSL 3 sends no alert after its own close_notify), so
+ * this case passed before that change too.
  */
 
 const HOST = process.env.IRC_HOST ?? 'localhost';
@@ -190,6 +197,28 @@ describe('TLS teardown sends close_notify before the socket closes', () => {
     await waitClosed(c.raw);
     expect(c.lines.some(l => l.startsWith('ERROR :Closing Link'))).toBe(true);
     expectCloseNotifyLast(c, 'TLSv1.2');
+  });
+
+  it('QUIT with more records behind it: the ERROR line, one close_notify and nothing after it, then FIN', async () => {
+    // The records after the QUIT are still unread when close_connection()
+    // runs: its raw drain takes them, so the close() sends a FIN, not an
+    // RST that would discard the ERROR line and close_notify still in
+    // flight; and the close_notify is one-way -- the teardown never reads
+    // the peer's stream (a read after a drain that stopped inside a record
+    // parses the record's middle as a header; OpenSSL 3 sends no alert
+    // after its own close_notify, so the wire is the same either way).
+    const c = await tlsClient();
+    const junk = `PRIVMSG ${c.nick} :${'x'.repeat(400)}\r\n`;
+    // One record each, written together: the server reads the QUIT's and
+    // tears down with the rest in its socket.
+    c.s.write('QUIT :bye\r\n');
+    for (let i = 0; i < 40; i++)
+      c.s.write(junk);
+    await waitClosed(c.raw);
+    expect(c.lines.some(l => l.startsWith('ERROR :Closing Link')), 'the ERROR line arrived first').toBe(true);
+    expectCloseNotifyLast(c, 'TLSv1.3');
+    const alerts = c.records.filter(r => r.type === TLS_APPDATA && r.len === TLS13_ALERT_LEN);
+    expect(alerts.length, `one alert-sized record: ${JSON.stringify(c.records.slice(-4))}`).toBe(1);
   });
 
   it('KILL from another connection: close_notify, then FIN', async () => {
