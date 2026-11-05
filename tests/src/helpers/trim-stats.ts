@@ -31,6 +31,16 @@
  *                                                (Task 8: they replace the
  *                                                 `State:` and `Watermarks:`
  *                                                 lines)
+ *   H :  Coverage: <n> days advertised (configured <n>, floor <S>s old|none)
+ *                                                (Task 10: what CH A S / R
+ *                                                 tell peers -- the configured
+ *                                                 retention, or less once
+ *                                                 oldest-overall eviction left
+ *                                                 a coverage floor inside it)
+ *
+ * `STATS chathistoryads` (any fork server, its own view) lists each storage
+ * peer as `A :  <server>: STORE retention=<n> days (updated <time>)`: the
+ * last CH A S / CH A R that server sent (leafAdDays).
  *
  * The bed charges opers fake lag, so every poll here sends ONE command and
  * waits for its 219 before the next.
@@ -97,6 +107,12 @@ export interface TrimStats {
   maxBreakdown?: { walkUs: number; commitUs: number; cleanupUs: number; hintUs: number; seeks: number };
   /** `Memtable deletes:` -- per CF name (undefined without the line). */
   memtableDeletes?: Record<string, number>;
+  /** `Coverage: <n> days advertised`: the retention peers are told (undefined without the line). */
+  coverageDays?: number;
+  /** `(configured <n>, ...)`: CHATHISTORY_RETENTION. */
+  configuredDays?: number;
+  /** `floor <S>s old`: the coverage floor's age (undefined for `none` or without the line). */
+  coverageFloorAgeS?: number;
   /** Every 249 text of the reply, in order. */
   raw: string[];
 }
@@ -131,6 +147,8 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
   const mx = raw.map(l => /Max slice: \d+ ms \(\w+\): walk (\d+) us, commit (\d+) us, cleanup (\d+) us, hint (\d+) us, (\d+) seeks/.exec(l))
     .find(m => m);
   const md = raw.map(l => /Memtable deletes:(.*)$/.exec(l)).find(m => m);
+  const cov = raw.map(l => /Coverage: (\d+) days advertised \(configured (-?\d+), floor (?:(\d+)s old|none)\)/.exec(l))
+    .find(m => m);
   return {
     acctLoaded: raw.some(l => /Trim: .*accounting loaded/.test(l)),
     backfillDone: raw.some(l => /Trim: backfill done/.test(l)),
@@ -168,8 +186,52 @@ export async function trimStats(op: RawSocketClient, server = HUB_NAME): Promise
           return [t.slice(0, eq), Number(t.slice(eq + 1))];
         }))
       : undefined,
+    coverageDays: cov ? Number(cov[1]) : undefined,
+    configuredDays: cov ? Number(cov[2]) : undefined,
+    coverageFloorAgeS: cov && cov[3] !== undefined ? Number(cov[3]) : undefined,
     raw,
   };
+}
+
+/** `STATS chathistoryads` on `op`'s own server: the retention it holds for
+ * the storage server `server` (its `A :  <server>: STORE retention=<n> days`
+ * line -- the last CH A S / CH A R that server sent), or undefined when it
+ * lists no such line (no advertisement, or the link is gone). */
+export async function leafAdDays(op: RawSocketClient, server = HUB_NAME): Promise<number | undefined> {
+  const raw = await statsLines(op, 'STATS chathistoryads');
+  const want = `${server}: STORE retention=`.toLowerCase();
+  for (const l of raw) {
+    const at = l.toLowerCase().indexOf(want);
+    if (at < 0) continue;
+    const m = /^(-?\d+) days/.exec(l.slice(at + want.length));
+    if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
+/** Poll `ok` every second until it returns true, or throw `<what> not seen
+ * within <ms> ms` (`what` may be a function, read at that point: it can
+ * name the last value `ok` saw).  A throw inside `ok` (an unanswered STATS)
+ * is "not yet"; `ok` is always tried at least once, even when one try
+ * outlasts `ms`. */
+export async function expectWithin(
+  ms: number,
+  ok: () => Promise<boolean>,
+  what: string | (() => string) = 'condition',
+): Promise<void> {
+  const deadline = Date.now() + ms;
+  let lastErr = '';
+  for (;;) {
+    try {
+      if (await ok()) return;
+      lastErr = '';
+    } catch (e) {
+      lastErr = ` (last try threw: ${(e as Error).message})`;
+    }
+    if (Date.now() + 1000 > deadline)
+      throw new Error(`${typeof what === 'function' ? what() : what} not seen within ${ms} ms${lastErr}`);
+    await sleep(1000);
+  }
 }
 
 /** Rows deleted by the paths that subtract from the owner totals (every
