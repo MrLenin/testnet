@@ -221,17 +221,21 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 | `FEAT_CHATHISTORY_WRITE_FORWARD` | TRUE | Forward writes to storage servers (Phase 4 federation) |
 | `FEAT_CHATHISTORY_STORE_REGISTERED` | TRUE | Store history for registered channels even on non-storage servers |
 | `FEAT_CHATHISTORY_STRICT_TIMESTAMPS` | FALSE | Reject messages with timestamps older than retention period |
-| `FEAT_CHATHISTORY_HIGH_WATERMARK` | 85 | Storage usage % to trigger eviction |
-| `FEAT_CHATHISTORY_LOW_WATERMARK` | 75 | Storage usage % target after eviction |
-| `FEAT_CHATHISTORY_MAINTENANCE_INTERVAL` | 300 | Seconds between maintenance cycles |
-| `FEAT_CHATHISTORY_EVICT_BATCH_SIZE` | 1000 | Max entries to evict per maintenance cycle |
+| `FEAT_CHATHISTORY_TRIM_SLICE_MS` | 15 | Main-loop ms one retention/eviction slice may take (clamped 1..1000); resets the `max slice` STATS figure when changed |
+| `FEAT_HISTORY_MAP_SIZE_MB` | 1024 | The store's logical size cap in MB (0 = no cap); a REAL cap enforced by the trim engine (see "Storage Watermarks" below) |
+| `FEAT_CHATHISTORY_HIGH_WATERMARK` | 85 | % of the cap (`HISTORY_MAP_SIZE_MB`) that starts eviction |
+| `FEAT_CHATHISTORY_LOW_WATERMARK` | 75 | % of the cap eviction drains to |
+| `FEAT_CHATHISTORY_USER_QUOTA` | TRUE | Gate the per-owner share step of eviction (off = oldest-overall only, no owner fairness) |
+| `FEAT_CHATHISTORY_USER_QUOTA_PCT` | 10 | An owner's share of the cap (1..99%); over it, that owner's own oldest rows evict first |
+| `FEAT_CHATHISTORY_MAINTENANCE_INTERVAL` | 300 | Seconds between maintenance cycles (floor 60); also the pass-start tick when no slice backlog remains |
+| `FEAT_CHATHISTORY_EVICT_BATCH_SIZE` | 1000 | **Unused** — a pre-2026-11 row-count eviction batch; the current trim engine is governed entirely by `CHATHISTORY_TRIM_SLICE_MS`'s time budget. Kept only for config compatibility |
 | `FEAT_CHATHISTORY_DB_AUTOGROW` | TRUE | Legacy libmdbx-era flag; ignored under RocksDB (kept for config compatibility) |
 | `FEAT_CHATHISTORY_DB_NOSYNC` | TRUE | Defer fsync on the chathistory CF; flushes happen via the periodic sync interval below |
 | `FEAT_CHATHISTORY_DB_SYNC_INTERVAL` | 10 | Seconds between periodic WAL syncs when nosync is enabled |
 
 **Storage vs CAP Decoupling**: `FEAT_CAP_draft_chathistory` controls whether the server advertises and handles the `draft/chathistory` capability for clients. `FEAT_CHATHISTORY_STORE` controls whether the server actually stores messages locally. Setting `STORE=FALSE` with `CAP=TRUE` creates a "relay server" that can handle chathistory queries by forwarding them to storage servers via federation, without storing messages itself. This is useful for leaf servers that want to offer chathistory to clients without the storage overhead.
 
-**Retention Purge**: Messages older than `CHATHISTORY_RETENTION` days are automatically deleted via an hourly timer (`history_purge_callback`). Set to 0 to disable automatic purging.
+**Retention Purge**: Messages older than `CHATHISTORY_RETENTION` days are aged out by walking a persistent time index (`by_time`, globally ordered by timestamp — not a scan of the messages store) in budgeted main-loop slices, through the same one-delete-per-row path eviction uses. Each slice takes at most `CHATHISTORY_TRIM_SLICE_MS` ms (default 15, clamped 1..1000) of main-loop time; while a backlog remains the slice timer re-arms every second (ircd timers have whole-second resolution — a large backlog drains over minutes, never in one blocking pass), and with nothing left to do the next pass starts at the regular `CHATHISTORY_MAINTENANCE_INTERVAL` tick. Lowering `CHATHISTORY_RETENTION` kicks a pass immediately instead of waiting for that tick. Set `CHATHISTORY_RETENTION` to 0 to disable age-out entirely. (Replaces the pre-2026-11 `history_purge_old`, a full scan of the messages column family every maintenance tick that stalled the main loop for roughly 12-21 seconds per pass once the store held a few hundred MB — see the chathistory-trim plan and the deferred-items register.)
 
 **Retention advertisement** (fork extension): storage servers advertise `evilnet/CHATHISTORYRETENTION=<seconds>` (days × 86400) in ISUPPORT next to the spec's `CHATHISTORY=<limit>` (vendor-prefixed, as IRCv3 does with `draft/ICON`), so clients can stop paging past the horizon. Hint only; requests past it are still answered. Re-announced through `draft/extended-isupport` when the value or `CHATHISTORY_STORE` changes. See `docs/features/chathistory.md`.
 
@@ -243,10 +247,14 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 
 (Under libmdbx this was wired through `MDBX_SAFE_NOSYNC` + a periodic sync timer; under RocksDB the equivalent is `Options::manual_wal_flush + bytes_per_sync` driven by our own timer. Same observable behaviour from a deployment standpoint.)
 
-**Storage Watermarks**: The watermark system prevents unbounded storage growth:
-- When storage exceeds `HIGH_WATERMARK` (85%), eviction starts
-- Oldest entries are evicted until usage drops to `LOW_WATERMARK` (75%)
-- `EVICT_BATCH_SIZE` limits entries evicted per maintenance cycle to prevent blocking
+**Storage Watermarks**: `HISTORY_MAP_SIZE_MB` (default 1024 MB; 0 = no cap) is now a REAL logical cap as of this deploy — earlier builds parsed the feature but RocksDB silently ignored it, so there was no effective size-based eviction. The cap is measured in LOGICAL bytes, not raw disk: the trim engine accounts each row's messages key+value, its multiline blob (if any) and its two index rows (`by_time`/`by_owner`) plus a fixed 48-byte overhead — it does **not** count the `msgid_index`, `reply_index`, `redact_index` or paste rows, SST block/index overhead, or live tombstones, so actual disk usage can run an estimated **1.3-2x** the configured cap. Size `HISTORY_MAP_SIZE_MB` against free disk with that multiplier in mind.
+
+- Eviction starts once the logical total is strictly above `CHATHISTORY_HIGH_WATERMARK`% of the cap (default 85%) and drains to at most `CHATHISTORY_LOW_WATERMARK`% (default 75%).
+- While `CHATHISTORY_USER_QUOTA` is TRUE (default), any owner holding more than `CHATHISTORY_USER_QUOTA_PCT`% of the cap (default 10%) has **its own oldest rows** evicted first, so a flooder or heavy talker only displaces their own history — never anyone else's. The owner bucket `-` (no derivable owner) is never share-trimmed. The share applies only once the store is at the cap; below it nobody is trimmed for holding a large share.
+- Once nobody is over their share, the **oldest rows overall** are evicted next, regardless of owner.
+- Both steps run in the same budgeted, resumable main-loop slices as retention age-out above — never a blocking batch.
+- `CHATHISTORY_EVICT_BATCH_SIZE` is **unused**: see the table above.
+- Per-owner eviction gaps (a flooder's own oldest rows trimmed at the cap) are invisible to clients — no gap marker is sent, and the server's federation-advertised retention window does not change for them. Only an oldest-overall drain moves the server's real cutoff inside its advertised retention, which the server then advertises truthfully over `CH A S`/`CH A R` (see the retention advertisement paragraph above); evicting one over-share owner's oldest rows does not.
 
 **PM Consent Modes** (CHATHISTORY_PRIVATE_CONSENT):
 - **0 = Global**: All PMs stored unless either party explicitly opts out via `METADATA * SET chathistory.pm * :0`

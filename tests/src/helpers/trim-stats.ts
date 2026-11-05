@@ -17,7 +17,8 @@
  *   H :  Last slice: <ms> ms (<phase>), max <ms> ms (<phase>)
  *                                                (phases: ageout, backfill,
  *                                                 scan, evict, tsweep,
- *                                                 cleanup, incarnation, none)
+ *                                                 cleanup, incarnation,
+ *                                                 emergency, none)
  *   H :  Max slice: <ms> ms (<phase>): walk <us> us, commit <us> us, cleanup <us> us, hint <us> us, <n> seeks
  *   H :  Memtable deletes: messages=<n> msgid_index=<n> reply_index=<n> by_time=<n> by_owner=<n>
  *                                                (Task 8 fix round: the

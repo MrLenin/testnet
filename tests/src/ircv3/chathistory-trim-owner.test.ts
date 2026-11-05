@@ -185,4 +185,27 @@ describe('chathistory trim: rows land in their owner bucket', () => {
     expect(grewAcct, `${acctOwner} grew ${grewAcct}`).toBeGreaterThanOrEqual(300);
     expect(grewSrv, `${srvOwner} grew ${grewSrv}`).toBeGreaterThanOrEqual(300);
   }, 300_000);
+
+  /* Task 11: the format check.  The regexes below match what
+   * history_report_stats ACTUALLY prints as of this task (verified
+   * against ircd/history.c and the parser in trim-stats.ts), not the
+   * Task 5-era format: `Last slice:` carries a breakdown (`Max slice:`
+   * is its own line), the phases now include cleanup/incarnation/tsweep/
+   * emergency, and `Logical size:`/`Top owners:`/`Coverage:`/`Trim:`
+   * replace the retired `State:`/`Watermarks:`/`Last eviction` lines. */
+  it('STATS chathistory reports the trim state', async () => {
+    const lines = (await trimStats(op)).raw.join('\n');
+    for (const re of [
+      /Trim: backfill (done|running \(\d+ rows\)), accounting (loaded|scanning)/,
+      /Logical size: \d+ bytes of cap \d+ bytes \(\d+%\), high=\d+% low=\d+%, eviction (idle|draining)/,
+      /Backlog: age-out (yes|no), oldest indexed row (\d+|unknown)s old/,
+      /Last slice: \d+ ms \(\w+\), max \d+ ms/,
+      /Deleted: ageout=\d+ owner=\d+ oldest=\d+ emergency=\d+ backfill=\d+ incarnation=\d+/,
+      /Coverage: \d+ days advertised \(configured \d+, floor (\d+s old|none)\)/,
+      /Top owners:/,
+      /Trim index: by_time ~\d+ keys, by_owner ~\d+ keys/,
+    ])
+      expect(lines).toMatch(re);
+    expect(lines).not.toMatch(/utilization|Watermarks:|Last eviction/);
+  });
 });
