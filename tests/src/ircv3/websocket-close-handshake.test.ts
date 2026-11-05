@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { uniqueNick } from '../helpers/index.js';
+import { uniqueNick, uniqueId } from '../helpers/index.js';
 import {
   WebSocketTestClient,
   WebSocketFrame,
@@ -38,7 +38,10 @@ const WS_CLOSE_REASON_MAX = 123;
  *    that fell and sent as it came, so a browser could fail the close and
  *    report 1006.  It is now made UTF-8 and cut at a character boundary.
  *  - §8.1: a reassembled TEXT message is checked for UTF-8 to its length;
- *    the check stopped at a NUL.
+ *    the check stopped at a NUL.  A single TEXT frame is still sanitised,
+ *    not refused, and is now checked to its length too: one that is not
+ *    UTF-8 is delivered only up to its first NUL (the bytes after it are
+ *    the ones the sanitiser never sees); a valid one is delivered whole.
  */
 
 /** How the server ended a connection. */
@@ -236,6 +239,43 @@ describe('WebSocket close handshake (RFC 6455 §5.5.1, §7.4, §8.1)', () => {
       expect(e.code, 'answered with 1007, not echoed').toBe(1007);
       expectOneCloseLast(e);
     }, 30_000);
+  });
+
+  describe('a single TEXT frame with a NUL in it (§8.1)', () => {
+    it('an invalid frame is delivered only up to its first NUL; a valid one keeps the lines after it', async () => {
+      const { ws, nick } = await registered('wschz');
+      const pong = (token: string) => new RegExp(`PONG \\S+ :?${token}(?:\\r|\\n|$)`);
+      const sawPong = (token: string) => ws.getFrames().some(f =>
+        (f.opcode === WS_OPCODE.TEXT || f.opcode === WS_OPCODE.BINARY) && pong(token).test(f.payload.toString('utf8')));
+      const [a, b, c, d, e2, f] = [0, 1, 2, 3, 4, 5].map(() => `z${uniqueId()}`);
+
+      // Not UTF-8 (0xFF after the NUL), two lines: only "PING :a" is
+      // delivered.  The check of the C string stopped at the NUL, so the
+      // whole frame went through and both PINGs were answered.
+      ws.sendFrame(Buffer.concat([Buffer.from(`PING :${a}`), Buffer.from([0x00, 0xff]),
+        Buffer.from(`\r\nPING :${b}\r\n`)]), WS_OPCODE.TEXT, true);
+      ws.send(`PING :${c}`);  // replies come in order: once c is answered, b would have been
+      await ws.waitForText(pong(a), 8000)
+        .catch(() => { throw new Error(`${nick}: no PONG for the line before the NUL`); });
+      await ws.waitForText(pong(c), 8000)
+        .catch(() => { throw new Error(`${nick}: no PONG for the next frame`); });
+      expect(sawPong(b), 'the line after the NUL in an invalid frame is not delivered').toBe(false);
+
+      // Valid UTF-8 with a NUL, two lines: the frame is delivered whole.  The
+      // parser ends the first line at the NUL, and the second is answered.
+      ws.clearFrames();
+      ws.sendFrame(Buffer.concat([Buffer.from(`PING :${d}`), Buffer.from([0x00]),
+        Buffer.from(`x\r\nPING :${e2}\r\n`)]), WS_OPCODE.TEXT, true);
+      ws.send(`PING :${f}`);
+      await ws.waitForText(pong(d), 8000)
+        .catch(() => { throw new Error(`${nick}: no PONG for the line before the NUL (valid frame)`); });
+      await ws.waitForText(pong(e2), 8000)
+        .catch(() => { throw new Error(`${nick}: no PONG for the line after the NUL (valid frame)`); });
+      await ws.waitForText(pong(f), 8000);
+
+      expect(ws.isConnected(), `${nick} still connected`).toBe(true);
+      expect(ws.getFrames().some(fr => fr.opcode === WS_OPCODE.CLOSE), 'no Close').toBe(false);
+    }, 45_000);
   });
 
   describe('the Close reason is UTF-8 (§5.5, §8.1)', () => {
