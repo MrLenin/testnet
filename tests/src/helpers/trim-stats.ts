@@ -10,9 +10,12 @@
  *                                                 accounting part alone; the
  *                                                 matches below are
  *                                                 unanchored)
- *   H :  Owner <key> = <bytes> bytes              (`STATS chathistory
+ *   H :  Owner <key> = <bytes> bytes[ (partial: accounting scanning)]
+ *                                                (`STATS chathistory
  *                                                 <server> <owner|me>`: the
- *                                                 one line of that form)
+ *                                                 one line of that form; the
+ *                                                 suffix while the boot scan
+ *                                                 runs)
  *   H :  Backlog: age-out <yes|no>, oldest indexed row <S|unknown>s old
  *   H :  Last slice: <ms> ms (<phase>), max <ms> ms (<phase>)
  *                                                (phases: ageout, backfill,
