@@ -38,8 +38,12 @@ const RUN = process.env.RUN_RESTART_TESTS === '1';
 
 /** Wait until the nefarious container's healthcheck reports healthy
  * AND we can complete a CAP LS handshake.  Docker's healthcheck alone
- * sometimes flips to healthy a beat before the listener accepts. */
-async function waitForNefariousReady(timeoutMs = 60_000): Promise<void> {
+ * sometimes flips to healthy a beat before the listener accepts.
+ *
+ * 120s default: the valgrind-instrumented hub (NEFARIOUS_VALGRIND=1 on
+ * the bed) doesn't answer CAP LS until ~65s post-restart, well past a
+ * 60s ceiling. */
+async function waitForNefariousReady(timeoutMs = 120_000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {

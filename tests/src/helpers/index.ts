@@ -254,6 +254,7 @@ export {
   reconnectBouncer,
   assertBouncerActive,
   assertNoBouncerSession,
+  resetPoolAccount,
   type BouncerInfo,
   type BouncerClientResult,
 } from './bouncer.js';

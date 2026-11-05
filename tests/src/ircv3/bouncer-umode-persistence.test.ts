@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import {
   RawSocketClient,
   uniqueNick,
@@ -8,6 +8,7 @@ import {
   bouncerEnableHold,
   bouncerDisableHold,
   disconnectAbruptly,
+  resetPoolAccount,
 } from '../helpers/index.js';
 
 /**
@@ -24,7 +25,7 @@ import {
  */
 describe('Bouncer user mode persistence across HOLD / revive', () => {
   const clients: RawSocketClient[] = [];
-  const poolAccounts: string[] = [];
+  const poolAccounts: { account: string; password: string }[] = [];
 
   afterEach(async () => {
     for (const client of clients) {
@@ -32,7 +33,22 @@ describe('Bouncer user mode persistence across HOLD / revive', () => {
       try { client.close(); } catch { /* ignore */ }
     }
     clients.length = 0;
-    for (const account of poolAccounts) {
+  });
+
+  afterAll(async () => {
+    // bouncerDisableHold above turns the preference off, but it never
+    // clears the +i this test sets -- that umode persists on the
+    // account independently of hold, so a later file's `MODE +i` on
+    // the same pool account is a no-op (and its ghost drops from
+    // NAMES).  resetPoolAccount reconnects, sends `MODE -i`, disables
+    // hold, and QUITs cleanly.  Best-effort: caught and logged, never
+    // thrown, so a failure here never masks the test's own result.
+    for (const { account, password } of poolAccounts) {
+      try {
+        await resetPoolAccount(account, password);
+      } catch (err) {
+        console.warn(`[bouncer-umode-persistence] pool account reset failed for ${account}: ${err}`);
+      }
       releaseTestAccount(account);
     }
     poolAccounts.length = 0;
@@ -40,7 +56,7 @@ describe('Bouncer user mode persistence across HOLD / revive', () => {
 
   it('+i (invisible) umode persists through abrupt disconnect + revive', async () => {
     const account = await getTestAccount();
-    poolAccounts.push(account.account);
+    poolAccounts.push({ account: account.account, password: account.password });
     const nick = uniqueNick('umd');
 
     const { client: first } = await createSaslBouncerClient(
