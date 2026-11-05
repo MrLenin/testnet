@@ -1,5 +1,12 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { uniqueNick, uniqueId } from '../helpers/index.js';
+import {
+  uniqueNick,
+  uniqueId,
+  getTestAccount,
+  releaseTestAccount,
+  createSaslBouncerClient,
+  bouncerDisableHold,
+} from '../helpers/index.js';
 import {
   WebSocketTestClient,
   WS_OPCODE,
@@ -40,18 +47,36 @@ const WS_MAX_PAYLOAD = 16384;
  *    reassembly past WS_MAX_PAYLOAD closed only with the farewell Close
  *    1000 every WebSocket exit sends.  They now get 1002, 1007 (§8.1)
  *    and 1009 first, the last as a single frame over the limit already
- *    did.  The farewell still follows; RFC 6455 §7.1.5 takes the close
- *    code from the first Close frame, which is what waitForClose reads.
+ *    did.
+ *  - One Close per connection (§5.5.1).  exit_client() sends every
+ *    WebSocket client a farewell Close 1000 on the way out, and a bouncer
+ *    hold does too; after a refusal's coded Close, or the answer to the
+ *    client's own Close, that made two.  The first Close is now the only
+ *    one, and a WebSocket that revives a held session (whose old socket
+ *    already sent its Close) still gets its own.
  */
 
 describe('WebSocket fragmented messages: recv caps and framing refusals', () => {
   const clients: WebSocketTestClient[] = [];
+  /** Pool accounts a test may have left with a held session. */
+  const accounts: { account: string; password: string; nick: string }[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const c of clients) {
       try { c.disconnect(); } catch { /* */ }
     }
     clients.length = 0;
+    for (const a of accounts) {
+      // Revive whatever is held, turn hold off and quit, so the session ends.
+      try {
+        const r = await createSaslBouncerClient(a.account, a.password, { nick: a.nick });
+        await bouncerDisableHold(r.client);
+        r.client.send('QUIT');
+        r.client.close();
+      } catch { /* */ }
+      releaseTestAccount(a.account);
+    }
+    accounts.length = 0;
   });
 
   async function connect(): Promise<WebSocketTestClient> {
@@ -102,13 +127,48 @@ describe('WebSocket fragmented messages: recv caps and framing refusals', () => 
     return m![1];
   }
 
-  /** The Close status the server sends before it drops `ws`. */
+  /** The status of the one Close frame the server sends before it drops
+   *  `ws`.  A second Close after it (RFC 6455 §5.5.1) fails. */
   async function closeStatus(ws: WebSocketTestClient): Promise<number | undefined> {
     const close = await ws.waitForClose(8000)
       .catch(() => { throw new Error('no Close frame from the server'); });
     await ws.waitForDisconnect(8000);
     expect(ws.isConnected(), 'disconnected after the Close').toBe(false);
+    const more = ws.getFrames()
+      .filter(f => f.opcode === WS_OPCODE.CLOSE)
+      .map(f => (f.payload.length >= 2 ? f.payload.readUInt16BE(0) : 'no status'));
+    expect(more, `no Close after the first (${close.code})`).toEqual([]);
     return close.code;
+  }
+
+  /** A WebSocket client logged in to `account` by SASL PLAIN, asking for
+   *  `nick`.  Returns it with the nick its 001 names: a held session of the
+   *  account revives into it, and then that is the ghost's nick, not the
+   *  one asked for. */
+  async function saslWs(account: string, password: string, nick: string):
+      Promise<{ ws: WebSocketTestClient; welcomeNick: string }> {
+    const ws = await connect();
+    ws.send('CAP REQ :sasl');
+    ws.send(`NICK ${nick}`);
+    ws.send(`USER ${nick} 0 * :fragment-caps`);
+    await ws.waitForText(/ CAP \S+ ACK /, 8000);
+    ws.send('AUTHENTICATE PLAIN');
+    await ws.waitForText(/AUTHENTICATE \+/, 8000);
+    ws.send(`AUTHENTICATE ${Buffer.from(`${account}\0${account}\0${password}`).toString('base64')}`);
+    await ws.waitForText(/ 903 /, 10_000);
+    ws.send('CAP END');
+    const welcome = await ws.waitForText(/(?:^|\n):\S+ 001 \S+ /, 10_000);
+    const welcomeNick = /:\S+ 001 (\S+) /.exec(welcome)![1];
+    await new Promise(r => setTimeout(r, 500));
+    ws.clearFrames();
+    return { ws, welcomeNick };
+  }
+
+  /** The session id BOUNCER INFO reports for `ws`'s session. */
+  async function sessionId(ws: WebSocketTestClient): Promise<string> {
+    ws.send('BOUNCER INFO');
+    const info = await ws.waitForText(/state=\S+.*session=[A-Za-z0-9+/=]+/, 8000);
+    return /session=([A-Za-z0-9+/=]+)/.exec(info)![1];
   }
 
   describe('a reassembled message meets the recv caps', () => {
@@ -200,5 +260,51 @@ describe('WebSocket fragmented messages: recv caps and framing refusals', () => 
       ws.sendRaw(frame());
       expect(await closeStatus(ws)).toBe(1002);
     }, 30_000);
+  });
+
+  describe('one Close per connection (RFC 6455 §5.5.1)', () => {
+    it('a Close from the client is answered with exactly one Close, echoing its status', async () => {
+      const ws = await connect();
+      ws.close(1001, 'going away');
+      expect(await closeStatus(ws)).toBe(1001);
+    }, 30_000);
+
+    it('a QUIT gets exactly one Close (1000)', async () => {
+      const { ws } = await registered('wsfq');
+      ws.send('QUIT :bye');
+      expect(await closeStatus(ws)).toBe(1000);
+    }, 30_000);
+
+    it('a held session: the fault gets one Close, and the WebSocket that revives it gets its own on QUIT', async () => {
+      const acc = await getTestAccount();
+      const nick = uniqueNick('wsfh');
+      accounts.push({ account: acc.account, password: acc.password, nick });
+      const { ws: a, welcomeNick: aNick } = await saslWs(acc.account, acc.password, nick);
+      expect(aNick, 'the first login registers as the nick it asked for').toBe(nick);
+      a.send('BOUNCER SET HOLD on');
+      await a.waitForText(/SESSION_CREATED|SETTINGS_UPDATED/, 8000);
+      const sess = await sessionId(a);
+
+      // A protocol error on the primary holds the session: its 1002 is the
+      // one Close (the hold's farewell 1000 used to follow it).
+      a.sendRaw(buildUnmaskedFrame('PING :held'));
+      expect(await closeStatus(a)).toBe(1002);
+
+      // A new WebSocket logs in asking for ANOTHER nick.  Only a revive of
+      // the held ghost makes its 001 name the ghost's nick and keeps the
+      // session id; a fresh registration would be welcomed as `other`, and
+      // a new session would have a new id.  The ghost's Connection marked
+      // its Close at the hold; the new socket must still send one.
+      const other = uniqueNick('wsfr');
+      const { ws: b, welcomeNick: bNick } = await saslWs(acc.account, acc.password, other);
+      expect(bNick, 'the login revived the held session (welcomed as the ghost)').toBe(nick);
+      expect(await sessionId(b), 'the same session').toBe(sess);
+      b.send('BOUNCER SET HOLD off');
+      const set = await b.waitForText(/SETTINGS_UPDATED|FAIL/, 8000);
+      expect(set, 'hold off').not.toMatch(/FAIL/);
+      b.clearFrames();
+      b.send('QUIT :done');
+      expect(await closeStatus(b)).toBe(1000);
+    }, 90_000);
   });
 });
