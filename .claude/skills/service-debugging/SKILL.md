@@ -31,8 +31,8 @@ When debugging issues in the testnet environment, always check logs from ALL thr
 | 6667 | nefarious | IRC plaintext |
 | 6697 | nefarious | IRC SSL/TLS |
 | 4497 | nefarious | IRC SSL (legacy) |
-| 8443 | nefarious | WebSocket SSL |
-| 9998 | nefarious | Services link (P10) |
+| 8443 | nefarious | WebSocket SSL inside the container only -- NOT published on the host (compose's 8444 is PASTE_PORT despite its "WebSocket (SSL)" comment) |
+| 9998 | nefarious | Services link (P10) + TLS WebSocket (`ssl = yes; websocket = autodetect`): host-side WS tests need `WS_PORT=9998` (websocket*.test.ts default to 8443) |
 | 6668 | nefarious2 | IRC plaintext (linked profile) |
 | 6669 | nefarious3 | IRC plaintext (multi profile) |
 | 6670 | nefarious4 | IRC plaintext (multi profile) |
