@@ -69,7 +69,14 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * The bed's multi profile also links hub2 (an older third fork server)
  * to the hub; the prod graph has two fork servers, so each case takes
  * hub2 off while it runs. The restart case runs only with
- * RUN_RESTART_TESTS=1: it restarts the hub's container.
+ * RUN_RESTART_TESTS=1: it restarts the hub's container. Since a clean
+ * shutdown keeps only what a disconnect would hold (2026-11-06, bouncer
+ * crash restore M3), a session with a device on the leaf is not kept by
+ * the hub's clean stop at all: the restart case asserts that the hub
+ * restores nothing of it, and that the leaf's live copy carries on with
+ * one face; the restored-ghost-yields half it used to cover no longer
+ * arises from a restart (a held ghost meeting its live copy is covered by
+ * the split cases above).
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 const RUN_RESTART = process.env.RUN_RESTART_TESTS === '1';
@@ -520,12 +527,14 @@ describe('bouncer: one session held on one server and live on the other: the liv
 
     const { p1, a, sess } = await sessionOnBoth(account, password, X, chan, null);
     ghosts.push({ on: 'hub', nick: X });
-    // The hub's record persists (the persist tick is 5 s).
+    // The hub's record is written (the persist tick is 5 s).
     await sleep(8000);
     hubOper.close();
     clients.splice(clients.indexOf(hubOper), 1);
 
-    // The hub goes down: the leaf promotes A, which takes another nick.
+    // The hub goes down cleanly (SIGTERM): with A on the leaf a disconnect
+    // would not hold the session here, so its clean shutdown deletes the
+    // record (M3). The leaf promotes A, which takes another nick.
     execFileSync('docker', ['stop', 'nefarious'], { encoding: 'utf8' });
     bouncers.splice(bouncers.indexOf(p1), 1);
     let aNum = '';
@@ -545,12 +554,25 @@ describe('bouncer: one session held on one server and live on the other: the liv
     } finally {
       execFileSync('docker', ['start', 'nefarious'], { encoding: 'utf8' });
     }
+    const bootIso = new Date(Date.now() - 1000).toISOString();
     await waitIrcdReady('nefarious', PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+    // The hub restored nothing of the session (its clean shutdown did not
+    // keep it). ircd.log is the container's stdout: read through docker logs.
+    {
+      let bootLog = '';
+      try {
+        bootLog = execFileSync('docker', ['logs', '--since', bootIso, 'nefarious'],
+          { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch { /* no log */ }
+      expect(bootLog.split('\n').filter(l => l.includes(`restored session ${sess} `)),
+        'the hub restored no ghost of the session (M3: a device on the leaf)').toEqual([]);
+    }
     await restoreLinks([SLOT_NAME, LEAF_NAME]);
     hubOper = await ircOper();
     clients.push(hubOper);
     if (hub2WasLinked) await dropHub2(hubOper);
-    // A restored session holds the hub's bursts back while it settles (up to 30 s).
+    // The same pad as before (a restored session would hold the hub's
+    // bursts back while it settles, up to 30 s; other tests' may).
     await sleep(35_000);
     const slotObs = await ircOper(SLOT.host, SLOT.port);
     clients.push(slotObs);
@@ -559,8 +581,9 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(ended, `A is not closed (${ended.join(' | ')})`).toEqual([]);
     expect(await answers(a, 'live-wins-restart'), 'A answers').toBe(true);
 
-    // One face on every server: Y on the leaf; the restored ghost is gone.
-    expect(await whoisServer(hubOper, X), "the hub's restored ghost yielded").toBeNull();
+    // One face on every server: Y on the leaf; no X anywhere (the hub
+    // restored no ghost of it, above).
+    expect(await whoisServer(hubOper, X), 'the hub has no X').toBeNull();
     expect(await whoisServer(leafOper, X), 'the leaf has no X').toBeNull();
     expect(await whoisServer(slotObs, X), 'the slot has no X').toBeNull();
     expect(await whoisServer(hubOper, Y), 'the hub places Y on the leaf').toBe(LEAF_NAME);
@@ -579,22 +602,16 @@ describe('bouncer: one session held on one server and live on the other: the liv
     expect(hubY.rawLines.find(l => /Session state::/.test(l)) ?? '', "the hub's record is live").toMatch(/ACTIVE/);
     expect(sessionSlot(hubY), "the hub's record has A in its primary slot").toBe(aNum);
     expect(await checkSessionId(hubOper, Y), 'the hub keeps the session id').toBe(sess);
-    // The leaf's record keeps A, whichever way the relink went: the leaf
-    // linked while the restored session held the hub's burst back (the
-    // ghost never reached the leaf, and the hub's later burst names A only
-    // through its own server), or later, when the hub's burst carries its
-    // ghost and a BS A for it, which neither replaces A nor, the hub having
-    // announced the session holding, has A demoted into it.
+    // The leaf's record keeps A: the hub's burst carries no ghost of the
+    // session, and its record is the leaf's copy, learnt at the relink.
     await leafRecordKeeps(leafOper, a, Y, aNum, mA, sess);
 
     // The slot's wire: A introduced once, no KILL of it.
     const slotLines = parsedServerLines(SLOT.container, sinceIso);
     expect(nickIntros(slotLines, Y).filter(l => introNumeric(l) === aNum), 'one N for A reached the slot')
       .toHaveLength(1);
-    // (Whether the slot heard the restored ghost at all depends on which
-    // of the slot and the leaf relinked first; if it did, it heard it
-    // leave: WHOIS X on the slot is empty above.)
-    console.log(`[live-wins restart] slot intros of X: ${nickIntros(slotLines, X).length}`);
+    // The hub restored no ghost, so the slot heard no X after the restart.
+    expect(nickIntros(slotLines, X), 'no N for X reached the slot after the restart').toEqual([]);
     expect(killsOf(slotLines, [aNum]), 'no KILL of A reached the slot').toEqual([]);
     expect(killsOf(parsedServerLines('nefarious2', sinceIso), [aNum]), 'the leaf got no KILL of A').toEqual([]);
   }, 400_000);
