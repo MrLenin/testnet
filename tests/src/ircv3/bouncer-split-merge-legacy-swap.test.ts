@@ -42,6 +42,7 @@ import {
   type CountedMember,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { CH_CAPS, tagOf } from '../helpers/chathistory-bed.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -193,8 +194,9 @@ async function joinAnswer(c: RawSocketClient, chan: string): Promise<string> {
   return r.command;
 }
 
-/** A TLS connection to the hub (6697) logged in with SASL PLAIN as `nick`. */
-async function tlsSaslClient(account: string, password: string, nick: string, user: string) {
+/** A TLS connection to the hub (6697) logged in with SASL PLAIN as `nick`, with `caps` (sasl among them). */
+async function tlsSaslClient(account: string, password: string, nick: string, user: string,
+                             caps: string[] = ['sasl']) {
   const lines: string[] = [];
   let buf = '';
   const sock = tls.connect({ host: '127.0.0.1', port: 6697, rejectUnauthorized: false });
@@ -220,7 +222,7 @@ async function tlsSaslClient(account: string, password: string, nick: string, us
     }
     throw new Error(`timed out waiting for ${re}; since ${from}: ${JSON.stringify(lines.slice(from))}`);
   };
-  send('CAP REQ :sasl');
+  send(`CAP REQ :${caps.join(' ')}`);
   send(`NICK ${nick}`);
   send(`USER ${user} 0 * :tls face`);
   await waitFor(/ CAP .* ACK /);
@@ -232,6 +234,18 @@ async function tlsSaslClient(account: string, password: string, nick: string, us
   await waitFor(/ 001 /, 0, 15_000);
   await sleep(1000);
   return { sock, send, lines, waitFor };
+}
+
+/** `CHATHISTORY <args>` on a TLS client with the CH caps: every row of the batch (command, msgid, what follows the target). */
+async function tlsRows(c: Awaited<ReturnType<typeof tlsSaslClient>>, args: string):
+  Promise<{ cmd: string; msgid: string; text: string }[]> {
+  const from = c.lines.length;
+  c.send(`CHATHISTORY ${args}`);
+  await c.waitFor(/:\S+ BATCH -hist\d+\s*$|FAIL CHATHISTORY/, from, 12_000);
+  return c.lines.slice(from).filter(l => /^@[^ ]*batch=hist/.test(l)).map(l => {
+    const m = /^@\S+ :\S+ (\S+) \S+ ?(.*)$/.exec(l);
+    return { cmd: m?.[1] ?? '', msgid: tagOf(l, 'msgid') ?? '', text: m?.[2] ?? '' };
+  });
 }
 
 describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
@@ -997,7 +1011,8 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
         // and the slot after the KICK (so the slot's view of it can be read).
         const acc2 = await getTestAccount();
         if (acc2.fromPool) pool.push(acc2.account);
-        const obs = await tlsSaslClient(acc2.account, acc2.password, uniqueNick('zo'), 'zobs');
+        const obs = await tlsSaslClient(acc2.account, acc2.password, uniqueNick('zo'), 'zobs',
+          [...CH_CAPS, 'sasl']);
         face.obs = obs;
         obs.send(`JOIN ${chan}`);
         await obs.waitFor(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'));
@@ -1049,6 +1064,14 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       const p1lines = face.p1?.lines.slice(m1) ?? [];
       expect.soft(p1lines.some(l => new RegExp(` KICK ${reEscape(chan)} \\S+ :Net Rider`, 'i').test(l)),
         'P1 was told of the KICK').toBe(true);
+      // The hub (the face's server) stored the KICK under the msgid its
+      // members saw live, as a KICK of the face (W5 Task 3).
+      const k = face.obs!.lines.find(l => new RegExp(` KICK ${reEscape(chan)} ${reEscape(X)} :Net Rider`, 'i').test(l));
+      expect.soft(k, 'obs saw the swap KICK').toBeTruthy();
+      const hubRows = (await tlsRows(face.obs!, `LATEST ${chan} * 5`)).filter(r => r.cmd === 'KICK');
+      expect.soft(hubRows.map(r => r.msgid), 'the hub stored the swap KICK under its live msgid')
+        .toEqual([k ? tagOf(k, 'msgid') : 'no live KICK']);
+      expect.soft(hubRows.map(r => r.text), "the row's text").toEqual([`${X} :Net Rider`]);
       if (hub2WasLinked) await dropHub2(hubOper);
       expect.soft(await recountDrift(hubOper), "the hub's recount").toEqual(NO_DRIFT);
       expect.soft(await recountDrift(leafOper), "the leaf's recount").toEqual(NO_DRIFT);
