@@ -8,6 +8,7 @@ import {
   uniqueNick,
   uniqueChannel,
   authenticateSaslPlain,
+  disconnectAbruptly,
   createSaslBouncerClient,
   bouncerEnableHold,
   bouncerDisableHold,
@@ -172,7 +173,7 @@ async function preAwayDevice(account: string, password: string, at: { host: stri
   await c.capReq(['sasl', 'away-notify', 'draft/pre-away']);
   const r = await authenticateSaslPlain(c, account, password);
   if (!r.success) throw new Error(`SASL failed: ${r.error}`);
-  c.send(`AWAY ${awayArg}`);
+  c.send(awayArg === '' ? 'AWAY' : `AWAY ${awayArg}`);
   c.capEnd();
   c.register(uniqueNick('rpd'));
   await c.waitForNumeric('001', 20_000);
@@ -609,8 +610,9 @@ describe('bouncer: the server holding the primary decides the session\'s away st
   /** Clients in `chan` with away-notify on the hub, the leaf and the slot,
    * to count the AWAY lines each server sends its own users.  A stock
    * server (the slot) tells its users of a local user's AWAY only, never a
-   * remote one's (stock ms_away has no away-notify), so the slot's count is
-   * always empty: the slot's state is checked by WHOIS. */
+   * remote one's (stock ms_away has no away-notify): its count would be
+   * empty whatever happened, so it is never asserted -- the slot's state is
+   * checked by WHOIS, and what reaches L's users is untested here. */
   async function chanObservers(chan: string): Promise<{ hubC: RawSocketClient; leafC: RawSocketClient; slotC: RawSocketClient }> {
     const hubC = await observer(HUB, ['away-notify'], chan);
     clients.push(hubC);
@@ -626,11 +628,10 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     const chan = uniqueChannel();
     const o = await observers(chan);
     const c = await chanObservers(chan);
-    const marks = { hub: 0, leaf: 0, slot: 0 };
+    const marks = { hub: 0, leaf: 0 };
     const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf', '*', 'gone', () => {
       marks.hub = c.hubC.allParsedLines.length;
       marks.leaf = c.leafC.allParsedLines.length;
-      marks.slot = c.slotC.allParsedLines.length;
     });
     await sleep(SETTLE);
     const beforePromote = await views(o, X);
@@ -655,7 +656,6 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       leafPresence: await presence(o.leafObs, X),
       hubAway: awaysSince(c.hubC, marks.hub, X),
       leafAway: awaysSince(c.leafC, marks.leaf, X),
-      slotAway: awaysSince(c.slotC, marks.slot, X),
     }, 'the promote changes nothing anyone sees').toEqual({
       beforePromote: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
@@ -663,7 +663,6 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       leafPresence: 'away',
       hubAway: [],
       leafAway: [],
-      slotAway: [],
     });
   }, 150_000);
 
@@ -672,11 +671,10 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     const chan = uniqueChannel();
     const o = await observers(chan);
     const c = await chanObservers(chan);
-    const marks = { hub: 0, leaf: 0, slot: 0 };
+    const marks = { hub: 0, leaf: 0 };
     const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'hub', '*', 'gone', () => {
       marks.hub = c.hubC.allParsedLines.length;
       marks.leaf = c.leafC.allParsedLines.length;
-      marks.slot = c.slotC.allParsedLines.length;
     });
     await sleep(SETTLE);
     const beforePromote = await views(o, X);
@@ -693,14 +691,12 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       hubPresence: await presence(o.hubObs, X),
       hubAway: awaysSince(c.hubC, marks.hub, X),
       leafAway: awaysSince(c.leafC, marks.leaf, X),
-      slotAway: awaysSince(c.slotC, marks.slot, X),
     }, 'the promote changes nothing anyone sees').toEqual({
       beforePromote: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       hubPresence: 'away',
       hubAway: [],
       leafAway: [],
-      slotAway: [],
     });
   }, 150_000);
 
@@ -846,7 +842,7 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     const before = await views(o, X);
 
     const marks = { hub: c.hubC.allParsedLines.length, leaf: c.leafC.allParsedLines.length,
-      slot: c.slotC.allParsedLines.length, a: a.allParsedLines.length };
+      a: a.allParsedLines.length };
     const mP = p.allParsedLines.length;
     p.send('AWAY :gone');
     expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
@@ -857,14 +853,12 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       after: await views(o, X),
       hubAway: awaysSince(c.hubC, marks.hub, X),
       leafAway: awaysSince(c.leafC, marks.leaf, X),
-      slotAway: awaysSince(c.slotC, marks.slot, X),
       aAway: awaysSince(a, marks.a, X),
     }, 'nothing shown changed, so nothing is sent').toEqual({
       before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       hubAway: [],
       leafAway: [],
-      slotAway: [],
       aAway: [],
     });
   }, 150_000);
@@ -915,7 +909,7 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     const c = await chanObservers(chan);
     const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
     await sleep(SETTLE);
-    const marks = { hub: 0, leaf: 0, slot: 0 };
+    const marks = { hub: 0, leaf: 0 };
     let during = { hub: null as string | null, slot: null as string | null };
 
     await acrossASplit(o.hubOp, LEAF_NAME, async () => {
@@ -926,7 +920,6 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       during = { hub: await whoisAway(o.hubObs, X), slot: await whoisAway(o.slot, X) };
       marks.hub = c.hubC.allParsedLines.length;
       marks.leaf = c.leafC.allParsedLines.length;
-      marks.slot = c.slotC.allParsedLines.length;
     });
     await sleep(SETTLE * 2);
 
@@ -956,8 +949,7 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     a.send('AWAY *');
     await sleep(SETTLE);
     const before = await views(o, X);
-    const marks = { hub: c.hubC.allParsedLines.length, leaf: c.leafC.allParsedLines.length,
-      slot: c.slotC.allParsedLines.length };
+    const marks = { hub: c.hubC.allParsedLines.length, leaf: c.leafC.allParsedLines.length };
 
     await acrossASplit(o.hubOp, LEAF_NAME, async () => { await sleep(1000); });
     await sleep(SETTLE * 2);
@@ -967,13 +959,11 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       after: await views(o, X),
       hubAway: awaysSince(c.hubC, marks.hub, X),
       leafAway: awaysSince(c.leafC, marks.leaf, X),
-      slotAway: awaysSince(c.slotC, marks.slot, X),
     }, 'the relink restates a decision nobody needs told').toEqual({
       before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       hubAway: [],
       leafAway: [],
-      slotAway: [],
     });
   }, 240_000);
 
@@ -1006,6 +996,111 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
       leafPresence: 'away',
+    });
+  }, 240_000);
+  it('B-8: a held session showing "gone"; the device revives saying AWAY (present) before registration: present everywhere', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const X = uniqueNick('rp');
+    const p = (await createSaslBouncerClient(account, password,
+      { ...HUB, nick: X, extraCaps: ['draft/pre-away', 'message-tags'] })).client;
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    p.send(`JOIN ${chan}`);
+    await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const mP = p.allParsedLines.length;
+    p.send('AWAY :gone');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(SETTLE);
+    disconnectAbruptly(p);
+    await sleep(SETTLE);
+    const held = await views(o, X);
+
+    const r = await preAwayDevice(account, password, HUB, '');
+    bouncers.push(r);
+    const nick = r.allParsedLines.find(m => m.command === '001')?.params[0] ?? '';
+    await sleep(SETTLE);
+
+    expect({
+      revivedAs: nick.toLowerCase(),
+      held,
+      after: await views(o, X),
+      hubPresence: await presence(o.hubObs, X),
+      leafPresence: await presence(o.leafObs, X),
+    }, 'the reviving socket\'s declared present is an explicit action').toEqual({
+      revivedAs: X.toLowerCase(),
+      held: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: null, leaf: null, slot: null },
+      hubPresence: 'present',
+      leafPresence: 'present',
+    });
+  }, 150_000);
+
+  it('B-5b: the holder\'s side had the newer event during the split; after the relink the far side never shows the old one first', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(SETTLE);
+    const marks = { hub: 0, leaf: 0 };
+    let during = { hub: null as string | null, slot: null as string | null };
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      a.send('AWAY :gone');
+      await sleep(1000);
+      p.send('AWAY :brb');
+      await sleep(SETTLE);
+      during = { hub: await whoisAway(o.hubObs, X), slot: await whoisAway(o.slot, X) };
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      during,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+    }, 'the newest event ("brb") wins; no side is shown the pre-merge decision').toEqual({
+      during: { hub: 'brb', slot: 'brb' },
+      after: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      hubAway: [],
+      leafAway: ['brb'],
+    });
+  }, 240_000);
+
+  it('B-5b (present): a present device on the losing side; after the relink nobody sees an away and back', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(SETTLE);
+    const marks = { hub: 0, leaf: 0 };
+    let during = { hub: null as string | null, slot: null as string | null };
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      a.send('AWAY :gone');
+      await sleep(SETTLE);
+      during = { hub: await whoisAway(o.hubObs, X), slot: await whoisAway(o.slot, X) };
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      during,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+    }, 'P, looking, keeps the session present; only the leaf, which showed "gone", is told back').toEqual({
+      during: { hub: null, slot: null },
+      after: { hub: null, leaf: null, slot: null },
+      hubAway: [],
+      leafAway: [''],
     });
   }, 240_000);
 });
