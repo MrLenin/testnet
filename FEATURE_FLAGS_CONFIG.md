@@ -222,6 +222,7 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 | `FEAT_CHATHISTORY_STORE_REGISTERED` | TRUE | Store history for registered channels even on non-storage servers |
 | `FEAT_CHATHISTORY_STRICT_TIMESTAMPS` | FALSE | Reject messages with timestamps older than retention period |
 | `FEAT_CHATHISTORY_TRIM_SLICE_MS` | 15 | Main-loop ms one retention/eviction slice may take (clamped 1..1000); resets the `max slice` STATS figure when changed |
+| `FEAT_CHATHISTORY_PRESENCE_SYNC_SLICE` | 2000 | Strict presence's link-time sync (every stored account window sent as PN lines to a fork peer at its END_OF_BURST): lines per slice, one slice a second, whole records (values below 1 count as 1). A slice also stops while the link's sendq is over half its limit; no line ceiling (the pre-W5 one-pass walk stopped at 20 000 lines and never synced the accounts sorting after the cut). A relink restarts the sync; `burst-synced N interval(s) to S in M slice(s)` in the SYSTEM log at the end |
 | `FEAT_HISTORY_MAP_SIZE_MB` | 1024 | The store's logical size cap in MB (0 = no cap); a REAL cap enforced by the trim engine (see "Storage Watermarks" below) |
 | `FEAT_CHATHISTORY_HIGH_WATERMARK` | 85 | % of the cap (`HISTORY_MAP_SIZE_MB`) that starts eviction |
 | `FEAT_CHATHISTORY_LOW_WATERMARK` | 75 | % of the cap eviction drains to |
