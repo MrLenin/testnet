@@ -311,7 +311,8 @@ describe('bouncer: a session\'s realname crosses whole, and a device\'s own SETN
     const mO = obs.allParsedLines.length;
     a.send(`SETNAME :${name}`);
     const aEcho = await toldSetname(a, mA, name, 5000);
-    const pTold = await toldSetname(p, mP, name, 3000);
+    // P is told exactly once (asserted below); this only waits for it.
+    await toldSetname(p, mP, name, 3000);
     const obsTold = await toldSetname(obs, mO, name, 3000);
     await sleep(1500);
 
@@ -322,7 +323,7 @@ describe('bouncer: a session\'s realname crosses whole, and a device\'s own SETN
     expect({
       aEcho,
       aSetnames: setnamesSince(a, mA),
-      pTold,
+      pSetnames: setnamesSince(p, mP),
       obsTold,
       hubWhois,
       hubAliasRow: hubRow,
@@ -330,7 +331,7 @@ describe('bouncer: a session\'s realname crosses whole, and a device\'s own SETN
     }, "A's SETNAME is the session's on the hub, and each connection is told once").toEqual({
       aEcho: true,
       aSetnames: [name],
-      pTold: true,
+      pSetnames: [name],
       obsTold: true,
       hubWhois: { real: name, server: HUB_NAME },
       hubAliasRow: name,
