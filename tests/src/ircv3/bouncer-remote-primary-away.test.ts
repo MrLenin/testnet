@@ -73,9 +73,13 @@ const RUN_SPLIT = process.env.RUN_RESTART_TESTS === '1';
  *
  * Fix round 2: the newest explicit AWAY wins (B-1, B-2: a re-sent text
  * shows again; B-3: re-sending what is shown sends nothing), and after a
- * split and relink the holder restates its decision at the link's end of
- * burst, so the two sides converge with the newest event's text (B-4..B-7,
- * behind RUN_RESTART_TESTS=1, run alone).
+ * split and relink the holder restates its decision to the link (fix round
+ * 4: at the PONG of a PING it sends once both bursts are through, behind
+ * every merge line the far side made reading its burst; fix round 5: the
+ * merge lines' decisions wait for that PONG and are decided once there), so
+ * the two sides converge with the newest event's text and nobody sees an
+ * away and back (B-4..B-7, B-5b, B-5c, B-9, behind RUN_RESTART_TESTS=1, run
+ * alone).
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
  * the hub; the prod graph has two fork servers, so hub2 must not be linked.
@@ -1101,6 +1105,89 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       after: { hub: null, leaf: null, slot: null },
       hubAway: [],
       leafAway: [''],
+    });
+  }, 240_000);
+
+  it('B-5c: a present extra device on the losing side; after the relink the hub, which showed present all along, sees no away and back', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    // D: a second device on the hub, present (it never says AWAY).
+    const d = (await createSaslBouncerClient(account, password,
+      { ...HUB, nick: uniqueNick('rpe'), extraCaps: ['draft/pre-away', 'message-tags'] })).client;
+    bouncers.push(d);
+    expect(await liveCount(p, 3), 'D attached on the hub (live=3)').toBe(3);
+    await sleep(SETTLE);
+    const marks = { hub: 0, leaf: 0 };
+    let during = { hub: null as string | null, slot: null as string | null };
+
+    // The leaf wins D.2 on the bed: the hub's P and D are its merge lines.
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      a.send('AWAY :gone');
+      await sleep(1000);
+      p.send('AWAY :brb');
+      await sleep(SETTLE);
+      during = { hub: await whoisAway(o.hubObs, X), slot: await whoisAway(o.slot, X) };
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      during,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+    }, 'D, looking, keeps the session present: the hub is told nothing, the leaf ("gone") is told back once').toEqual({
+      during: { hub: null, slot: null },
+      after: { hub: null, leaf: null, slot: null },
+      hubAway: [],
+      leafAway: [''],
+    });
+  }, 240_000);
+
+  it('B-9: the hub keeps (a live primary beats a held ghost): P "gone" on the hub, A held on the leaf through the split; after the relink the leaf shows "gone"', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    const mP = p.allParsedLines.length;
+    p.send('AWAY :gone');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(SETTLE);
+    // A is looking: present.
+    const before = await views(o, X);
+    let during: string | null = 'unread';
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      // The leaf took the session over with A; A drops, so the leaf holds
+      // its ghost through the relink.
+      disconnectAbruptly(a);
+      bouncers.splice(bouncers.indexOf(a), 1);
+      await sleep(SETTLE);
+      during = await whoisAway(o.hubObs, X);
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      before,
+      during,
+      face: await whoisServer(o.hubOp, X),
+      after: await views(o, X),
+      hubPresence: await presence(o.hubObs, X),
+      leafPresence: await presence(o.leafObs, X),
+    }, 'the hub\'s live P beat the leaf\'s held ghost; its "gone" is restated to the leaf').toEqual({
+      before: { hub: null, leaf: null, slot: null },
+      during: 'gone',
+      face: HUB_NAME,
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      hubPresence: 'away',
+      leafPresence: 'away',
     });
   }, 240_000);
 });
