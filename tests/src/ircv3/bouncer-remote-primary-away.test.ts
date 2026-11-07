@@ -21,6 +21,7 @@ import {
   linkPresent,
   restoreLinks,
   SLOT_NAME,
+  SLOT,
   type CheckBouncerState,
   type IRCMessage,
 } from '../helpers/index.js';
@@ -60,8 +61,11 @@ const SETTLE = 2000;
  * metadata key `presence` on both fork servers.
  *
  * Not here: the automatic recompute after a promote (defect d) -- the user
- * ruled it out (no presence change the user did not ask for); the last
- * case pins that a promote leaves the session's presence as it was.
+ * ruled it out (no presence change the user did not ask for); 16-d and
+ * 16-8 pin that a promote leaves the session's presence as it was, and
+ * 16-e that the new face shows what the old one showed (fix round 1, I-1):
+ * an away session stays away through a promote, on every server, with no
+ * AWAY line anywhere.
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
  * the hub; the prod graph has two fork servers, so hub2 must not be linked.
@@ -264,6 +268,7 @@ describe('bouncer: the server holding the primary decides the session\'s away st
    * pre-registration `AWAY <aPreAway>` when given. */
   async function session(account: string, password: string, hubOp: RawSocketClient, chan: string,
     pOn: 'hub' | 'leaf', aOn: 'hub' | 'leaf', aPreAway: string | null = null,
+    pAway: string | null = null, beforeA: (() => void) | null = null,
   ): Promise<{ p: RawSocketClient; a: RawSocketClient; X: string }> {
     const at = (w: 'hub' | 'leaf') => (w === 'leaf' ? leafAddress() : HUB);
     const X = uniqueNick('rp');
@@ -275,6 +280,13 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     expect(await bouncerEnableHold(p), 'hold on').toBe(true);
     p.send(`JOIN ${chan}`);
     await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    if (pAway !== null) {
+      const mP = p.allParsedLines.length;
+      p.send(`AWAY :${pAway}`);
+      expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+      await sleep(SETTLE);
+    }
+    if (beforeA) beforeA();
     let a: RawSocketClient;
     if (aPreAway !== null) {
       a = await preAwayDevice(account, password, at(aOn), aPreAway);
@@ -533,8 +545,10 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     }
     expect(at, 'A took over on the leaf').toBe(LEAF_NAME);
     await sleep(1000);
-    // No recompute after a promote (user, 2026-11-07): not asserted here.
+    // No recompute after a promote (user, 2026-11-07): the session was
+    // present (P was looking), and the new face shows what P showed.
     const afterPromote = await views(o, X);
+    expect(afterPromote, 'the promote changes nothing anyone sees').toEqual({ hub: null, leaf: null, slot: null });
 
     const n = await preAwayDevice(account, password, HUB, '*');
     bouncers.push(n);
@@ -545,7 +559,7 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       after: await views(o, X),
       hubPresence: await presence(o.hubObs, X),
       leafPresence: await presence(o.leafObs, X),
-    }, `A's own "brb" is the session's once N, not looking, attaches (after the promote: ${JSON.stringify(afterPromote)})`).toEqual({
+    }, 'A\'s own "brb" is the session\'s once N, not looking, attaches').toEqual({
       after: { hub: 'brb', leaf: 'brb', slot: 'brb' },
       hubPresence: 'away',
       leafPresence: 'away',
@@ -583,4 +597,175 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       hubPresence: 'present',
     });
   }, 120_000);
+  /** Clients in `chan` with away-notify on the hub, the leaf and the slot,
+   * to count the AWAY lines each server sends its own users. */
+  async function chanObservers(chan: string): Promise<{ hubC: RawSocketClient; leafC: RawSocketClient; slotC: RawSocketClient }> {
+    const hubC = await observer(HUB, ['away-notify'], chan);
+    clients.push(hubC);
+    const leafC = await observer(leafAddress(), ['away-notify'], chan);
+    clients.push(leafC);
+    const slotC = await observer({ host: SLOT.host, port: SLOT.port }, ['away-notify'], chan);
+    clients.push(slotC);
+    return { hubC, leafC, slotC };
+  }
+
+  it('16-e: an away session stays away through a cross-server promote: the new face shows "gone" everywhere, and nobody is sent an AWAY', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const marks = { hub: 0, leaf: 0, slot: 0 };
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf', '*', 'gone', () => {
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+      marks.slot = c.slotC.allParsedLines.length;
+    });
+    await sleep(SETTLE);
+    const beforePromote = await views(o, X);
+
+    // P leaves; A, the leaf's device (AWAY *), takes over the session's face.
+    p.send('QUIT :rp 16-e');
+    p.close();
+    bouncers.splice(bouncers.indexOf(p), 1);
+    let at: string | null = null;
+    for (let i = 0; i < 20 && at !== LEAF_NAME; i++) {
+      at = await whoisServer(o.hubOp, X);
+      if (at !== LEAF_NAME) await sleep(300);
+    }
+    expect(at, 'A took over on the leaf').toBe(LEAF_NAME);
+    expect(await liveCount(a, 1), 'A is the session (live=1)').toBe(1);
+    await sleep(SETTLE);
+
+    expect({
+      beforePromote,
+      after: await views(o, X),
+      hubPresence: await presence(o.hubObs, X),
+      leafPresence: await presence(o.leafObs, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+      slotAway: awaysSince(c.slotC, marks.slot, X),
+    }, 'the promote changes nothing anyone sees').toEqual({
+      beforePromote: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      hubPresence: 'away',
+      leafPresence: 'away',
+      hubAway: [],
+      leafAway: [],
+      slotAway: [],
+    });
+  }, 150_000);
+
+  it('16-e (one server): an away session stays away through a local promote, seen from the hub and the slot', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const marks = { hub: 0, leaf: 0, slot: 0 };
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'hub', '*', 'gone', () => {
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+      marks.slot = c.slotC.allParsedLines.length;
+    });
+    await sleep(SETTLE);
+    const beforePromote = await views(o, X);
+
+    p.send('QUIT :rp 16-e1');
+    p.close();
+    bouncers.splice(bouncers.indexOf(p), 1);
+    expect(await liveCount(a, 1), 'A took over (live=1)').toBe(1);
+    await sleep(SETTLE);
+
+    expect({
+      beforePromote,
+      after: await views(o, X),
+      hubPresence: await presence(o.hubObs, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+      slotAway: awaysSince(c.slotC, marks.slot, X),
+    }, 'the promote changes nothing anyone sees').toEqual({
+      beforePromote: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      hubPresence: 'away',
+      hubAway: [],
+      leafAway: [],
+      slotAway: [],
+    });
+  }, 150_000);
+
+  it('16-iii: a present device attaching on the leaf makes an away session present; when it leaves the text is back', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const X = uniqueNick('rp');
+    const p = (await createSaslBouncerClient(account, password,
+      { ...HUB, nick: X, extraCaps: ['draft/pre-away', 'message-tags'] })).client;
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    p.send(`JOIN ${chan}`);
+    await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const mP = p.allParsedLines.length;
+    p.send('AWAY :gone');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(SETTLE);
+    const alone = await views(o, X);
+
+    const mL = o.leafObs.allParsedLines.length;
+    const d = (await createSaslBouncerClient(account, password,
+      { ...leafAddress(), nick: uniqueNick('rpa'), extraCaps: ['draft/pre-away'] })).client;
+    bouncers.push(d);
+    expect(await liveCount(p, 2), 'D attached on the leaf (live=2)').toBe(2);
+    await sleep(SETTLE);
+    const withD = await views(o, X);
+
+    d.send('QUIT :rp 16-iii');
+    d.close();
+    bouncers.splice(bouncers.indexOf(d), 1);
+    expect(await liveCount(p, 1), 'D left (live=1)').toBe(1);
+    await sleep(SETTLE);
+
+    expect({
+      alone,
+      withD,
+      afterD: await views(o, X),
+      leafObsAway: awaysSince(o.leafObs, mL, X),
+      hubPresence: await presence(o.hubObs, X),
+      leafPresence: await presence(o.leafObs, X),
+    }, 'present while D looks, "gone" again once it leaves').toEqual({
+      alone: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      withD: { hub: null, leaf: null, slot: null },
+      afterD: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      leafObsAway: ['', 'gone'],
+      hubPresence: 'away',
+      leafPresence: 'away',
+    });
+  }, 150_000);
+
+  it('16-iv: a device changes its text while away (P AWAY *): every server shows the new text, the leaf observer sees each once', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    const mP = p.allParsedLines.length;
+    p.send('AWAY *');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(1000);
+
+    const mL = o.leafObs.allParsedLines.length;
+    a.send('AWAY :brb');
+    await sleep(SETTLE);
+    const brb = await views(o, X);
+    a.send('AWAY :lunch');
+    await sleep(SETTLE);
+
+    expect({
+      brb,
+      lunch: await views(o, X),
+      leafObsAway: awaysSince(o.leafObs, mL, X),
+    }, 'A\'s new text replaces its old one everywhere, once').toEqual({
+      brb: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      lunch: { hub: 'lunch', leaf: 'lunch', slot: 'lunch' },
+      leafObsAway: ['brb', 'lunch'],
+    });
+  }, 150_000);
 });
