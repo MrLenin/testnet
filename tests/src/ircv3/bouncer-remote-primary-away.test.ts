@@ -18,6 +18,7 @@ import {
   LEAF_NAME,
   HUB_NAME,
   ircOper,
+  acrossASplit,
   linkPresent,
   restoreLinks,
   SLOT_NAME,
@@ -33,6 +34,8 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
 const HUB2_NAME = 'hub2.fractalrealities.net';
 /** The settle after a change, for the hub, the leaf and the slot behind the hub. */
 const SETTLE = 2000;
+/** The split-and-relink cases (B-4..B-7) run only with RUN_RESTART_TESTS=1, alone. */
+const RUN_SPLIT = process.env.RUN_RESTART_TESTS === '1';
 
 /**
  * The server holding a session's primary decides the session's away state
@@ -66,6 +69,12 @@ const SETTLE = 2000;
  * 16-e that the new face shows what the old one showed (fix round 1, I-1):
  * an away session stays away through a promote, on every server, with no
  * AWAY line anywhere.
+ *
+ * Fix round 2: the newest explicit AWAY wins (B-1, B-2: a re-sent text
+ * shows again; B-3: re-sending what is shown sends nothing), and after a
+ * split and relink the holder restates its decision at the link's end of
+ * burst, so the two sides converge with the newest event's text (B-4..B-7,
+ * behind RUN_RESTART_TESTS=1, run alone).
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
  * the hub; the prod graph has two fork servers, so hub2 must not be linked.
@@ -598,7 +607,10 @@ describe('bouncer: the server holding the primary decides the session\'s away st
     });
   }, 120_000);
   /** Clients in `chan` with away-notify on the hub, the leaf and the slot,
-   * to count the AWAY lines each server sends its own users. */
+   * to count the AWAY lines each server sends its own users.  A stock
+   * server (the slot) tells its users of a local user's AWAY only, never a
+   * remote one's (stock ms_away has no away-notify), so the slot's count is
+   * always empty: the slot's state is checked by WHOIS. */
   async function chanObservers(chan: string): Promise<{ hubC: RawSocketClient; leafC: RawSocketClient; slotC: RawSocketClient }> {
     const hubC = await observer(HUB, ['away-notify'], chan);
     clients.push(hubC);
@@ -768,4 +780,232 @@ describe('bouncer: the server holding the primary decides the session\'s away st
       leafObsAway: ['brb', 'lunch'],
     });
   }, 150_000);
+  it('B-1: a re-sent AWAY is a new event: P "gone", A "brb" (shows "brb"), P "gone" again shows "gone" everywhere', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    const mL = o.leafObs.allParsedLines.length;
+    p.send('AWAY :gone');
+    await sleep(1000);
+    a.send('AWAY :brb');
+    await sleep(SETTLE);
+    const brb = await views(o, X);
+    p.send('AWAY :gone');
+    await sleep(SETTLE);
+
+    expect({
+      brb,
+      gone: await views(o, X),
+      leafObsAway: awaysSince(o.leafObs, mL, X),
+    }, 'the newest explicit AWAY shows').toEqual({
+      brb: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      gone: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      leafObsAway: ['brb', 'gone'],
+    });
+  }, 150_000);
+
+  it('B-2: the mirror: A "brb", P "gone" (shows "gone"), A "brb" again shows "brb" everywhere', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    const mL = o.leafObs.allParsedLines.length;
+    a.send('AWAY :brb');
+    await sleep(1000);
+    p.send('AWAY :gone');
+    await sleep(SETTLE);
+    const gone = await views(o, X);
+    a.send('AWAY :brb');
+    await sleep(SETTLE);
+
+    expect({
+      gone,
+      brb: await views(o, X),
+      leafObsAway: awaysSince(o.leafObs, mL, X),
+    }, 'the newest explicit AWAY shows').toEqual({
+      gone: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      brb: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      leafObsAway: ['gone', 'brb'],
+    });
+  }, 150_000);
+
+  it('B-3: re-sending the text already shown sends no AWAY line anywhere', async (ctx) => {
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    p.send('AWAY :gone');
+    await sleep(1000);
+    a.send('AWAY *');
+    await sleep(SETTLE);
+    const before = await views(o, X);
+
+    const marks = { hub: c.hubC.allParsedLines.length, leaf: c.leafC.allParsedLines.length,
+      slot: c.slotC.allParsedLines.length, a: a.allParsedLines.length };
+    const mP = p.allParsedLines.length;
+    p.send('AWAY :gone');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(SETTLE);
+
+    expect({
+      before,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+      slotAway: awaysSince(c.slotC, marks.slot, X),
+      aAway: awaysSince(a, marks.a, X),
+    }, 'nothing shown changed, so nothing is sent').toEqual({
+      before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      hubAway: [],
+      leafAway: [],
+      slotAway: [],
+      aAway: [],
+    });
+  }, 150_000);
+
+  /* Split and relink (RUN_RESTART_TESTS=1, run alone): the hub SQUITs the
+   * leaf; P stays on the hub, A on the leaf (where it takes over its side of
+   * the session); the leaf links again and the two copies merge. */
+
+  it('B-4: a text changed during a split shows after the relink (the newest event wins)', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    p.send('AWAY :gone');
+    await sleep(1000);
+    a.send('AWAY :brb');
+    await sleep(SETTLE);
+    const before = await views(o, X);
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      const mA = a.allParsedLines.length;
+      a.send('AWAY :lunch');
+      await gotNumeric(a, mA, '306', 5000);
+      await sleep(1000);
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      before,
+      after: await views(o, X),
+      hubPresence: await presence(o.hubObs, X),
+      leafPresence: await presence(o.leafObs, X),
+    }, 'A\'s "lunch", set during the split, is the newest event').toEqual({
+      before: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      after: { hub: 'lunch', leaf: 'lunch', slot: 'lunch' },
+      hubPresence: 'away',
+      leafPresence: 'away',
+    });
+  }, 240_000);
+
+  it('B-5: the two sides showed different states during the split; they converge after the relink, one line per side', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(SETTLE);
+    const marks = { hub: 0, leaf: 0, slot: 0 };
+    let during = { hub: null as string | null, slot: null as string | null };
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => {
+      p.send('AWAY :gone');
+      await sleep(1000);
+      a.send('AWAY :brb');
+      await sleep(SETTLE);
+      during = { hub: await whoisAway(o.hubObs, X), slot: await whoisAway(o.slot, X) };
+      marks.hub = c.hubC.allParsedLines.length;
+      marks.leaf = c.leafC.allParsedLines.length;
+      marks.slot = c.slotC.allParsedLines.length;
+    });
+    await sleep(SETTLE * 2);
+
+    expect({
+      during,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+    }, 'the newest event ("brb", on the leaf) wins on both sides, each told once at most').toEqual({
+      during: { hub: 'gone', slot: 'gone' },
+      after: { hub: 'brb', leaf: 'brb', slot: 'brb' },
+      hubAway: ['brb'],
+      leafAway: [],
+    });
+  }, 240_000);
+
+  it('B-6: nothing changed during the split: after the relink the text is the same and nobody is sent an AWAY', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const c = await chanObservers(chan);
+    const { p, a, X } = await session(account, password, o.hubOp, chan, 'hub', 'leaf');
+    await sleep(1000);
+    p.send('AWAY :gone');
+    await sleep(1000);
+    a.send('AWAY *');
+    await sleep(SETTLE);
+    const before = await views(o, X);
+    const marks = { hub: c.hubC.allParsedLines.length, leaf: c.leafC.allParsedLines.length,
+      slot: c.slotC.allParsedLines.length };
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => { await sleep(1000); });
+    await sleep(SETTLE * 2);
+
+    expect({
+      before,
+      after: await views(o, X),
+      hubAway: awaysSince(c.hubC, marks.hub, X),
+      leafAway: awaysSince(c.leafC, marks.leaf, X),
+      slotAway: awaysSince(c.slotC, marks.slot, X),
+    }, 'the relink restates a decision nobody needs told').toEqual({
+      before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      hubAway: [],
+      leafAway: [],
+      slotAway: [],
+    });
+  }, 240_000);
+
+  it('B-7: an away session stays away for the leaf\'s users after the leaf relinks (the holder restates it)', async (ctx) => {
+    if (!RUN_SPLIT) { ctx.skip(); return; }
+    const { account, password } = await twoServers(ctx);
+    const chan = uniqueChannel();
+    const o = await observers(chan);
+    const X = uniqueNick('rp');
+    const p = (await createSaslBouncerClient(account, password,
+      { ...HUB, nick: X, extraCaps: ['draft/pre-away', 'message-tags'] })).client;
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'hold on').toBe(true);
+    p.send(`JOIN ${chan}`);
+    await p.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const mP = p.allParsedLines.length;
+    p.send('AWAY :gone');
+    expect(await gotNumeric(p, mP, '306', 5000), 'P told 306').toBe(true);
+    await sleep(SETTLE);
+    const before = await views(o, X);
+
+    await acrossASplit(o.hubOp, LEAF_NAME, async () => { await sleep(1000); });
+    await sleep(SETTLE * 2);
+
+    expect({
+      before,
+      after: await views(o, X),
+      leafPresence: await presence(o.leafObs, X),
+    }, 'the leaf learned P from the burst (no away in it) and then from the restatement').toEqual({
+      before: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      after: { hub: 'gone', leaf: 'gone', slot: 'gone' },
+      leafPresence: 'away',
+    });
+  }, 240_000);
 });
