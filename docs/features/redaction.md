@@ -72,11 +72,12 @@ server's store does not hold it (or it has no store), it asks the storage server
 - A storage server returns the row with its context children. A REDACT among them means the
   message is already redacted, and the request is an idempotent repeat: the requester gets its
   echo and nothing else happens. A REDACT row in this server's own store counts the same way.
-- Otherwise the server shows the REDACT to its own members and relays it to the network. It
-  stores no REDACT row itself, because it does not hold the message the row would annotate.
-  Each storage server stores the row when the relayed REDACT reaches it: beside the message,
-  or as a tombstone where it does not hold the message (see "Applying a redaction from
-  elsewhere" below).
+- Otherwise the server shows the REDACT to its own members and relays it to the network. Each
+  storage server stores the row when the relayed REDACT reaches it: beside the message, or as
+  a tombstone where it does not hold the message (see "Applying a redaction from elsewhere"
+  below). The requesting server never receives its own relay, so it stores its row itself,
+  under the same msgid and time. That row is a tombstone, since this was a local miss, and is
+  never stored in a `+P` channel.
 - If no storage server returns the row, the answer is `UNKNOWN_MSGID`. This is also the answer
   when a storage server did not reply in time (or split, or could not read its store): the
   redaction spec has no "unavailable" code. The server logs that the lookup was cut, and a retry
