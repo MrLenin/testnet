@@ -34,8 +34,8 @@ ABAAB RD #channel AB123-456 :Removing spam
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `FEAT_CAP_draft_message_redaction` | TRUE | Enable `draft/message-redaction` capability |
-| `REDACT_WINDOW` | 300 | Seconds a non-owner (a chanop, or an unauthenticated sender by mask) may redact a message; 0 = no window |
+| `FEAT_CAP_draft_message_redaction` | FALSE | Enable `draft/message-redaction` capability (the testnet confs set it TRUE) |
+| `REDACT_WINDOW` | 300 | Seconds a channel operator may redact another user's message (rule 5); 0 = no window. The owner and the unauthenticated sender-mask match have no window |
 | `REDACT_OPER_WINDOW` | 0 | Seconds an IRC operator may redact any message; 0 = no window |
 | `REDACT_CHANOP_OTHERS` | TRUE | Channel operators may redact other users' messages |
 
@@ -51,7 +51,7 @@ storage peer returned it (`redact_authorize`, `ircd/redact_index.c`, gated by CM
 3. **The authenticated owner** (the row's account equals the requester's, case-insensitively)
    may always redact it, with no window.
 4. **An unauthenticated sender** may redact a row it sent unauthenticated while its
-   `nick!user@host` still equals the row's sender. This never applies to a row whose stored
+   `nick!user@host` still equals the row's sender, with no window. This never applies to a row whose stored
    header was repaired on read (its empty account proves nothing), nor to a row a storage peer
    returned (its sender came over the wire).
 5. **Everyone else**: outside `REDACT_WINDOW`, `REDACT_WINDOW_EXPIRED <target> <msgid>
@@ -97,10 +97,15 @@ reads only the first row a newer storage server returns, which is the message.
   after the message. Context rows do not count towards the requested limit.
 - Clients receive a `REDACT` notification for messages already delivered. It carries the
   REDACT event's own `msgid` and `@time`, the same pair its stored row replays with (one event,
-  one msgid, one time). Before W5 Task 4 the live `REDACT` carried no tags at all.
+  one msgid, one time). Before W5 Task 4 the live `REDACT` carried no tags at all. Only the
+  requester's own echo carries the REDACT command's `label`. Another member's line never joins
+  a batch that member has open, such as a paused `LIST`'s.
 - A repeat `REDACT` of an already-redacted msgid is an idempotent success: the requester gets
   the `REDACT` echo (with `echo-message`), nothing is stored again, and nothing is repeated to
-  the channel or the network. The spec defines `UNKNOWN_MSGID` as "does not exist or is too
+  the channel or the network. The echo carries the first REDACT event's `msgid` and `@time`
+  (the stored REDACT row's, or the one a storage server returned with the message). The one
+  exception is a federated lookup that found no REDACT child, where only the requester's own
+  store knows the message was redacted: that echo carries no `msgid`. The spec defines `UNKNOWN_MSGID` as "does not exist or is too
   old" and is silent on repeats; the placeholder still exists, so a FAIL would be wrong.
 - A repeat arriving over the network (two servers or two users redacting the same message) is
   shown to local members and relayed, but stores no second context row.
