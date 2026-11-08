@@ -176,7 +176,7 @@ arrives new in it. Scrollback wholly before a server's last restart always
 federates. The trim narrows the windows too: nothing at or below the
 store's own floor (retention, and the coverage floor eviction leaves) counts
 as received, and an over-share owner's eviction in a channel clips its windows
-up to the newest row it deleted there.
+up to the newest row it deleted there -- the one still open included.
 
 A bouncer device is relayed a channel only through BX-aware servers (legacy
 servers never learn aliases), so a server whose only member there is a device,
@@ -203,7 +203,9 @@ A page that fans out for its context only (its own span passed) keeps its
 local rows as the page: they are complete for that span, so a peer's page --
 wider where the peer lacks some of them -- never moves or trims it. From the
 peers it takes only context for those rows: the children they declare, and any
-row of theirs that is a reaction or REDACT of one of them. A gap there never
+row of theirs that is a reaction or REDACT of one of them; a row of theirs that
+is one of the page's own lends it its client-only tags when the local copy has
+none, as a merge does. A gap there never
 makes the page partial and never withholds its end tag: its rows are complete,
 and only a reaction or REDACT can be missing (user decision 2026-11-08). Any
 other fan-out merges the peers' rows; a merged `AROUND` page is then cut on its
@@ -240,8 +242,12 @@ Netsplits are tracked separately:
    the local page is full, so the merged answer really covers the span.
 
 `STATS chathistory` reports `Federation: started N (unreceived N, short N,
-absence N, context N), slot misses N`: the pages this server fanned out since it started,
-by reason, and those that wanted to but found no request slot free.
+absence N, context N), slot misses N, window misses N`: the pages this server fanned out since it started,
+by reason; those that wanted to but found no request slot free; and the pages
+fanned out for their context only whose peers held a row inside the page's
+own span that this store lacks -- which should not happen, since that span
+was received, so each is also logged (debug): the only sign that a receive
+window claimed what this server did not receive.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:
