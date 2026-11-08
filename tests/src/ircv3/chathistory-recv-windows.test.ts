@@ -67,10 +67,15 @@ const STATS_REPLY_MS = 45_000;
 
 /**
  * `STATS chathistory <hub>`'s federation counter (trim-stats.ts style):
- *   H :  Federation: started N (unreceived N, short N, absence N), slot misses N
+ *   H :  Federation: started N (unreceived N, short N, absence N, context N), slot misses N
  * N started = the channel/PM pages this server federated since it started.
  */
 async function fedStarted(op: RawSocketClient): Promise<number> {
+  return (await fedCounts(op)).started;
+}
+
+/** The Federation line's `started` and `context` counts. */
+async function fedCounts(op: RawSocketClient): Promise<{ started: number; context: number }> {
   op.clearRawBuffer();
   op.send(`STATS chathistory ${HUB_NAME}`);
   const lines: string[] = [];
@@ -81,10 +86,10 @@ async function fedStarted(op: RawSocketClient): Promise<number> {
     lines.push(m.params[m.params.length - 1] ?? '');
   }
   const f = lines
-    .map((l) => /Federation: started (\d+) \(unreceived \d+, short \d+, absence \d+\), slot misses \d+/.exec(l))
+    .map((l) => /Federation: started (\d+) \(unreceived \d+, short \d+, absence \d+, context (\d+)\), slot misses \d+/.exec(l))
     .find((m) => m);
   if (!f) throw new Error(`no Federation line in STATS chathistory:\n${lines.join('\n')}`);
-  return Number(f[1]);
+  return { started: Number(f[1]), context: Number(f[2]) };
 }
 
 /**
@@ -306,6 +311,56 @@ describe('chathistory receive windows: a page federates over spans this server d
     const page = await history(h2, `LATEST ${chan} * 4`);
     expect(page.rows.map((r) => r.text)).toEqual([t('A2'), t('A3'), t('A4'), t('B1')]);
   }, 120_000);
+
+  it('a reaction to a page\'s row, said while the hub had no member, is fetched although the page\'s own span was received', async () => {
+    // Context (reactions, redactions) hangs on a page's rows whatever the
+    // child's own time, so a page with rows is answered locally only if
+    // everything from its oldest row to now was received (user decision
+    // 2026-11-08, option B).  Here the page's own span is inside the hub's
+    // window, but the reaction came while the hub had no member: the page
+    // fans out for its context (the STATS "context" count).  A channel
+    // TAGMSG reaches every IRCv3-aware server whatever its members, so the
+    // hub may hold the reaction already; what this case pins is the
+    // decision, and that the reaction is on the page either way.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwc');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    // H1 creates the channel on the hub (its window starts at the creation).
+    const h1 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(500);
+    const parent = await say(l, chan, t('parent'));
+    await sleep(1500);
+    const tMid = new Date().toISOString();
+    // H1 stays past tMid + the 30 s close backdate, so the hub's window
+    // still covers [creation, tMid] once it closes.
+    await sleep(33_000);
+    h1.send(`PART ${chan}`);
+    await sleep(1000);
+    // No hub member: the reaction is not relayed to the hub.
+    l.send(`@+draft/reply=${parent};+draft/react=${t('r')} TAGMSG ${chan}`);
+    await sleep(1500);
+
+    const h2 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+    const before = await fedCounts(opHub);
+    const start = h2.allLines.length;
+    const page = await history(h2, `BEFORE ${chan} timestamp=${tMid} 50`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('parent')]);
+    const after = await fedCounts(opHub);
+    expect(after.context, 'the page fanned out for its context').toBe(before.context + 1);
+    const react = h2.allLines.slice(start)
+      .find((x) => /^@[^ ]*batch=hist/.test(x) && / TAGMSG /.test(x) && x.includes(t('r')));
+    expect(react, 'the reaction reaches the hub page as context').toBeTruthy();
+    expect(react!).toMatch(/draft\/chathistory-context/);
+  }, 90_000);
 
   it('a hub member that SILENCEs the speaker does not count: the page is filled from the leaf', async () => {
     // The speaker's server skips a member who silences it (FEAT
