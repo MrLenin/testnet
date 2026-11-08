@@ -44,6 +44,7 @@ import {
   sleep,
   tagOf,
   pageView,
+  acrossLeafSplit,
   type Row,
 } from '../helpers/chathistory-bed.js';
 
@@ -234,4 +235,17 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
     expect(tagOf(again, 'msgid')).toBe(tagOf(first, 'msgid'));
     expect(tagOf(again, 'time')).toBe(tagOf(first, 'time'));
   }, 30000);
+
+  /* W5 Task 5 (R23): the requesting hub keeps case 1's REDACT as a
+   * tombstone, as every other store does when the relayed REDACT reaches
+   * it (the requester never receives its own relay).  Read from the hub's
+   * own store, the leaf split away so the page cannot federate to it.
+   * Last: the split stores netsplit rows the other cases' pages would see. */
+  it('the hub keeps the REDACT of a row it never stored as a tombstone', async () => {
+    let view: { contentVisible: boolean; redactRows: number } | undefined;
+    await acrossLeafSplit(O, async () => {
+      view = await pageView(HUB, chan, M, 'w5-remote-miss');
+    });
+    expect(view).toEqual({ contentVisible: false, redactRows: 1 });
+  }, 120000);
 });
