@@ -9,7 +9,9 @@
  * rows said meanwhile.
  *
  * Each server now records, per channel, the windows during which it had a
- * local member (it received the channel's traffic), and a channel page
+ * local member that the channel's messages are relayed to (it received the
+ * channel's traffic) -- never a deaf (+d) member nor one with a positive
+ * SILENCE mask, which the sender's server skips -- and a channel page
  * federates when the span it claims is not inside one of them -- full or
  * not.  A short page over a span it did receive is answered locally (the
  * old short-page trigger is gone for channels; PM targets keep it).
@@ -83,6 +85,22 @@ async function fedStarted(op: RawSocketClient): Promise<number> {
     .find((m) => m);
   if (!f) throw new Error(`no Federation line in STATS chathistory:\n${lines.join('\n')}`);
   return Number(f[1]);
+}
+
+/**
+ * Case 3's check, inline: `c` just created `chan` on the hub and is its only
+ * member, so the hub's window is live from the channel's creation and an
+ * empty short page is answered locally -- complete, no federation.  Run
+ * before a case changes `c`'s modes, so a case that expects federation
+ * afterwards cannot pass only because the hub's windows were not live (no
+ * storage peer's burst ended yet) or the leaf's absence was still open.
+ */
+async function liveWindowCheck(c: RawSocketClient, chan: string, opHub: RawSocketClient): Promise<void> {
+  const before = await fedStarted(opHub);
+  const page = await history(c, `LATEST ${chan} * 10`);
+  expect(page.rows, 'a fresh channel has no rows').toEqual([]);
+  expect(page.end, 'the sole creator\'s short page is complete').toBe(true);
+  expect(await fedStarted(opHub), 'answered locally: the hub\'s window is live').toBe(before);
 }
 
 /** `c`'s nick, as its 001 named it. */
@@ -277,6 +295,7 @@ describe('chathistory receive windows: a page federates over spans this server d
     const chan = uniqueChannel('rwq');
     const id = uniqueId();
     const t = (s: string) => `${s}-${id}`;
+    const opHub = track(await operOn(HUB));
     const s = track(await authed(LEAF, 'rwq', pool, undefined, CH_MSG_CAPS));
     const sNick = nickOf(s);
 
@@ -284,6 +303,7 @@ describe('chathistory receive windows: a page federates over spans this server d
     const u = track(await plain(HUB, 'rwu', CH_MSG_CAPS));
     u.send(`JOIN ${chan}`);
     await u.waitForJoin(chan);
+    await liveWindowCheck(u, chan, opHub);
     u.send(`SILENCE +${sNick}!*@*`);
     await sleep(1500);
 
@@ -309,9 +329,11 @@ describe('chathistory receive windows: a page federates over spans this server d
     const chan = uniqueChannel('rwd');
     const id = uniqueId();
     const t = (s: string) => `${s}-${id}`;
+    const opHub = track(await operOn(HUB));
     const u = track(await plain(HUB, 'rwd', CH_MSG_CAPS));
     u.send(`JOIN ${chan}`);
     await u.waitForJoin(chan);
+    await liveWindowCheck(u, chan, opHub);
     u.send(`MODE ${nickOf(u)} +d`);
     await sleep(1500);
 
