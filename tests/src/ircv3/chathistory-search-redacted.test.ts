@@ -27,6 +27,8 @@
  *     the responder filters, not just the requester's merge.
  *  3. Limit: five matches, the newest two redacted; limit=3 returns the
  *     three non-redacted ones, not the newest three rows less two.
+ *  4. A pin: a match with a reply and a reaction under it (children in the
+ *     reply index, not REDACTs) is still returned, and so is the reply.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
@@ -117,6 +119,8 @@ describe('SEARCH never returns a redacted message (hotfix 3)', () => {
     let M1: string;
     let M2: string;
     const lim: string[] = [];
+    let P: string;
+    let R: string;
 
     beforeAll(async () => {
       S = await authed(HUB, 'w5ss', pool, undefined, CAPS);
@@ -129,6 +133,12 @@ describe('SEARCH never returns a redacted message (hotfix 3)', () => {
       await redact(S, chan, M1);
       await redact(S, chan, lim[3]);
       await redact(S, chan, lim[4]);
+      /* P gets two children in the reply index, neither a REDACT: a reply
+       * R and a reaction. */
+      P = await say(S, chan, 'w5srch-pin-parent');
+      R = await say(S, chan, 'w5srch-pin-reply', `+draft/reply=${P}`);
+      S.send(`@+draft/react=w5;+draft/reply=${P} TAGMSG ${chan}`);
+      await S.waitForLine(new RegExp(`draft/react=w5.* TAGMSG ${reEscape(chan)}`), 8000);
       await sleep(1000);
     }, 60000);
 
@@ -147,6 +157,17 @@ describe('SEARCH never returns a redacted message (hotfix 3)', () => {
       const hits = await search(S, `in=${chan} text=w5srch-lim limit=3`);
       expect(hits.map((h) => h.text)).toEqual(['w5srch-lim-1', 'w5srch-lim-2', 'w5srch-lim-3']);
       expect(hits.map((h) => h.msgid)).toEqual(lim.slice(0, 3));
+    }, 30000);
+
+    /* A pin (green before and after the fix): the redaction check walks
+     * every child of a match, and a reply or a reaction is one too.  Only a
+     * REDACT child hides the match; reading the others is no error. */
+    it('a match whose children are a reply and a reaction is still returned', async () => {
+      const hits = await search(S, `in=${chan} text=w5srch-pin`);
+      expect(hits).toEqual([
+        { msgid: P, text: 'w5srch-pin-parent' },
+        { msgid: R, text: 'w5srch-pin-reply' },
+      ]);
     }, 30000);
   });
 
