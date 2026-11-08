@@ -733,13 +733,42 @@ Final:       [SERVER] CH B <reqid> <msgid> :<b64>
 
 **End** - Signal end of response:
 ```
-[SERVER] CH E <reqid> <count> [T]
+[SERVER] CH E <reqid> <count> [T|U]
 
 The optional trailing `T` on `CH E` (2026-08-28) marks the responding
 server's result as TRUNCATED at the requested limit (it probed limit+1
 internally); requesters propagate this to the end client as the absence
 of `@draft/chathistory-end` on the delivery batch.  Older parsers
 (including X3's) ignore the extra parameter.
+
+The optional trailing `U` on `CH E` (2026-11-07) marks that the
+responding server never actually answered the query -- no local store,
+an unknown subcommand, or a read error -- as distinct from a genuine
+zero-row answer, which is a bare `E <reqid> 0` with no flag.  `T` and
+`U` never appear together: a responder that did not answer has nothing
+to call truncated.  The requester treats `U` like a lost responder
+(timeout/SQUIT): the aggregate's `partial` flag is set and
+`@draft/chathistory-end` is withheld, and a redaction catch-up request
+keeps its watermark instead of advancing past the gap.  Skew class:
+RECEIVER-FIRST -- every linkable responder and requester build already
+parses only the `T` character in this slot and ignores any other
+letter, so an older requester reads a lone `U` exactly as it reads a
+bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to begin
+with.
+
+**Rule for new CH subcommands vs. new CH E flags.** A new letter in the
+*flags* slot of an existing response (`T`, now `U`) ships RECEIVER-FIRST,
+because every build already scans that slot character-by-character and
+ignores letters it does not recognize -- there is nothing to negotiate.
+A new *subcommand* letter is different: an old responder that gets a
+`CH Q` subcmd it does not recognize falls into the "unsupported
+subcommand" branch and answers `E <reqid> 0 U` (as of 2026-11-07), which
+an even-older requester build (pre-`U`) reads as a plain empty result,
+indistinguishable from "no rows" -- silently wrong rather than loudly
+degraded, and a wasted round trip to every peer that cannot serve it.
+New CH subcommands are therefore CAPABILITY-GATED: advertise support
+first (alongside the existing storage/retention advertisement, `CH A`)
+and only query peers that advertised it.
 ```
 
 #### S2S Subcmd Codes
