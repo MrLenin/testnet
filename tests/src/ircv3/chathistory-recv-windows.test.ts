@@ -1,0 +1,252 @@
+/**
+ * W5 Task 9 (D2 = B): receive windows.
+ *
+ * P10 sends a channel PRIVMSG only toward links with members behind them,
+ * so a server stores a channel's messages only while it has a member
+ * there.  Before Task 9 a CHATHISTORY page federated only when it was
+ * short (or overlapped a storage peer's absence): a FULL page whose span
+ * covered a stretch when this server had no member silently skipped the
+ * rows said meanwhile.
+ *
+ * Each server now records, per channel, the windows during which it had a
+ * local member (it received the channel's traffic), and a channel page
+ * federates when the span it claims is not inside one of them -- full or
+ * not.  A short page over a span it did receive is answered locally (the
+ * old short-page trigger is gone for channels; PM targets keep it).
+ *
+ * Every requester negotiates CH_MSG_CAPS (no draft/event-playback), so
+ * JOIN/PART rows never fill a page.  Window bounds are never asserted:
+ * a close is backdated 30 s (an in-flight relay can carry earlier times),
+ * so a hub presence shorter than that leaves no window at all, which
+ * still federates.
+ *
+ * Not built on the bed (pinned elsewhere):
+ *   - the local floor and the per-owner clip (Q1): reaching the cap needs
+ *     a drain; pinned by chathistory_recv_cmocka's test_rcv_clip*,
+ *     history_trim_cmocka's test_owner_slice_reports_touched_targets and
+ *     review of history_recv_covers;
+ *   - a remote alias membership never opens a window: it needs a session
+ *     whose alias is on a peer with no local member here; pinned by review
+ *     of channel_has_local_member (MyConnect only);
+ *   - the TS-loss reset: pinned by review (Task 3's Net Rider case runs
+ *     the path).
+ */
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+  uniqueChannel,
+  uniqueId,
+  releaseTestAccount,
+  getTestAccount,
+  bouncerDisableHold,
+  HUB_NAME,
+  RawSocketClient,
+} from '../helpers/index.js';
+import {
+  HUB,
+  LEAF,
+  CH_MSG_CAPS,
+  authed,
+  plain,
+  operOn,
+  say,
+  history,
+  sleep,
+} from '../helpers/chathistory-bed.js';
+
+/** How long one STATS reply may take (the bed hub runs under valgrind). */
+const STATS_REPLY_MS = 45_000;
+
+/**
+ * `STATS chathistory <hub>`'s federation counter (trim-stats.ts style):
+ *   H :  Federation: started N (unreceived N, short N, absence N), slot misses N
+ * N started = the channel/PM pages this server federated since it started.
+ */
+async function fedStarted(op: RawSocketClient): Promise<number> {
+  op.clearRawBuffer();
+  op.send(`STATS chathistory ${HUB_NAME}`);
+  const lines: string[] = [];
+  for (;;) {
+    const m = await op.waitForParsedLine(
+      (x) => x.command === '249' || x.command === '219', STATS_REPLY_MS);
+    if (m.command === '219') break;
+    lines.push(m.params[m.params.length - 1] ?? '');
+  }
+  const f = lines
+    .map((l) => /Federation: started (\d+) \(unreceived \d+, short \d+, absence \d+\), slot misses \d+/.exec(l))
+    .find((m) => m);
+  if (!f) throw new Error(`no Federation line in STATS chathistory:\n${lines.join('\n')}`);
+  return Number(f[1]);
+}
+
+/** The value a boolean feature has on `op`'s server (GET), 'TRUE' or 'FALSE'. */
+async function featureNow(op: RawSocketClient, name: string): Promise<string> {
+  op.clearRawBuffer();
+  op.send(`GET ${name}`);
+  const r = await op.waitForNumeric('284', 5000);
+  return /: TRUE/.test(r.raw) ? 'TRUE' : 'FALSE';
+}
+
+describe('chathistory receive windows: a page federates over spans this server did not receive', () => {
+  const clients: RawSocketClient[] = [];
+  const pool: string[] = [];
+  const track = <T extends RawSocketClient>(c: T): T => {
+    clients.push(c);
+    return c;
+  };
+
+  afterEach(() => {
+    for (const c of clients) {
+      try {
+        c.send('QUIT');
+        c.close();
+      } catch {
+        /* already gone */
+      }
+    }
+    clients.length = 0;
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+  });
+
+  it('a full hub page across a window with no hub member is filled from the leaf', async () => {
+    const chan = uniqueChannel('rw');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+
+    // L1 (leaf, authed) and H1 (hub) join; A reaches both stores.
+    const l1 = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l1.send(`JOIN ${chan}`);
+    await l1.waitForJoin(chan);
+    const h1 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    await sleep(500);
+    await say(l1, chan, t('A'));
+    await sleep(800);
+
+    // H1 leaves: the hub has no member while B1..B3 are said (not relayed to it).
+    h1.send(`PART ${chan}`);
+    await sleep(800);
+    for (const s of ['B1', 'B2', 'B3']) await say(l1, chan, t(s));
+    await sleep(800);
+
+    // H2 joins the hub; C1..C3 reach both stores.
+    const h2 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+    for (const s of ['C1', 'C2', 'C3']) await say(l1, chan, t(s));
+    await sleep(1000);
+
+    // The hub alone holds A, C1, C2, C3: a full page, whose span covers the gap.
+    const page = await history(h2, `LATEST ${chan} * 4`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('B3'), t('C1'), t('C2'), t('C3')]);
+  });
+
+  it('strict presence: an account present via the leaf sees the gap rows on the hub', async () => {
+    const chan = uniqueChannel('rws');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const opHub = track(await operOn(HUB));
+    const opLeaf = track(await operOn(LEAF));
+    const priorHub = await featureNow(opHub, 'CHATHISTORY_STRICT_PRESENCE');
+    const priorLeaf = await featureNow(opLeaf, 'CHATHISTORY_STRICT_PRESENCE');
+    opHub.send('SET CHATHISTORY_STRICT_PRESENCE TRUE');
+    opLeaf.send('SET CHATHISTORY_STRICT_PRESENCE TRUE');
+    await sleep(400);
+    try {
+      const acct = await getTestAccount();
+      if (acct.fromPool) pool.push(acct.account);
+
+      // X (leaf) is present from before A to after C3.
+      const x1 = track(await authed(LEAF, 'rwx', pool, acct, CH_MSG_CAPS));
+      x1.send(`JOIN ${chan}`);
+      await x1.waitForJoin(chan);
+      // Y holds hub reception for A ...
+      const y = track(await plain(HUB, 'rwy', CH_MSG_CAPS));
+      y.send(`JOIN ${chan}`);
+      await y.waitForJoin(chan);
+      await sleep(500);
+      await say(x1, chan, t('A'));
+      await sleep(800);
+      // ... is gone for B1..B3 ...
+      y.send(`PART ${chan}`);
+      await sleep(800);
+      for (const s of ['B1', 'B2', 'B3']) await say(x1, chan, t(s));
+      await sleep(800);
+      // ... and back for C1..C3.
+      y.send(`JOIN ${chan}`);
+      await y.waitForJoin(chan);
+      await sleep(500);
+      for (const s of ['C1', 'C2', 'C3']) await say(x1, chan, t(s));
+      await sleep(800);
+
+      // X leaves for good (no held ghost), then comes back on the HUB.
+      expect(await bouncerDisableHold(x1)).toBe(true);
+      x1.send('QUIT');
+      await sleep(1500);
+      const x2 = track(await authed(HUB, 'rwx', pool, acct, CH_MSG_CAPS));
+      x2.send(`JOIN ${chan}`);
+      await x2.waitForJoin(chan);
+      await sleep(800);
+
+      const page = await history(x2, `LATEST ${chan} * 4`);
+      expect(page.rows.map((r) => r.text)).toEqual([t('B3'), t('C1'), t('C2'), t('C3')]);
+    } finally {
+      opHub.send(`SET CHATHISTORY_STRICT_PRESENCE ${priorHub}`);
+      opLeaf.send(`SET CHATHISTORY_STRICT_PRESENCE ${priorLeaf}`);
+      await sleep(300);
+    }
+  });
+
+  it('a short page over a received span answers locally', async () => {
+    const opHub = track(await operOn(HUB));
+    const before = await fedStarted(opHub);
+
+    // H creates a fresh channel (its sole member) and speaks.
+    const chan = uniqueChannel('rwf');
+    const h = track(await authed(HUB, 'rwf', pool, undefined, CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await sleep(300);
+    await say(h, chan, 'one');
+    await say(h, chan, 'two');
+    await sleep(300);
+
+    const page = await history(h, `LATEST ${chan} * 10`);
+    expect(page.rows.map((r) => r.text)).toEqual(['one', 'two']);
+    expect(page.end).toBe(true);
+    expect(await fedStarted(opHub)).toBe(before);
+  });
+
+  it('a full page whose newest row is older than a span the hub did not receive is filled from the leaf', async () => {
+    // LATEST claims "nothing newer": its span runs to now, not to the
+    // newest row the hub holds.  The hub's window covers A1..A4 (H1 stays
+    // well past the 30 s close backdate), but not B1, said after H1 left.
+    const chan = uniqueChannel('rwn');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+
+    const l1 = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l1.send(`JOIN ${chan}`);
+    await l1.waitForJoin(chan);
+    const h1 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    await sleep(500);
+    for (const s of ['A1', 'A2', 'A3', 'A4']) await say(l1, chan, t(s));
+    await sleep(33_000);
+    h1.send(`PART ${chan}`);
+    await sleep(800);
+    await say(l1, chan, t('B1'));
+    await sleep(800);
+
+    const h2 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+    // The hub alone: A1..A4, a full page entirely inside its closed window.
+    const page = await history(h2, `LATEST ${chan} * 4`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('A2'), t('A3'), t('A4'), t('B1')]);
+  }, 90_000);
+});
