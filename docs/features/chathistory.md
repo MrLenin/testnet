@@ -136,24 +136,63 @@ CHATHISTORY LATEST #channel * 50
 
 ### Completeness: the `evilnet.github.io/chathistory-partial` batch tag
 
-Stores can only diverge through a netsplit: every storage server records every
-message it sees while linked, so two stores disagree exactly over windows in
-which one of them was not linked. A query is answered by the local store plus a
-fan-out to the storage servers currently linked, and the fan-out only happens
-when the local page is short. Two things follow, and the tag covers both:
+A store holds a channel's messages only for the time its server received
+them. P10 relays a channel `PRIVMSG`/`NOTICE`/`TAGMSG` only toward links with
+members behind them, so a server receives a channel's messages only while it
+has a local member there (JOIN/PART/MODE/TOPIC/KICK/REDACT reach every server
+and are stored whatever the membership). Stores therefore differ in two ways:
+over the windows in which a server had no member in the channel, and over
+netsplits. A query is answered by the local store plus, when the local answer
+may be incomplete, a fan-out to the storage servers currently linked.
+
+**Receive windows (W5 Task 9).** Each storage server records, per channel, the
+windows during which it had a local member there (a local user, a local
+bouncer alias, a local held ghost; never a remote alias membership). They
+open and close with membership only -- a stored row, a REDACT kept as a
+tombstone for a message this server never held included, never opens one. A
+window opens when the first local member joins (at the channel's creation when
+that member created the channel; else just after now) and closes when the last
+one leaves, 30 s back from then (a relay still in flight can carry earlier
+times), so a stay shorter than that leaves no window. Nothing opens after a
+restart until the first storage peer's burst has ended; the restart closes the
+windows the last run left open at the last time it is known to have been
+alive. A channel that loses its TS in a burst starts over (what this server
+received was the losing incarnation's), and the trim narrows them: nothing
+below the store's own floor (retention, and the coverage floor eviction
+leaves) counts as received, and an over-share owner's eviction in a channel
+clips its windows up to the newest row it deleted there.
+
+A **channel** page fans out when the span it claims is not inside one receive
+window, or overlaps an absence interval (below) -- whether the local page is
+full or short. A short page over a span this server received is answered
+locally and is complete. A **PM** page keeps the old rule: it fans out when it
+is short, or overlaps an absence interval.
+
+The span a page claims runs from where it starts to where it stopped: its
+last row when it filled up, the far bound when the walk ran out. `LATEST`
+starts at now (`[oldest row, now]` when full, `[anchor or open, now]` when
+short), `BEFORE` at its reference (`[oldest row or open, ref]`), `AFTER` at
+its reference (`[ref, newest row or now]`), `BETWEEN` at its first reference,
+and `AROUND` claims each half up to its last row when that half filled up.
+Open ends are clamped to the channel's creation and to `now` minus the widest
+retention a reachable store keeps. A full `LATEST` page therefore fans out when
+anything between its newest row and now was not received here.
+
+Netsplits are tracked separately:
 
 1. **A store that is split is not consulted and, until now, forgotten.** The
    server keeps an *absence interval* per storage server it has ever seen
-   advertise (`[SQUIT time, relink time)`, open while the server is away,
-   pruned once older than retention). A query whose span overlaps an absence
+   advertise (`[SQUIT time, relink time)`, open while the server is away --
+   and, after a gated relink, until that server's burst has ended -- pruned
+   once older than retention). A query whose span overlaps an absence
    interval of a server that is **still absent** is answered `partial`.
 2. **After a relink a full local page hides the other side's rows.** A query
    whose span overlaps a *closed* absence interval always fans out, even when
    the local page is full, so the merged answer really covers the span.
 
-The span of a query is the rows returned when the page was full (that is what
-the answer covers), else the requested window with open ends at `now` and
-`now - retention`.
+`STATS chathistory` reports `Federation: started N (unreceived N, short N,
+absence N), slot misses N`: the pages this server fanned out since it started,
+by reason, and those that wanted to but found no request slot free.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:
@@ -173,8 +212,11 @@ the rows returned.
 
 Limits: the absence table is per origin, so a server that never saw a store's
 ad cannot flag its absence (wave-3 re-flooding makes that rare after the first
-link cycle); and a window older than a store's own advertised retention is
-complete without that store by design, not partial.
+link cycle), and a store that links for the first time after this server
+started brings no absence for what its side said before; a window older than a
+store's own advertised retention is complete without that store by design, not
+partial; and traffic no storage server received (said on a server without a
+store while no store had a member there) is not recoverable.
 
 Motivation (2026-09-08): a client-side coverage map ("verified spans") needs to
 know whether an answer can be trusted durably; without this bit it has to guess

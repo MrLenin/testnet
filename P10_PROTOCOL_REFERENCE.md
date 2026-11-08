@@ -660,9 +660,9 @@ Example: `AB1703334400` (server AB, timestamp-based)
 #### Architecture
 
 Chathistory uses a **federated query** model:
-- Each server stores all channel messages in local RocksDB (messages are relayed S2S)
+- Each storage server stores the channel messages it receives in local RocksDB. P10 relays a channel message only toward links with members behind them, so a server holds a channel's messages only for the windows in which it had a local member there (its *receive windows*, recorded per channel; W5 Task 9) -- not all of them
 - Clients query their connected server via the `CHATHISTORY` client command
-- When local results are incomplete, servers query peers for additional messages
+- When the local answer may be incomplete, servers query peers for additional messages: for a channel, when the span the page claims is not inside one receive window or overlaps a storage peer's absence (a full page included); for a PM, when the page is short or overlaps an absence
 - Results are merged and deduplicated by msgid before returning to client
 - X3 participates in chathistory queries: responds to `CH Q` with `CH E <reqid> 0` (no local store), sends `CH Q` queries for HistServ functionality, and processes `CH R/Z/B/E` responses including zstd decompression and multi-chunk base64 reassembly
 
