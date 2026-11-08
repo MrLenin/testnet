@@ -175,8 +175,11 @@ restart restored is recreated at boot time and loses that burst, any other
 arrives new in it. Scrollback wholly before a server's last restart always
 federates. The trim narrows the windows too: nothing at or below the
 store's own floor (retention, and the coverage floor eviction leaves) counts
-as received, and an over-share owner's eviction in a channel clips its windows
-up to the newest row it deleted there -- the one still open included.
+as received -- and that floor never goes down: a store keeps the highest floor
+it has applied, across restarts too, so raising retention, setting it to 0 or a
+clock stepped back never makes deleted rows look received again -- and an
+over-share owner's eviction in a channel clips its windows up to the newest row
+it deleted there, the one still open included.
 
 A bouncer device is relayed a channel only through BX-aware servers (legacy
 servers never learn aliases), so a server whose only member there is a device,
@@ -245,9 +248,13 @@ Netsplits are tracked separately:
 absence N, context N), slot misses N, window misses N`: the pages this server fanned out since it started,
 by reason; those that wanted to but found no request slot free; and the pages
 fanned out for their context only whose peers held a row inside the page's
-own span that this store lacks -- which should not happen, since that span
-was received, so each is also logged (debug): the only sign that a receive
-window claimed what this server did not receive.
+own span that this store lacks. That span was received, so such a row is a
+sign -- not proof -- that a receive window claimed what this server did not
+receive, and each is also logged (debug). It is not counted when the peers'
+walks were wider than the page's own: under strict presence a responder
+filters only by account presence, so a requester with no account gets the
+peers' unfiltered rows; and a peer's presence records, replicated by
+observation, can differ from this server's.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:
