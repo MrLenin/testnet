@@ -186,7 +186,14 @@ happening.
 
 A **channel** page fans out when the span it claims is not inside one receive
 window, or overlaps an absence interval (below) -- whether the local page is
-full or short. Both are asked about the claimed span clamped to the channel's
+full or short. A page that holds rows also carries their context: reactions and
+REDACTs hang on their parents whatever their own time (and a REDACT hides its
+parent from every requester), and a child can come at any time after its
+parent. So such a page is answered locally only if everything from where its
+claim starts up to now was received (inside one window) and no absence
+overlaps that range; otherwise it fans out (`context` in the STATS line). An
+empty page has no parents, and its own span decides (user decision
+2026-11-08). Both are asked about the claimed span clamped to the channel's
 creation and to the widest retention (below), so a storage peer's absence from
 before the channel existed does not make its pages fan out. A short page over a span this server received is answered
 locally and is complete. A **PM** page keeps the old rule: it fans out when it
@@ -220,7 +227,7 @@ Netsplits are tracked separately:
    the local page is full, so the merged answer really covers the span.
 
 `STATS chathistory` reports `Federation: started N (unreceived N, short N,
-absence N), slot misses N`: the pages this server fanned out since it started,
+absence N, context N), slot misses N`: the pages this server fanned out since it started,
 by reason, and those that wanted to but found no request slot free.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
