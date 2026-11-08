@@ -31,7 +31,10 @@
  *     whose alias is on a peer with no local member here; pinned by review
  *     of channel_has_local_member (MyConnect only);
  *   - the TS-loss reset: pinned by review (Task 3's Net Rider case runs
- *     the path).
+ *     the path);
+ *   - a failed window write: the window's open start is kept in memory and
+ *     history_recv_covers never reads the record's own (a stale one cannot
+ *     come back); it needs a store failing writes; pinned by review.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import {
@@ -362,6 +365,143 @@ describe('chathistory receive windows: a page federates over spans this server d
     expect(react!).toMatch(/draft\/chathistory-context/);
   }, 90_000);
 
+  it('a page whose context range was received is answered locally, with its end tag', async () => {
+    // The context check's quiet side: a page with rows whose claim stops
+    // short of now is checked again over [claim start, now].  Here the hub's
+    // window has been open since H created the channel, so both checks pass
+    // and nothing fans out -- for a short BEFORE, a short BETWEEN and a full
+    // BETWEEN (each stops short of now, so each runs the second check).
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwk');
+    const h = track(await authed(HUB, 'rwk', pool, undefined, CH_MSG_CAPS));
+    const tStart = new Date(Date.now() - 2000).toISOString();
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await liveWindowCheck(h, chan, opHub);
+    for (const s of ['one', 'two', 'three']) await say(h, chan, s);
+    await sleep(1100);
+    const tAfter = new Date().toISOString();
+    await sleep(300);
+
+    const before = await fedStarted(opHub);
+    const short = await history(h, `BEFORE ${chan} timestamp=${tAfter} 10`);
+    expect(short.rows.map((r) => r.text)).toEqual(['one', 'two', 'three']);
+    expect(short.end, 'a short page over a received range is complete').toBe(true);
+    const between = await history(h, `BETWEEN ${chan} timestamp=${tStart} timestamp=${tAfter} 10`);
+    expect(between.rows.map((r) => r.text)).toEqual(['one', 'two', 'three']);
+    expect(between.end).toBe(true);
+    const full = await history(h, `BETWEEN ${chan} timestamp=${tStart} timestamp=${tAfter} 2`);
+    expect(full.rows.map((r) => r.text)).toEqual(['one', 'two']);
+    expect(await fedStarted(opHub), 'all three answered locally').toBe(before);
+  });
+
+  it('an empty page over a received span does not fan out for context, whatever came after it', async () => {
+    // An empty page has no parents, so only its own span decides (user
+    // decision 2026-11-08): a membership gap on the hub AFTER that span must
+    // not make it fan out.  L keeps the channel alive across the gap.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwe');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const h1 = track(await authed(HUB, 'rwe', pool, undefined, CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    await liveWindowCheck(h1, chan, opHub);
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(1100);
+    const tRef = new Date().toISOString();
+    // H1 stays past tRef + the 30 s close backdate: [creation, tRef] stays
+    // inside the hub's (closed) window.
+    await sleep(32_000);
+    h1.send(`PART ${chan}`);
+    await sleep(1000);
+    await say(l, chan, t('gap'));   // the hub has no member
+    await sleep(800);
+
+    const h2 = track(await plain(HUB, 'rwe', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+    const before = await fedStarted(opHub);
+    const page = await history(h2, `BEFORE ${chan} timestamp=${tRef} 10`);
+    expect(page.rows).toEqual([]);
+    expect(page.end).toBe(true);
+    expect(await fedStarted(opHub), 'the empty page is answered locally').toBe(before);
+  }, 90_000);
+
+  it('an AROUND page that fans out only for its context keeps its own centred rows', async () => {
+    // The hub holds P1..P3 (the leaf had no member then), R and Q1..Q3; its
+    // AROUND R 4 page is P2 P3 R Q1, whose own span the hub received.  The
+    // hub then has no member for a while, so the page fans out for its
+    // context (reactions, REDACTs hang on its rows whatever their time).
+    // The leaf's own AROUND page is R Q1 Q2 Q3.  The local rows are the page:
+    // merging the leaf's rows and keeping the newest four drifted it to
+    // R Q1 Q2 Q3, off its reference.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwo');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const h1 = track(await authed(HUB, 'rwo', pool, undefined, CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    await liveWindowCheck(h1, chan, opHub);
+    for (const s of ['P1', 'P2', 'P3']) await say(h1, chan, t(s));
+    // R in a later second than P3: AROUND counts its earlier half by second.
+    await sleep(1100);
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(500);
+    const ref = await say(h1, chan, t('R'));
+    for (const s of ['Q1', 'Q2', 'Q3']) await say(h1, chan, t(s));
+    // H1 stays past Q3 + the 30 s close backdate: the page's own span stays
+    // inside the hub's window.
+    await sleep(32_000);
+    h1.send(`PART ${chan}`);
+    await sleep(1000);
+    await say(l, chan, t('G'));   // the hub has no member
+    await sleep(800);
+
+    const h2 = track(await plain(HUB, 'rwo', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+    const before = await fedCounts(opHub);
+    const page = await history(h2, `AROUND ${chan} msgid=${ref} 4`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('P2'), t('P3'), t('R'), t('Q1')]);
+    const after = await fedCounts(opHub);
+    expect(after.context, 'the page fanned out for its context only').toBe(before.context + 1);
+    expect(after.started).toBe(before.started + 1);
+  }, 90_000);
+
+  it('an AROUND page that fans out for its own span is merged centred on its reference', async () => {
+    // The hub had no member while P1, P2 were said, so the page's own span is
+    // not received: the rows are merged.  Hub: R Q1 Q2 Q3; leaf: P1 P2 R Q1.
+    // The merged page is centred as a local AROUND page is (the newest
+    // limit/2 before R, then R and what follows), not the newest four.
+    const chan = uniqueChannel('rwm');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(500);
+    for (const s of ['P1', 'P2']) await say(l, chan, t(s));
+    await sleep(300);
+    const h = track(await authed(HUB, 'rwm', pool, undefined, CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await sleep(800);
+    const ref = await say(l, chan, t('R'));
+    for (const s of ['Q1', 'Q2', 'Q3']) await say(l, chan, t(s));
+    await sleep(1000);
+
+    const page = await history(h, `AROUND ${chan} msgid=${ref} 4`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('P1'), t('P2'), t('R'), t('Q1')]);
+  });
+
   it('a hub member that SILENCEs the speaker does not count: the page is filled from the leaf', async () => {
     // The speaker's server skips a member who silences it (FEAT
     // SILENCE_CHANMSGS; positive masks reach every server), so a hub whose
@@ -459,6 +599,98 @@ describe('chathistory receive windows: a page federates over spans this server d
     expect(page.rows.map((r) => r.text)).toEqual(['one', 'two']);
     expect(page.end).toBe(true);
     expect(await fedStarted(opHub)).toBe(before);
+  }, 180_000);
+
+  (RUN_RESTART ? it : it.skip)('while a peer is away, a page whose own span was received keeps its end tag', async () => {
+    // Only a gap in the page's OWN span makes it partial and withholds the
+    // end tag (user decision 2026-11-08 15:08).  This BEFORE page's own span
+    // ends before the split; its context range runs to now and meets the
+    // leaf's open absence, so it may lack a reaction or REDACT -- never a
+    // row -- and stays complete.  A LATEST page, whose own span reaches into
+    // the split, is still partial.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwt');
+    const h = track(await authed(HUB, 'rwt', pool, undefined, CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await liveWindowCheck(h, chan, opHub);
+    await say(h, chan, 'one');
+    await say(h, chan, 'two');
+    await sleep(1100);
+    const tRef = new Date().toISOString();
+    await sleep(1100);   // the split starts in a later second than tRef
+
+    let linked = true;
+    try {
+      await splitLeaf(opHub);
+      linked = false;
+      const page = await history(h, `BEFORE ${chan} timestamp=${tRef} 10`);
+      expect(page.rows.map((r) => r.text)).toEqual(['one', 'two']);
+      expect(page.partial, 'only context can be missing: not partial').toBe(false);
+      expect(page.end, 'its rows are complete: the end tag stays').toBe(true);
+      const latest = await history(h, `LATEST ${chan} * 10`);
+      expect(latest.rows.map((r) => r.text)).toEqual(['one', 'two']);
+      expect(latest.partial, 'a span reaching into the split is partial').toBe(true);
+      expect(latest.end).toBe(false);
+      await healLeaf(opHub);
+      linked = true;
+    } finally {
+      if (!linked) await restoreLinks([LEAF_NAME]);
+    }
+    await waitLeafAbsenceClosed(h);
+  }, 180_000);
+
+  (RUN_RESTART ? it : it.skip)('a peer\'s row that reacts to a row of a page fanned out for its context is spliced in as context', async () => {
+    // The hub's AFTER page A1 A2 A3 is its own (the leaf had no member when
+    // they were said), and its own span was received; a split after it puts
+    // an absence in its context range, so it fans out for context only.
+    // During the split L reacted to A2, so the hub never got that TAGMSG.
+    // The leaf holds no A row: its own AFTER page is B1 and the reaction, as
+    // a ROW (no parent of it is on that page, so it is not declared as
+    // context).  The hub keeps its own rows and hangs the reaction on A2.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwj');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const t0 = new Date(Date.now() - 1000).toISOString();
+    const h = track(await authed(HUB, 'rwj', pool, undefined, CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await liveWindowCheck(h, chan, opHub);
+    await say(h, chan, t('A1'));
+    const a2 = await say(h, chan, t('A2'));
+    await say(h, chan, t('A3'));
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(500);
+    await say(h, chan, t('B1'));
+    await sleep(1100);   // the split starts in a later second than A3
+
+    let linked = true;
+    try {
+      await splitLeaf(opHub);
+      linked = false;
+      l.send(`@+draft/reply=${a2};+draft/react=${t('r')} TAGMSG ${chan}`);
+      await sleep(1000);
+      await healLeaf(opHub);
+      linked = true;
+    } finally {
+      if (!linked) await restoreLinks([LEAF_NAME]);
+    }
+    await waitLeafAbsenceClosed(h);
+
+    const before = await fedCounts(opHub);
+    const start = h.allLines.length;
+    const page = await history(h, `AFTER ${chan} timestamp=${t0} 3`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('A1'), t('A2'), t('A3')]);
+    const after = await fedCounts(opHub);
+    expect(after.context, 'the page fanned out for its context only').toBe(before.context + 1);
+    const lines = h.allLines.slice(start).filter((x) => /^@[^ ]*batch=hist/.test(x));
+    const ri = lines.findIndex((x) => / TAGMSG /.test(x) && x.includes(t('r')));
+    expect(ri, 'the leaf\'s reaction is on the hub page').toBeGreaterThan(0);
+    expect(lines[ri]).toMatch(/draft\/chathistory-context/);
+    expect(lines[ri - 1], 'it follows its parent').toContain(t('A2'));
   }, 180_000);
 
   (RUN_RESTART ? it : it.skip)('a split the hub did not receive still federates after four more splits of the same peer', async () => {
