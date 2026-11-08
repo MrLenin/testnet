@@ -1031,6 +1031,19 @@ B4 CH WB #channel abc123 :cyBtdWx0aWxpbmU=
 
 **Deduplication**: STORE servers deduplicate by msgid. CH W uses the original msgid, never generates a new one.
 
+**Ordering** (W5 Task 5, 2026-11): a non-storing server sends a message's CH W/WB to the store
+**ahead of** relaying the message itself, so on that link the order is `[CH W M][M]`. The store
+holds M before it relays M toward any server whose user could redact it, so a REDACT of M
+reaches the store only after M is stored. A store skips a REDACT whose message it does not hold
+(see `docs/features/redaction.md`), so the order matters. The CH W line carries no S2S tags (its
+payload names the msgid and time) and leaves the relay's armed tags alone. Like any
+`sendcmdto_one` line, it is sent to a burst-gated store too. The lines are unchanged:
+SKEW-SAFE.
+
+**REDACT** (type `R`, the redacted msgid first in the content): stored only when the store
+holds the redacted message and no REDACT row annotates it yet, the rule every REDACT from
+elsewhere follows. An orphan or a repeat under a new REDACT msgid stores nothing.
+
 **Storage Decision**: STORE server stores if channel is registered (+r mode) OR has local users.
 
 #### Configuration
@@ -2795,6 +2808,7 @@ In a network with mixed old/new servers:
 | 2.3 | June 2026 | Audit pass against current `ircv3.2-upgrade`: rewrote BOUNCER_TRANSFER (BX) section to reflect the 9 live subcommands (C/X/P/N/U/E/M/K/V) + the Phase-5-retired R/J/F silent-drop; added CACHEINVAL (CI) section; corrected MDQ from "deprecated" to "never wired" (handler stub registered, no emitter, no X3 receiver); swept Nefarious-side LMDB references to RocksDB (chathistory + metadata storage migrated); fleshed out compression-passthrough note with the `db_cf_opts.compress=0` rationale; removed stale `feature/native-dnsbl-gitsync` branch annotation. X3-side LMDB refs preserved (X3 still uses libmdbx). |
 | 2.4 | November 2026 | Added `CH E` `U` (unanswered) flag beside `T` (W5 Task 6): a responder with no store, an unknown subcommand, or a read error now says so instead of a wire-identical "no rows"; scoped what that means per request type (paged/TARGETS withhold the end tag, SEARCH has no completeness marker, catch-up keeps its watermark); documented the CAPABILITY-GATED rule for future new CH subcommands vs. RECEIVER-FIRST flag additions. |
 | 2.5 | November 2026 | Federated REDACT (W5 Task 4): `CH Q X` now runs on a local miss too, not only on a server without a store; the X responder strips the `M` of its reference (it never did, so every X lookup answered `E 0`); an X reply carries the row's context children after it (`CH C` + rows), and a REDACT among them marks an idempotent repeat; a read error answers `E 0 U`; corrected "does not cascade" (a dest-less CH Q is forwarded to the responder's other storage links) and "deletes from local store" (the requester stores no row). |
+| 2.6 | November 2026 | CH W ordering and REDACT rule (W5 Task 5): a non-storing server sends CH W/WB ahead of the message's relay (a store holds a row before any REDACT of it can arrive); a write-forwarded REDACT is stored only beside its message, once. |
 
 ---
 
