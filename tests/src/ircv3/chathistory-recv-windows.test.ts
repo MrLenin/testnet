@@ -23,10 +23,10 @@
  * still federates.
  *
  * Not built on the bed (pinned elsewhere):
- *   - the local floor and the per-owner clip (Q1): reaching the cap needs
- *     a drain; pinned by chathistory_recv_cmocka's test_rcv_clip*,
- *     history_trim_cmocka's test_owner_slice_reports_touched_targets and
- *     review of history_recv_covers;
+ *   - the local floor: reaching it needs a drain past everyone's share;
+ *     pinned by chathistory_recv_cmocka's test_rcv_clip* and review of
+ *     history_recv_covers.  The per-owner clip (Q1) of an OPEN window has
+ *     its own file, chathistory-recv-owner-clip.test.ts (a drain, alone);
  *   - a remote alias membership never opens a window: it needs a session
  *     whose alias is on a peer with no local member here; pinned by review
  *     of channel_has_local_member (MyConnect only);
@@ -37,6 +37,7 @@
  *     come back); it needs a store failing writes; pinned by review.
  */
 import { describe, it, expect, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
   uniqueChannel,
   uniqueId,
@@ -70,7 +71,7 @@ const STATS_REPLY_MS = 45_000;
 
 /**
  * `STATS chathistory <hub>`'s federation counter (trim-stats.ts style):
- *   H :  Federation: started N (unreceived N, short N, absence N, context N), slot misses N
+ *   H :  Federation: started N (unreceived N, short N, absence N, context N), slot misses N, window misses N
  * N started = the channel/PM pages this server federated since it started.
  */
 async function fedStarted(op: RawSocketClient): Promise<number> {
@@ -638,6 +639,62 @@ describe('chathistory receive windows: a page federates over spans this server d
       if (!linked) await restoreLinks([LEAF_NAME]);
     }
     await waitLeafAbsenceClosed(h);
+  }, 180_000);
+
+  (RUN_RESTART ? it : it.skip)('a responder that never answers costs a context-only page nothing; an own-span fan-out is partial', async () => {
+    // R38: a page that fans out for its context only is as complete as its
+    // local walk -- a lost responder costs it a reaction or REDACT, never a
+    // row.  The leaf is paused past CHATHISTORY_TIMEOUT (3 s on the bed) and
+    // well short of the link's ping timeout, so the hub's CH Q to it goes
+    // unanswered: the BEFORE page (own span received, context range crossing
+    // the hub's membership gap) keeps its rows and end tag; the LATEST page
+    // (own span crossing the gap) is partial.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwz');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const h1 = track(await authed(HUB, 'rwz', pool, undefined, CH_MSG_CAPS));
+    h1.send(`JOIN ${chan}`);
+    await h1.waitForJoin(chan);
+    await liveWindowCheck(h1, chan, opHub);
+    await say(h1, chan, t('one'));
+    await say(h1, chan, t('two'));
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(1100);
+    const tRef = new Date().toISOString();
+    // H1 stays past tRef + the 30 s close backdate.
+    await sleep(32_000);
+    h1.send(`PART ${chan}`);
+    await sleep(1000);
+    await say(l, chan, t('gap'));   // the hub has no member
+    await sleep(800);
+    const h2 = track(await plain(HUB, 'rwz', CH_MSG_CAPS));
+    h2.send(`JOIN ${chan}`);
+    await h2.waitForJoin(chan);
+    await sleep(500);
+
+    const before = await fedCounts(opHub);
+    let ctx: Awaited<ReturnType<typeof history>>;
+    let own: Awaited<ReturnType<typeof history>>;
+    let paused = false;
+    try {
+      execFileSync('docker', ['pause', 'nefarious2']);
+      paused = true;
+      ctx = await history(h2, `BEFORE ${chan} timestamp=${tRef} 10`);
+      own = await history(h2, `LATEST ${chan} * 10`);
+    } finally {
+      if (paused) execFileSync('docker', ['unpause', 'nefarious2']);
+    }
+    expect(ctx.rows.map((r) => r.text)).toEqual([t('one'), t('two')]);
+    expect(ctx.partial, 'a context-only page is not partial when a responder is lost').toBe(false);
+    expect(ctx.end, 'its rows are complete: the end tag stays').toBe(true);
+    expect(own.partial, 'an own-span fan-out with a lost responder is partial').toBe(true);
+    expect(own.end).toBe(false);
+    const after = await fedCounts(opHub);
+    expect(after.context, 'the BEFORE page fanned out for its context').toBe(before.context + 1);
+    expect(after.started, 'both pages fanned out').toBe(before.started + 2);
   }, 180_000);
 
   (RUN_RESTART ? it : it.skip)('a peer\'s row that reacts to a row of a page fanned out for its context is spliced in as context', async () => {
