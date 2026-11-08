@@ -8,7 +8,7 @@ import {
   SECONDARY_SERVER,
   releaseTestAccount,
 } from '../helpers/index.js';
-import { HUB, LEAF, CH_CAPS, authed, plain } from '../helpers/chathistory-bed.js';
+import { HUB, LEAF, CH_CAPS, authed, plain, waitLink } from '../helpers/chathistory-bed.js';
 
 /**
  * Redaction catch-up on the linked bed (fork 2b98f1d, 2026-09-21; design B
@@ -24,15 +24,17 @@ import { HUB, LEAF, CH_CAPS, authed, plain } from '../helpers/chathistory-bed.js
  * each).  The leaf is SQUIT, a row is redacted on the primary, the leaf is
  * reconnected: its CH A S re-advertisement triggers the catch-up.
  *
- * W5 Task 5: applying a redaction stores no orphans and repeats nothing.
+ * W5 Task 5: applying a redaction repeats nothing, and a redaction of a
+ * message the store does not hold is kept as a tombstone, shown to no one.
  * The catch-up re-reads every redaction since the leaf's watermark (less a
  * 60 s slack), so it returns the one the leaf already applied live: that
  * one is not shown to the leaf's members again.  A second channel `o` has
  * no leaf member when the hub's authenticated H speaks there, so its row N
  * never reaches the leaf's store; the leaf's V joins afterwards.  N is
- * redacted during the split, and its catch-up row is an orphan on the leaf:
- * no REDACT row stored there and nothing shown to V.  A page on the leaf
- * still shows N redacted, through federation (the hub holds both rows).
+ * redacted during the split.  At relink its catch-up row is an orphan on
+ * the leaf: no line to V, and the REDACT row is stored as a tombstone (user
+ * decision 2026-11-08).  That is read from the leaf alone, split off again,
+ * so its page cannot federate to the hub, which holds both rows.
  */
 
 const CAPS = ['batch', 'server-time', 'message-tags', 'echo-message', 'draft/chathistory', 'draft/message-redaction'];
@@ -193,8 +195,17 @@ describe('redaction catch-up after a split (linked bed)', () => {
     expect(witness.allLines.filter(l => l.includes(` REDACT ${chan} ${rows[0].id}`)).length).toBe(1);
   });
 
-  it('a catch-up row for a message the leaf never stored reaches no client', async () => {
+  it('a catch-up row for a message the leaf never stored reaches no client, and is kept as a tombstone', async () => {
     expect(V.allLines.some(l => l.includes(` REDACT ${o} ${N}`))).toBe(false);
-    expect(await pageView(LEAF, o, N, nText)).toEqual({ contentVisible: false, redactRows: 1 });   // via federation
-  }, 30000);
+    /* the leaf's own store, read with no peer to federate to */
+    oper.send(`SQUIT ${SECONDARY_NAME} :redaction catch-up test: a local read`);
+    expect(await waitLink(oper, SECONDARY_NAME, false, 20000)).toBe(true);
+    try {
+      expect(await pageView(LEAF, o, N, nText)).toEqual({ contentVisible: false, redactRows: 1 });
+    } finally {
+      oper.send(`CONNECT ${SECONDARY_NAME}`);
+      await waitLink(oper, SECONDARY_NAME, true, 60000);
+    }
+    expect(V.allLines.some(l => l.includes(` REDACT ${o} ${N}`))).toBe(false);
+  }, 120000);
 });
