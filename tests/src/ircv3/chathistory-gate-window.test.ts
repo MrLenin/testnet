@@ -15,9 +15,9 @@
  * for the next relink.
  *
  * Now a `CH A S` that arrives before the store's own EB (or before the EB of
- * the link it is heard through) only marks the ad pending; the absence
+ * any server on the path to it) only marks the ad pending; the absence
  * closes, and the catch-up starts, at that EB (chathistory_server_eob, from
- * ms_end_of_burst).
+ * ms_end_of_burst) -- at the later of that EB and the `CH A S`.
  *
  * The window (the burst-gate recipe of burst-gate-passes.test.ts): a hold-on
  * bouncer session on the hub, then a fake leaf (`fuzz.fractalrealities.net`)
@@ -142,8 +142,8 @@ const phase = (what: string) => console.log(`[gate-window +${((Date.now() - T0) 
   }, 120_000);
 
   it('a REDACT made while the hub gates its burst toward the leaf reaches the leaf after the release', async () => {
-    const connectSent = await openWindow();
     try {
+      const connectSent = await openWindow();   // inside the try: a failed precondition still ends the fake's burst
       O.send(`REDACT ${chan} ${M} :w5-gate`);   // hub oper, member; the REDACT is dropped toward the gated leaf
       await S.waitForLine(new RegExp(` REDACT ${reEscape(chan)} ${reEscape(M)}`), 5000);   // the hub applied it
       await sleep(2000);
@@ -161,8 +161,8 @@ const phase = (what: string) => console.log(`[gate-window +${((Date.now() - T0) 
   }, 180_000);
 
   it("the leaf's pages inside the window are partial", async () => {
-    const connectSent = await openWindow();     // a second gate window, same recipe
     try {
+      const connectSent = await openWindow();   // a second gate window, same recipe
       const p = await history(W2, `LATEST ${chan2} * 10`);   // asked on the leaf, inside the window
       expect(await whoisServer(L, probe), 'the page was asked inside the window').toBeNull();
       expect(Date.now() - connectSent, 'inside the leaf link\'s gate deadline').toBeLessThan(WINDOW_BUDGET_MS);
