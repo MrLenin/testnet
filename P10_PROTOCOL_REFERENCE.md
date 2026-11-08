@@ -961,22 +961,25 @@ AX CH A - :#oldchan1 #oldchan2 #oldchan3
 **Absence and catch-up timing (2026-11-07, W5 Task 12).** A store's
 *absence* opens when its ad is cleared at the SQUIT; while it is open, a
 page whose span overlaps it fans out and is marked
-`evilnet.github.io/chathistory-partial`.  It ends at the store's
-**END_OF_BURST**, not at its `CH A S`, and the REDACT catch-up
-(`CH Q * D`) starts there too.  A store sends `CH A S` from
-`ms_end_of_burst` as soon as *our* EB reaches it, with `sendcmdto_one`,
-which no burst gate holds.  When it has gated its burst toward us (another
-of its links still bursting while it holds a bouncer session), its burst
-tail and its EB are held, and its serv_butone lines meanwhile (`RD`,
-`K`, `T`, `M` ...) are dropped.  So a `CH A S` that arrives while the
-burst carrying the store's state is still open (the store's own, or the
-burst of the direct link it is heard through) only marks the ad pending
-(`eob_pending`).  The receiver still records the ad and federates to the
-store, but it keeps the absence open and closes it, and kicks the
-catch-up, at that EB (`chathistory_server_eob`, called for every EB,
-relayed ones included).  A `CH A S` that arrives after the EB (an ungated
-relink: the store's EB comes first) closes the absence at once, as
-before.  The wire format does not change (SKEW-SAFE).
+`evilnet.github.io/chathistory-partial`.  It ends at the **later** of the
+store's **END_OF_BURST** and its `CH A S` (not at the `CH A S` alone), and
+the REDACT catch-up (`CH Q * D`) starts there too.  A store sends
+`CH A S` from `ms_end_of_burst` as soon as *our* EB reaches it, with
+`sendcmdto_one`, which no burst gate holds.  When a server has gated its
+burst toward its uplink (another of its links still bursting while it
+holds a bouncer session), its burst tail and its EB are held, and its
+serv_butone lines meanwhile (`RD`, `K`, `T`, `M` ...) are dropped, the
+lines of every store behind it included.  So a `CH A S` that arrives while
+the burst carrying the store's state is still open -- the store's own, or
+that of any server on the path to it (the junction that gated its burst
+need not be our direct link) -- only marks the ad pending (`eob_pending`).
+The receiver still records the ad and federates to the store, but keeps
+the absence open; it closes it, and kicks the catch-up, at the EB that
+ends the last open burst on that path (`chathistory_server_eob`, called
+for every EB, relayed ones included; one EB can settle several stores
+behind it).  A `CH A S` that arrives after that (an ungated relink: the
+store's EB comes first) closes the absence at once, as before.  The wire
+format does not change (SKEW-SAFE).
 
 #### S2S Write Forwarding (CH W / CH WB)
 
