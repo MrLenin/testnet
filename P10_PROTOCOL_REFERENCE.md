@@ -747,14 +747,28 @@ an unknown subcommand, or a read error -- as distinct from a genuine
 zero-row answer, which is a bare `E <reqid> 0` with no flag.  `T` and
 `U` never appear together: a responder that did not answer has nothing
 to call truncated.  The requester treats `U` like a lost responder
-(timeout/SQUIT): the aggregate's `partial` flag is set and
-`@draft/chathistory-end` is withheld, and a redaction catch-up request
-keeps its watermark instead of advancing past the gap.  Skew class:
-RECEIVER-FIRST -- every linkable responder and requester build already
-parses only the `T` character in this slot and ignores any other
-letter, so an older requester reads a lone `U` exactly as it reads a
-bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to begin
-with.
+(timeout/SQUIT) -- `req->cut`, the same field a timeout or SQUIT sets
+-- but what that means to the end client differs by request type:
+
+- **Paged types (L/B/A/R/W) and TARGETS:** the aggregate's `partial`
+  flag is set and `@draft/chathistory-end` is withheld (fix round 1,
+  2026-11-07: `TARGETS`' own completeness check had read only
+  `fed_truncated`, a safe proxy for `cut` before `U` existed since every
+  prior path that set `cut` also set `fed_truncated`; it now checks
+  `cut` directly too).
+- **SEARCH has no completeness marker at all** (`complete_search_fed`):
+  the spec defines none for a federated search, so a responder's `U`
+  only narrows what the merged result contains -- the client still
+  judges completeness the way it would against a single server (a full
+  page back means narrow the window and ask again).
+- **The redaction catch-up** (`CH Q * D`) keeps its watermark instead of
+  advancing past the gap, same as a timeout.
+
+Skew class: RECEIVER-FIRST -- every linkable responder and requester
+build already parses only the `T` character in this slot and ignores
+any other letter, so an older requester reads a lone `U` exactly as it
+reads a bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to
+begin with.
 
 **Rule for new CH subcommands vs. new CH E flags.** A new letter in the
 *flags* slot of an existing response (`T`, now `U`) ships RECEIVER-FIRST,
@@ -2746,6 +2760,7 @@ In a network with mixed old/new servers:
 | 2.1 | February 2026 | Added CH X (EXACT) subcmd for federated REDACT message lookup, documented W/T subcmds as local-only (not federated), added M-prefix reference format, added federated REDACT flow to RD section |
 | 2.2 | February 2026 | Resolved token collisions: SETNAME SE→SR (was colliding with SETTIME), BOUNCER_TRANSFER BT→BX (was colliding with BATCH) |
 | 2.3 | June 2026 | Audit pass against current `ircv3.2-upgrade`: rewrote BOUNCER_TRANSFER (BX) section to reflect the 9 live subcommands (C/X/P/N/U/E/M/K/V) + the Phase-5-retired R/J/F silent-drop; added CACHEINVAL (CI) section; corrected MDQ from "deprecated" to "never wired" (handler stub registered, no emitter, no X3 receiver); swept Nefarious-side LMDB references to RocksDB (chathistory + metadata storage migrated); fleshed out compression-passthrough note with the `db_cf_opts.compress=0` rationale; removed stale `feature/native-dnsbl-gitsync` branch annotation. X3-side LMDB refs preserved (X3 still uses libmdbx). |
+| 2.4 | November 2026 | Added `CH E` `U` (unanswered) flag beside `T` (W5 Task 6): a responder with no store, an unknown subcommand, or a read error now says so instead of a wire-identical "no rows"; scoped what that means per request type (paged/TARGETS withhold the end tag, SEARCH has no completeness marker, catch-up keeps its watermark); documented the CAPABILITY-GATED rule for future new CH subcommands vs. RECEIVER-FIRST flag additions. |
 
 ---
 
