@@ -164,7 +164,12 @@ heartbeat (a row only a build that keeps the windows writes, each minute and at
 shutdown, so a rollback in between cannot stretch them; with no heartbeat an
 open window is dropped). A channel that takes another incarnation's TS -- it
 loses its TS in a burst, arrives new in one, or a CREATE, JOIN or MODE moves
-it -- starts over, and the trim narrows the windows: nothing at or below the
+it -- starts over (as does a CREATE for a channel this server holds a window
+on: the remote creator may have spoken before our CREATE reached it). Every
+restart therefore starts every channel over at its first burst: a channel the
+restart restored is recreated at boot time and loses that burst, any other
+arrives new in it. Scrollback wholly before a server's last restart always
+federates. The trim narrows the windows too: nothing at or below the
 store's own floor (retention, and the coverage floor eviction leaves) counts
 as received, and an over-share owner's eviction in a channel clips its windows
 up to the newest row it deleted there.
