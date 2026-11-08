@@ -199,6 +199,17 @@ before the channel existed does not make its pages fan out. A short page over a 
 locally and is complete. A **PM** page keeps the old rule: it fans out when it
 is short, or overlaps an absence interval.
 
+A page that fans out for its context only (its own span passed) keeps its
+local rows as the page: they are complete for that span, so a peer's page --
+wider where the peer lacks some of them -- never moves or trims it. From the
+peers it takes only context for those rows: the children they declare, and any
+row of theirs that is a reaction or REDACT of one of them. A gap there never
+makes the page partial and never withholds its end tag: its rows are complete,
+and only a reaction or REDACT can be missing (user decision 2026-11-08). Any
+other fan-out merges the peers' rows; a merged `AROUND` page is then cut on its
+reference as a local one is (half the limit before it, the reference and what
+follows after), not to the newest rows.
+
 The span a page claims runs from where it starts to where it stopped: its
 last row when it filled up, the far bound when the walk ran out. `LATEST`
 starts at now (`[oldest row, now]` when full, `[anchor or open, now]` when
@@ -216,12 +227,14 @@ Netsplits are tracked separately:
    server keeps an *absence interval* per storage server it has ever seen
    advertise (`[SQUIT time, relink time)`, open while the server is away --
    and, after a gated relink, until that server's burst has ended). An
-   interval is forgotten only once its end is at or below this store's own
-   floor (never with unlimited retention); when a server's table is full its
-   oldest interval is merged into the next-oldest, never dropped. The receive
-   windows stay open across a split, so the absence is the only record of
-   what the other side said meanwhile. A query whose span overlaps an absence
-   interval of a server that is **still absent** is answered `partial`.
+   interval is forgotten only once the whole second it ends in is at or below
+   this store's own floor (never with unlimited retention and no eviction
+   floor); when a server's table is full its oldest interval is merged into
+   the next-oldest, never dropped. The receive windows stay open across a
+   split, so the absence is the only record of what the other side said
+   meanwhile. A query whose own span overlaps an absence interval of a server
+   that is **still absent** is answered `partial` (an overlap with only its
+   context range is not: above).
 2. **After a relink a full local page hides the other side's rows.** A query
    whose span overlaps a *closed* absence interval always fans out, even when
    the local page is full, so the merged answer really covers the span.
@@ -233,11 +246,16 @@ by reason, and those that wanted to but found no request slot free.
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:
 
-- a storage server whose absence interval overlaps the span is still absent;
+- a storage server whose absence interval overlaps the page's own span is
+  still absent;
 - a responder was still outstanding when the federation timeout fired or when
   it was SQUIT mid-query;
 - the aggregate federation cap dropped rows from the merge;
 - no federation slot was free and the page fell back to local-only.
+
+The last three apply only to a page that fanned out for its own span. A page
+that fanned out for its context only is as complete as its local walk: a lost
+responder or a missing slot costs it context, never a row.
 
 When the tag is set `draft/chathistory-end` is withheld, so a client that does
 not know the tag keeps its existing safe behaviour. When the tag is absent the
@@ -249,10 +267,13 @@ the rows returned.
 Limits: the absence table is per origin, so a server that never saw a store's
 ad cannot flag its absence (wave-3 re-flooding makes that rare after the first
 link cycle), and a store that links for the first time after this server
-started brings no absence for what its side said before; a window older than a
-store's own advertised retention is complete without that store by design, not
-partial; and traffic no storage server received (said on a server without a
-store while no store had a member there) is not recoverable.
+started brings no absence for what its side said before; a span older than a
+store's own advertised retention is complete without that store by design (it
+keeps nothing of it), but the absence check clamps to the widest retention,
+not each store's own, so a store that has been away since before such a span
+ended (longer than its own retention) still makes a page over it partial; and
+traffic no storage server received (said on a server without a store while no
+store had a member there) is not recoverable.
 
 Motivation (2026-09-08): a client-side coverage map ("verified spans") needs to
 know whether an answer can be trusted durably; without this bit it has to guess
