@@ -177,7 +177,9 @@ federates. The trim narrows the windows too: nothing at or below the
 store's own floor (retention, and the coverage floor eviction leaves) counts
 as received -- and that floor never goes down: a store keeps the highest floor
 it has applied, across restarts too, so raising retention, setting it to 0 or a
-clock stepped back never makes deleted rows look received again -- and an
+clock stepped back never makes deleted rows look received again; nor does it
+pass now (a clock stepped forward or a stored floor from the future is cut to
+now and logged) -- and an
 over-share owner's eviction in a channel clips its windows up to the newest row
 it deleted there, the one still open included.
 
@@ -233,8 +235,11 @@ Netsplits are tracked separately:
    advertise (`[SQUIT time, relink time)`, open while the server is away --
    and, after a gated relink, until that server's burst has ended). An
    interval is forgotten only once the whole second it ends in is at or below
-   this store's own floor (never with unlimited retention and no eviction
-   floor); when a server's table is full its oldest interval is merged into
+   this store's own floor as it is now (never with unlimited retention and no
+   eviction floor) -- not the received floor's high-water mark below, which can
+   sit above what was really deleted: an absence kept longer only adds
+   fan-out, one forgotten early would let a full PM page over that split be
+   answered locally; when a server's table is full its oldest interval is merged into
    the next-oldest, never dropped. The receive windows stay open across a
    split, so the absence is the only record of what the other side said
    meanwhile. A query whose own span overlaps an absence interval of a server
