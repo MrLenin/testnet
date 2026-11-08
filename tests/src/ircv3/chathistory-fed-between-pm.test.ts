@@ -27,7 +27,37 @@ import {
  * replication tests: what is said while the leaf is split exists only
  * on the primary, so a later query via the SECONDARY can only see it
  * through federation.
+ *
+ * Since W5 Task 2 a federated PM row carries its client-only tags,
+ * among them the server's own PM-history markers (sid=, and the
+ * parties' ssid= / rsid=): the requester names the conversation from
+ * them and must strip them before any client sees the row
+ * (strip_internal_tags).  After every case, no line any client of this
+ * file received may carry a tag in the server's reserved namespaces
+ * (+evilnet.github.io/, +afternet.org/) other than the gap marker it
+ * sends on purpose, nor a marker anywhere in the line.  (Not a bare
+ * "evilnet.github.io/" substring test: the server legitimately sends
+ * the evilnet.github.io/chathistory-partial batch tag and the
+ * evilnet.github.io/bouncer-replay batch type.)
  */
+
+/** The server's PM-history markers, anywhere in a line. */
+const PM_MARKER = /(?:evilnet\.github\.io\/(?:s|r)?sid|afternet\.org\/sid)=/i;
+/** A client-only tag name in a namespace the server reserves for itself. */
+const RESERVED_TAG = /^\+(?:evilnet\.github\.io|afternet\.org)\//i;
+/** The one reserved-namespace tag the server sends clients on purpose. */
+const GAP_TAG = '+evilnet.github.io/chathistory-gap';
+
+/** Lines of `c` that leak a server-internal tag. */
+function internalTagLeaks(c: RawSocketClient | X3Client): string[] {
+  return c.allLines.filter((line) => {
+    if (PM_MARKER.test(line)) return true;
+    if (!line.startsWith('@')) return false;
+    return line.slice(1).split(' ', 1)[0].split(';')
+      .map((kv) => kv.split('=', 1)[0])
+      .some((name) => RESERVED_TAG.test(name) && name.toLowerCase() !== GAP_TAG);
+  });
+}
 
 async function createOperOn(server: typeof PRIMARY_SERVER): Promise<RawSocketClient> {
   const client = await createRawSocketClient(server.host, server.port);
@@ -124,14 +154,18 @@ describe('federated BETWEEN and PM chathistory', () => {
   });
 
   afterAll(async () => {
+    const leaks: string[] = [];
     for (const oper of [operPrimary, operSecondary]) {
       if (!oper) continue;
+      leaks.push(...internalTagLeaks(oper));
       try { oper.send('QUIT'); } catch { /* */ }
       try { oper.close(); } catch { /* */ }
     }
+    expect(leaks, 'an oper received a server-internal tag').toEqual([]);
   });
 
   afterEach(async () => {
+    const leaks = clients.flatMap((c) => internalTagLeaks(c));
     for (const c of clients) {
       try { c.send('QUIT'); } catch { /* */ }
       try { c.close(); } catch { /* */ }
@@ -139,6 +173,7 @@ describe('federated BETWEEN and PM chathistory', () => {
     clients.length = 0;
     for (const a of poolAccounts) releaseTestAccount(a);
     poolAccounts.length = 0;
+    expect(leaks, 'a client received a server-internal tag').toEqual([]);
   });
 
   it('split-only channel window is retrievable cross-server via BETWEEN', async () => {
