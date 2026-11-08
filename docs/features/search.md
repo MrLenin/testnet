@@ -50,14 +50,18 @@ A redacted message is never a match. A REDACT leaves the message's row as
 it was and links a REDACT row to it through the reply index; a page hides
 the message by attaching that child and filtering, but the search walk
 admits only PRIVMSG, NOTICE and multiline rows, so it asks instead: after
-every selector, one point read of the reply index per match. A redacted
-match is skipped inside the walk, so it takes no slot of `limit` (the
-answer is the next unredacted matches) and counts as a scanned row, so
-`SEARCH_SCAN_MAX` bounds the reads. A lookup that fails hides the match
-(fail closed) and is logged once per walk: a store whose reply index
-cannot be read answers with an empty or cut search, never with a redacted
-text. Before 2026-11-08 SEARCH returned redacted messages with
-their original text, locally and from storage peers.
+every selector, one check per match. A check costs what a page pays per
+row in `history_attach_context` -- a bounded reply-index iterator, a seek,
+then one read and one decode per child of the message (replies and
+reactions are children too, not only REDACTs) -- plus a snapshot of its
+own, where a page shares one across its rows. A redacted match is skipped
+inside the walk, so it takes no slot of `limit` (the answer is the next
+unredacted matches) and counts as a scanned row: `SEARCH_SCAN_MAX` bounds
+how many checks a walk makes, not what one check costs. A lookup that
+fails hides the match (fail closed) and is logged once per walk: a store
+whose reply index cannot be read answers with an empty or cut search,
+never with a redacted text. Before 2026-11-08 SEARCH returned redacted
+messages with their original text, locally and from storage peers.
 
 The scan is bounded: `SEARCH_SCAN_MAX` (50 000) raw rows per request, spent
 across every channel the request covers. A busy channel's window may not
