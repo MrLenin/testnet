@@ -157,7 +157,11 @@ window opens when the first such member joins (at the channel's creation when
 that member, with its own devices, created the channel; else 30 s after now,
 since a relay sent before the JOIN reached its sender is not routed here) and
 closes when the last one leaves, 30 s back from then (a relay still in flight
-can carry earlier times), so a stay shorter than that leaves no window. Nothing
+can carry earlier times), so a stay shorter than that leaves no window. Both
+30 s margins assume that an event reaches and is processed by every server
+within 30 s; a sender whose main loop stalls longer than that can break them.
+A channel row this server received but could not store (a failed write) drops
+the channel's window until its next local member change. Nothing
 opens after a restart until the first storage peer's burst has ended; the
 restart closes the windows the last run left open at the windows' own
 heartbeat (a row only a build that keeps the windows writes, each minute and at
@@ -204,8 +208,12 @@ Netsplits are tracked separately:
 1. **A store that is split is not consulted and, until now, forgotten.** The
    server keeps an *absence interval* per storage server it has ever seen
    advertise (`[SQUIT time, relink time)`, open while the server is away --
-   and, after a gated relink, until that server's burst has ended -- pruned
-   once older than retention). A query whose span overlaps an absence
+   and, after a gated relink, until that server's burst has ended). An
+   interval is forgotten only once its end is at or below this store's own
+   floor (never with unlimited retention); when a server's table is full its
+   oldest interval is merged into the next-oldest, never dropped. The receive
+   windows stay open across a split, so the absence is the only record of
+   what the other side said meanwhile. A query whose span overlaps an absence
    interval of a server that is **still absent** is answered `partial`.
 2. **After a relink a full local page hides the other side's rows.** A query
    whose span overlaps a *closed* absence interval always fans out, even when
