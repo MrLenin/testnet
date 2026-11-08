@@ -872,38 +872,48 @@ EF CH E AB1735300000 0
 
 #### Federated REDACT Lookup (CH Q X)
 
-When a REDACT command targets a message not stored locally, the server uses the X (EXACT) subcmd to query storage servers for the specific message by msgid. This allows authorization checks (sender verification) before propagating the REDACT.
+When a REDACT names a message the local store does not hold (a local miss, or no store at all), the server uses the X (EXACT) subcmd to ask the storage servers for that message by msgid. The requester authorizes the REDACT against the returned row (`redact_authorize`, the same rule as for a local row) before showing and propagating it.
 
 **Wire format:**
 ```
 [SERVER] CH Q <target> X M<msgid> 1 <reqid>
 ```
 
-**Response (found):**
+**Response (found):** the row first, then its context children (reactions, REDACTs of it), each preceded by its `CH C` declaration:
 ```
 [STORAGE] CH R <reqid> <msgid> <ts> <type> <sender> <account> :<content>
+[STORAGE] CH C <reqid> <msgid> <child_msgid>
+[STORAGE] CH R <reqid> <child_msgid> <ts> 11 <sender> <account> :<msgid> :<reason>
 [STORAGE] CH E <reqid> 1
 ```
+The row may come as `CH Z` or `CH B` instead of `CH R`, as in any reply. `CH E` counts the row alone. A REDACT child (type 11) tells the requester that the message is already redacted, so the request is an idempotent repeat (the requester echoes it and does nothing else).
 
 **Response (not found):**
 ```
 [STORAGE] CH E <reqid> 0
 ```
 
+**Response (read error):**
+```
+[STORAGE] CH E <reqid> 0 U
+```
+
 **Key behaviors:**
-- Only accepts `M<msgid>` references (rejects timestamps and `*`)
-- Limit is always 1 (single message lookup)
-- Does **not** cascade — the storage server returns immediately without propagating to other servers
-- Queries are sent to all non-U-lined servers advertising chathistory storage (skips services)
-- X3 responds with `CH E <reqid> 0` (no local store)
+- The reference must be `M<msgid>`, and the responder strips the `M`. The prefix keeps a msgid whose server numeric starts with a digit from parsing as a timestamp. Anything else answers `E <reqid> 0`. (Until W5, the responder did not strip the `M`, so it looked up `M<msgid>` and answered `E 0` to every lookup: federated REDACT never found a row.)
+- Limit is always 1 (a single message plus its context children)
+- Like every CH Q without a destination numeric, a responder also forwards the query to its other direct links that advertise storage; each one answers the origin directly. The requester waits for every storage server it counts, or for `CHATHISTORY_TIMEOUT`.
+- Queries are sent to all non-U-lined direct links advertising chathistory storage (skips services)
+- A responder with no store answers `CH E <reqid> 0 U`
+- An older requester reads only the first row (the message, which is sent first) and ignores the `CH C` children
 
 **Flow:**
 1. Client sends `REDACT #channel AB-1703334400-123 :reason`
-2. Server checks local RocksDB — message not found locally
-3. Server sends `CH Q #channel X MAB-1703334400-123 1 <reqid>` to all storage servers
-4. Storage server finds message, responds with `CH R` + `CH E <reqid> 1`
-5. Originating server verifies sender authorization from the response
-6. If authorized, propagates `RD` to the network and deletes from local store
+2. Server checks its local store: the message is not there (or there is no store)
+3. Server sends `CH Q #channel X MAB-1703334400-123 1 <reqid>` to the storage servers
+4. Storage server finds message, responds with `CH R` (plus `CH C` + context rows) + `CH E <reqid> 1`
+5. Originating server authorizes the REDACT against the returned row. A federated row never passes the unauthenticated sender-mask rule, because its sender came over the wire. FAIL contexts are `<target> <msgid>` (plus `<window>` for `REDACT_WINDOW_EXPIRED`).
+6. If the request is authorized and is not a repeat, the server mints the REDACT's msgid and time, shows the REDACT to its local members under that pair, and propagates `RD` with the pair in the S2S tags. It stores no row itself (it does not hold the message). Each storage server stores the REDACT row when `RD` arrives.
+7. If no storage server returned the row, the answer is `FAIL REDACT UNKNOWN_MSGID <target> <msgid>`. This is the answer even when a storage server did not reply (timeout, SQUIT, `E 0 U`), because the redaction spec has no "unavailable" code; the server logs that the lookup was cut.
 
 #### S2S Advertisement (CH A) - Storage Presence
 
@@ -1061,7 +1071,7 @@ ABAAB RD #channel AB-1703334400-123 :Removing inappropriate content
 
 #### Federation
 
-When the target message is not in the local server's RocksDB store, the server uses the CHATHISTORY `X` (EXACT) subcmd to locate the message on remote storage servers before propagating the REDACT. See [Federated REDACT Lookup (CH Q X)](#federated-redact-lookup-ch-q-x) in the CHATHISTORY section for the full wire protocol.
+When the target message is not in the local server's RocksDB store (a local miss, or no store), the server uses the CHATHISTORY `X` (EXACT) subcmd to locate the message on remote storage servers before propagating the REDACT. See [Federated REDACT Lookup (CH Q X)](#federated-redact-lookup-ch-q-x) in the CHATHISTORY section for the full wire protocol. Every server that receives `RD` shows it to its members under the msgid and time in the S2S tags, and stores the REDACT row under the same pair when it holds the redacted message. The requester stores no row of its own after a federated lookup.
 
 ---
 
@@ -2784,6 +2794,7 @@ In a network with mixed old/new servers:
 | 2.2 | February 2026 | Resolved token collisions: SETNAME SE→SR (was colliding with SETTIME), BOUNCER_TRANSFER BT→BX (was colliding with BATCH) |
 | 2.3 | June 2026 | Audit pass against current `ircv3.2-upgrade`: rewrote BOUNCER_TRANSFER (BX) section to reflect the 9 live subcommands (C/X/P/N/U/E/M/K/V) + the Phase-5-retired R/J/F silent-drop; added CACHEINVAL (CI) section; corrected MDQ from "deprecated" to "never wired" (handler stub registered, no emitter, no X3 receiver); swept Nefarious-side LMDB references to RocksDB (chathistory + metadata storage migrated); fleshed out compression-passthrough note with the `db_cf_opts.compress=0` rationale; removed stale `feature/native-dnsbl-gitsync` branch annotation. X3-side LMDB refs preserved (X3 still uses libmdbx). |
 | 2.4 | November 2026 | Added `CH E` `U` (unanswered) flag beside `T` (W5 Task 6): a responder with no store, an unknown subcommand, or a read error now says so instead of a wire-identical "no rows"; scoped what that means per request type (paged/TARGETS withhold the end tag, SEARCH has no completeness marker, catch-up keeps its watermark); documented the CAPABILITY-GATED rule for future new CH subcommands vs. RECEIVER-FIRST flag additions. |
+| 2.5 | November 2026 | Federated REDACT (W5 Task 4): `CH Q X` now runs on a local miss too, not only on a server without a store; the X responder strips the `M` of its reference (it never did, so every X lookup answered `E 0`); an X reply carries the row's context children after it (`CH C` + rows), and a REDACT among them marks an idempotent repeat; a read error answers `E 0 U`; corrected "does not cascade" (a dest-less CH Q is forwarded to the responder's other storage links) and "deletes from local store" (the requester stores no row). |
 
 ---
 
