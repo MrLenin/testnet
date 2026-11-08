@@ -44,7 +44,20 @@ There is no index. The walk is CHATHISTORY BEFORE's, from `before` back
 towards `after`, keeping the newest `limit` matches; the match runs inside
 the walk as a row hook, behind the strict-presence hook when that is on,
 so a member who was not present for a message does not find it. The reply
-side runs the same redaction and presence filters as a CHATHISTORY page.
+side runs the same presence filter as a CHATHISTORY page.
+
+A redacted message is never a match. A REDACT leaves the message's row as
+it was and links a REDACT row to it through the reply index; a page hides
+the message by attaching that child and filtering, but the search walk
+admits only PRIVMSG, NOTICE and multiline rows, so it asks instead: after
+every selector, one point read of the reply index per match. A redacted
+match is skipped inside the walk, so it takes no slot of `limit` (the
+answer is the next unredacted matches) and counts as a scanned row, so
+`SEARCH_SCAN_MAX` bounds the reads. A lookup that fails hides the match
+(fail closed) and is logged once per walk: a store whose reply index
+cannot be read answers with an empty or cut search, never with a redacted
+text. Before 2026-11-08 SEARCH returned redacted messages with
+their original text, locally and from storage peers.
 
 The scan is bounded: `SEARCH_SCAN_MAX` (50 000) raw rows per request, spent
 across every channel the request covers. A busy channel's window may not
@@ -83,6 +96,13 @@ comes back, as against a single server. A responder that does not answer
 within `CHATHISTORY_TIMEOUT` is dropped and the origin replies with what
 it has.
 
+A responder's walk drops its own redacted matches, so an upgraded
+responder protects an older origin. The origin checks every responder's
+row against its own store before the merge as well: an older responder's
+redacted row is hidden when the origin has the REDACT (relayed to it, or
+kept as a tombstone), and shown otherwise -- full coverage needs both
+servers upgraded.
+
 Private conversations (`in=<nick>`) and a search without `in` are local
 only.
 
@@ -93,4 +113,6 @@ empty batch, INVALID_PARAMS, the missing capability, and strict presence.
 `tests/src/ircv3/search-federation.test.ts` (linked bed): rows held by
 the other store only, dedup of shared rows, from/limit across servers, a
 text with spaces on the wire, the oversize refusal, and a store that is
-away.
+away. `tests/src/ircv3/chathistory-search-redacted.test.ts`: a redacted
+match is not returned (with and without `in`), redacted matches take no
+slot of `limit`, and a storage peer never sends the hub a redacted row.
