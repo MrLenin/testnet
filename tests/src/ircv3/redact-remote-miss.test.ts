@@ -236,6 +236,22 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
     expect(tagOf(again, 'time')).toBe(tagOf(first, 'time'));
   }, 30000);
 
+  /* Push B fold-in N3: a msgid no store can hold (HISTORY_MSGID_LEN, 64) is
+   * refused at once.  One with a valid time prefix used to make the store's
+   * key builder fail, the lookup read as a store error, and the "trust the
+   * client" path stored, showed and relayed the REDACT with no
+   * authorization at all -- P is neither the author nor an op. */
+  it('an over-long msgid fails UNKNOWN_MSGID: nothing shown, relayed or stored', async () => {
+    const long = M + 'A'.repeat(300 - M.length);   /* 300 chars, M's valid time prefix */
+    const seen = W.allLines.length;
+    P.send(`REDACT ${chan} ${long} :w5 long`);
+    const answer = await P.waitForLine(new RegExp(`FAIL REDACT|${reEscape(` REDACT ${chan} ${long}`)}`), 12000);
+    expect(answer).toMatch(new RegExp(`FAIL REDACT UNKNOWN_MSGID ${reEscape(`${chan} ${long}`)} :Message not found`));
+    await sleep(2000);
+    expect(W.allLines.slice(seen).some((l) => l.includes(` REDACT ${chan} ${long}`)), 'the leaf showed it').toBe(false);
+    expect((await pageView(HUB, chan, long, 'no such row')).redactRows, 'the hub stored it').toBe(0);
+  }, 40000);
+
   /* W5 Task 5 (R23): the requesting hub keeps case 1's REDACT as a
    * tombstone, as every other store does when the relayed REDACT reaches
    * it (the requester never receives its own relay).  Read from the hub's
