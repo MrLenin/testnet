@@ -58,7 +58,11 @@ storage peer returned it (`redact_authorize`, `ircd/redact_index.c`, gated by CM
    <window>`; a channel operator with `REDACT_CHANOP_OTHERS` may redact it; otherwise
    `REDACT_FORBIDDEN <target> <msgid>`.
 
-The requester must be a member of the channel.
+The requester must be a member of the channel. A msgid of 64 characters or more, longer than
+any stored msgid, fails `UNKNOWN_MSGID <target> <msgid> :Message not found` at once, before any
+lookup. Before the Push B fold-ins, such a msgid with a valid time prefix made the store's key
+builder fail. The lookup's read error then took the "trust the client" path, and the REDACT
+was stored, shown and relayed with no authorization.
 
 ## Where the message is stored (federation)
 

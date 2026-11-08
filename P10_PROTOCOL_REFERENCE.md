@@ -762,7 +762,11 @@ to call truncated.  The requester treats `U` like a lost responder
   judges completeness the way it would against a single server (a full
   page back means narrow the window and ask again).
 - **The redaction catch-up** (`CH Q * D`) keeps its watermark instead of
-  advancing past the gap, same as a timeout.
+  advancing past the gap, same as a timeout.  A D responder whose
+  redaction-index scan cannot start (no `redact_index` CF, a failed
+  iterator) answers `E <reqid> 0 U` (Push B fold-in, 2026-11-08); it used
+  to answer a bare `E <reqid> 0`, which the requester read as a complete
+  round, moving its watermark past every redaction that store holds.
 
 Skew class: RECEIVER-FIRST -- every linkable responder and requester
 build already parses only the `T` character in this slot and ignores
