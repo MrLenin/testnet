@@ -175,9 +175,11 @@ The watermark is the time before which this store holds every redaction its peer
 - A complete round sets it to when the round was asked.
 
 Each round logs one line at `LS_SYSTEM`/`NOTICE`:
-`REDACT catch-up from <server> (round N): applied N, skipped N applied, N tombstone[, N for a
-channel not here]; <watermark kept | more -> round N | ... watermark at the newest row T |
-watermark T>`.
+`REDACT catch-up from <server> (round N): applied N, skipped N applied, N tombstone[, N +P
+skipped][, N for a channel not here]; <watermark kept | more -> round N | ... watermark at the
+newest row T | watermark T>`. An orphan in a `+P` channel stores no tombstone and is counted as
+"+P skipped". A REDACT of a message the store does hold is stored even in `+P`, because it
+redacts a row kept from before `+P` was set.
 
 ## Client Capability
 
