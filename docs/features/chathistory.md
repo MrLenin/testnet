@@ -146,25 +146,40 @@ netsplits. A query is answered by the local store plus, when the local answer
 may be incomplete, a fan-out to the storage servers currently linked.
 
 **Receive windows (W5 Task 9).** Each storage server records, per channel, the
-windows during which it had a local member there (a local user, a local
-bouncer alias, a local held ghost; never a remote alias membership). They
-open and close with membership only -- a stored row, a REDACT kept as a
+windows during which it had a local member there that the channel's messages
+are relayed to: a local user, a local bouncer alias or a local held ghost --
+never a remote alias membership, a deaf (`+d`) member, or a member with any
+positive `SILENCE` mask (the sender's server skips those, and which senders a
+member silences is not something a window can record). They open and close
+with membership and those two modes only -- a stored row, a REDACT kept as a
 tombstone for a message this server never held included, never opens one. A
-window opens when the first local member joins (at the channel's creation when
-that member created the channel; else just after now) and closes when the last
-one leaves, 30 s back from then (a relay still in flight can carry earlier
-times), so a stay shorter than that leaves no window. Nothing opens after a
-restart until the first storage peer's burst has ended; the restart closes the
-windows the last run left open at the last time it is known to have been
-alive. A channel that loses its TS in a burst starts over (what this server
-received was the losing incarnation's), and the trim narrows them: nothing
-below the store's own floor (retention, and the coverage floor eviction
-leaves) counts as received, and an over-share owner's eviction in a channel
-clips its windows up to the newest row it deleted there.
+window opens when the first such member joins (at the channel's creation when
+that member, with its own devices, created the channel; else 30 s after now,
+since a relay sent before the JOIN reached its sender is not routed here) and
+closes when the last one leaves, 30 s back from then (a relay still in flight
+can carry earlier times), so a stay shorter than that leaves no window. Nothing
+opens after a restart until the first storage peer's burst has ended; the
+restart closes the windows the last run left open at the windows' own
+heartbeat (a row only a build that keeps the windows writes, each minute and at
+shutdown, so a rollback in between cannot stretch them; with no heartbeat an
+open window is dropped). A channel that takes another incarnation's TS -- it
+loses its TS in a burst, arrives new in one, or a CREATE, JOIN or MODE moves
+it -- starts over, and the trim narrows the windows: nothing at or below the
+store's own floor (retention, and the coverage floor eviction leaves) counts
+as received, and an over-share owner's eviction in a channel clips its windows
+up to the newest row it deleted there.
+
+A bouncer device is relayed a channel only through BX-aware servers (legacy
+servers never learn aliases), so a server whose only member there is a device,
+behind a legacy hop, would count as receiving what it is not sent; the
+network's shape (fork servers linked through BX-aware servers) keeps that from
+happening.
 
 A **channel** page fans out when the span it claims is not inside one receive
 window, or overlaps an absence interval (below) -- whether the local page is
-full or short. A short page over a span this server received is answered
+full or short. Both are asked about the claimed span clamped to the channel's
+creation and to the widest retention (below), so a storage peer's absence from
+before the channel existed does not make its pages fan out. A short page over a span this server received is answered
 locally and is complete. A **PM** page keeps the old rule: it fans out when it
 is short, or overlaps an absence interval.
 
@@ -174,8 +189,9 @@ starts at now (`[oldest row, now]` when full, `[anchor or open, now]` when
 short), `BEFORE` at its reference (`[oldest row or open, ref]`), `AFTER` at
 its reference (`[ref, newest row or now]`), `BETWEEN` at its first reference,
 and `AROUND` claims each half up to its last row when that half filled up.
-Open ends are clamped to the channel's creation and to `now` minus the widest
-retention a reachable store keeps. A full `LATEST` page therefore fans out when
+For a channel, the span is clamped to the channel's creation and to `now`
+minus the widest retention a reachable store keeps (a PM's absence check keeps
+the span as claimed, its open ends reaching back to retention). A full `LATEST` page therefore fans out when
 anything between its newest row and now was not received here.
 
 Netsplits are tracked separately:
