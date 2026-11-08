@@ -74,8 +74,9 @@ server's store does not hold it (or it has no store), it asks the storage server
   echo and nothing else happens. A REDACT row in this server's own store counts the same way.
 - Otherwise the server shows the REDACT to its own members and relays it to the network. It
   stores no REDACT row itself, because it does not hold the message the row would annotate.
-  Each storage server that holds the message stores the row when the relayed REDACT reaches it
-  (see "Applying a redaction from elsewhere" below).
+  Each storage server stores the row when the relayed REDACT reaches it: beside the message,
+  or as a tombstone where it does not hold the message (see "Applying a redaction from
+  elsewhere" below).
 - If no storage server returns the row, the answer is `UNKNOWN_MSGID`. This is also the answer
   when a storage server did not reply in time (or split, or could not read its store): the
   redaction spec has no "unavailable" code. The server logs that the lookup was cut, and a retry
@@ -110,11 +111,10 @@ reads only the first row a newer storage server returns, which is the message.
 - On a local miss, a repeat is recognised by the REDACT child the storage server returns with
   the message. An older storage server returns no children; then a REDACT row in the
   requester's own store still counts, and that echo carries no `msgid` (the store says only
-  that one exists). Such a row is rare: since W5 Task 5 a store keeps a REDACT row only beside
-  its message, so on a local miss it is one stored before that change, one stored by this
-  server's own REDACT on a store read error, or one that outlived its message in the trim.
-  With an older storage server and no such row, the repeat is not recognised: it is shown and
-  relayed again, and every store skips the row it already holds.
+  that one exists). On a local miss that row is a tombstone: the first REDACT reached this
+  store while it did not hold the message. With an older storage server and no such row, the
+  repeat is not recognised: it is shown and relayed again, and every store skips the row it
+  already holds.
 - A repeat arriving over the network (two servers or two users redacting the same message) is
   shown to local members and relayed, but stores no second context row.
 
@@ -127,40 +127,40 @@ Each is judged the same way (`rdx_row_decide`, `ircd/redact_index.c`, gated by C
 | The store... | Stored | Shown to local members |
 |---|---|---|
 | holds the message, no REDACT row yet | the REDACT row, under the event's own msgid and time | yes |
-| holds the message, already redacted | nothing (no second row) | live `RD`: yes; catch-up: no |
-| does not hold the message (an orphan) | nothing | live `RD`: yes; catch-up: no |
+| does not hold the message, no REDACT row yet (an orphan) | the REDACT row, as a **tombstone** (not in a `+P` channel) | live `RD`: yes; catch-up: no |
+| already has a REDACT row for the message (applied or tombstone) | nothing (no second row) | live `RD`: yes; catch-up: no |
 | could not read its store | nothing (logged) | live `RD`: yes; catch-up: no, and the round keeps its watermark |
 
-- **Orphans are not stored** (user ruling 2026-10-24). A message reaches only the servers with
-  a member in the channel, so most REDACTs on the network name a message most stores never
-  held. A REDACT row there would annotate nothing, and a page would show a REDACT line for a
-  message it never showed. The store that holds the message has its own row. A page on a
-  server that holds neither shows the redaction through federation (the holder returns both
-  rows).
+- **An orphan is kept as a tombstone** (user decision 2026-11-08, superseding the 2026-10-24
+  rule that stored nothing for it). The REDACT row annotates the message's msgid through the
+  reply index even though the message is not here. If the message is stored here later, the
+  tombstone hides it. That can happen:
+  - A server with no store relays a message it received from its uplink and write-forwards it
+    back to that uplink. A REDACT through the uplink can reach it before that `CH W`.
+  - A future backfill, import or replay would also store rows late.
+
+  The catch-up shows a tombstone to no client, because no member here saw its message. A page
+  that reads the store shows the tombstone's `REDACT` line, as it did before W5 Task 5. A
+  tombstone is also in the catch-up index, so a peer that holds the message applies it from
+  here. The log counts it as "tombstone", not "applied".
 - **Live delivery is unchanged.** A peer's live `RD` is shown to the channel's local members
   whatever the store decided, because a member may hold the message from a federated page this
   store never saw. A write-forward shows nothing: its server shows and relays the REDACT itself.
-- **Why skipping an orphan loses nothing:** every path that stores a channel message stores it
-  before any REDACT of that message can reach the store.
-  - A relayed message is stored while the server processes its own relay line, before relaying
-    it on. A REDACT caused by it travels the same tree links after it, and each link is FIFO.
-  - A server with no store sends its write-forward (`CH W`/`CH WB`) to the store **ahead of**
-    the message's relay. The store therefore holds the message before it relays the message
-    toward any user who could redact it. (Before W5 Task 5 the write-forward went after the
-    relay, and a REDACT could overtake it.)
-  - Federated chathistory replies are never stored. A bursting or burst-gated link drops lines;
-    it never reorders them, and a dropped REDACT is applied by the next catch-up.
-  - A future path that stores message rows later (a backfill, an import, a replay) must
-    re-apply the redactions after it, or it brings back what was redacted.
+- **The write-forward goes ahead of the relay, as a best effort.** A server with no store sends
+  its write-forward (`CH W`/`CH WB`) to the store before relaying the message itself, so a store
+  downstream of it holds the message before relaying it toward a redactor. This is not an
+  invariant: a relayed message reaches its store after passing it, as above. The tombstone is
+  what keeps the message redacted.
 
 ## Redaction catch-up
 
 Every store keeps a time-ordered index of the REDACT rows it holds (`redact_index`). When a
 storage peer's burst ends (its END_OF_BURST, after a relink or at first sight), this server asks
 that peer for every redaction since its watermark, less a 60 s slack (`CH Q * D`), up to 200
-rows per round. Each row is judged as above: only a row whose message this store holds and has
-not redacted is stored and shown to the local members. A redaction applied live is not shown
-again, and an orphan reaches no client. A row for a channel that does not exist here (empty
+rows per round. Each row is judged as above: a row whose message this store holds and has not
+redacted is stored and shown to the local members; an orphan is stored as a tombstone and
+reaches no client; a redaction applied or tombstoned already (live, or by an earlier round) is
+neither stored nor shown again. A row for a channel that does not exist here (empty
 network-wide since) is skipped and counted.
 
 The watermark is the time before which this store holds every redaction its peers had
@@ -174,7 +174,7 @@ The watermark is the time before which this store holds every redaction its peer
 - A complete round sets it to when the round was asked.
 
 Each round logs one line at `LS_SYSTEM`/`NOTICE`:
-`REDACT catch-up from <server> (round N): applied N, skipped N applied, N orphan[, N for a
+`REDACT catch-up from <server> (round N): applied N, skipped N applied, N tombstone[, N for a
 channel not here]; <watermark kept | more -> round N | ... watermark at the newest row T |
 watermark T>`.
 
