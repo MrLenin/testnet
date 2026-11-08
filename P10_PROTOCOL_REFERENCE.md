@@ -731,6 +731,41 @@ Continue:    [SERVER] CH B <reqid> <msgid> [+] :<b64>
 Final:       [SERVER] CH B <reqid> <msgid> :<b64>
 ```
 
+**Client-only tags on a row** (W5 Task 2, 2026-11-08). The `CH R` line
+and the first (or only) `CH B` line of a row that has client-only tags
+(`+reply=`, reactions, the PM session markers) carry them in the compact
+tag region, with the row's own time and msgid in the `@A` part:
+```
+@A<row time_7><row msgid_14>,C<client tags> [SERVER] CH R <reqid> <msgid> <ts> <type> <sender> <account> :<content>
+@A<row time_7><row msgid_14>,C<client tags> [SERVER] CH B <reqid> <msgid> <ts> <type> <sender> <account> [+] :<b64>
+```
+- `,C` is always the last segment of the compact region and runs to its
+  end (`format_s2s_tags_with_client` in send.c, `parse_server` in
+  parse.c), so a tag value may hold a comma.  The tags go verbatim, the
+  server-internal
+  `+evilnet.github.io/ssid=` / `rsid=` / `sid=` included: the requester
+  names a PM conversation from them, and strips them before any client
+  sees the row.
+- Only toward a fork peer that takes S2S tags (IRCv3-aware link,
+  `P10_MESSAGE_TAGS` on; the same rule as every `,C`), and only for a row
+  with a compact 14-character msgid.  Otherwise, and for a row without
+  tags, the line is as above with no tag region.
+- Continuation `CH B` lines carry no tags: the requester keeps the first
+  line's for the row.  `CH Z` needs none: its payload is the stored
+  record, which holds the tags, and the requester keeps those.
+- A middle hop relaying a reply toward the request's origin (a reqid that
+  is not its own) sends it on with the same tag region.
+- The requester's merge keeps one row per message; when it drops a
+  duplicate and the row it keeps has no client-only tags, the kept row
+  takes the dropped one's.
+- `CH C` (context declaration, with the child's tags as its trailing
+  parameter) is unchanged; its tags fill in only a row that brought none.
+
+Skew class: SKEW-SAFE -- a receiver without this change parses the tag
+region into the link's per-line stash, which its CH handlers do not read,
+so its rows stay tagless as before.  CH replies go only to storage peers,
+which are fork servers; a legacy server is never asked.
+
 **End** - Signal end of response:
 ```
 [SERVER] CH E <reqid> <count> [T|U]
@@ -2815,6 +2850,7 @@ In a network with mixed old/new servers:
 | 2.4 | November 2026 | Added `CH E` `U` (unanswered) flag beside `T` (W5 Task 6): a responder with no store, an unknown subcommand, or a read error now says so instead of a wire-identical "no rows"; scoped what that means per request type (paged/TARGETS withhold the end tag, SEARCH has no completeness marker, catch-up keeps its watermark); documented the CAPABILITY-GATED rule for future new CH subcommands vs. RECEIVER-FIRST flag additions. |
 | 2.5 | November 2026 | Federated REDACT (W5 Task 4): `CH Q X` now runs on a local miss too, not only on a server without a store; the X responder strips the `M` of its reference (it never did, so every X lookup answered `E 0`); an X reply carries the row's context children after it (`CH C` + rows), and a REDACT among them marks an idempotent repeat; a read error answers `E 0 U`; corrected "does not cascade" (a dest-less CH Q is forwarded to the responder's other storage links) and "deletes from local store" (the requester stores no row). |
 | 2.6 | November 2026 | CH W ordering and REDACT rule (W5 Task 5): a non-storing server sends CH W/WB ahead of the message's relay (a best effort); a write-forwarded REDACT is stored once, beside its message or as a tombstone (user decision 2026-11-08). RD and the federated REDACT lookup: every store keeps one REDACT row per message, beside it or as a tombstone, and the requester of a federated REDACT stores its own row (R23); corrected the two "the requester stores no row" lines. |
+| 2.7 | November 2026 | Federated rows keep their client-only tags (W5 Task 2): the `CH R` line and the first `CH B` line of a tagged row carry `@A<row time><row msgid>,C<tags>`; continuation `B` and `Z` unchanged (Z's record holds the tags); a middle hop forwards the tag region; the requester's merge hands a dropped duplicate's tags to an untagged kept row. SKEW-SAFE. |
 
 ---
 
