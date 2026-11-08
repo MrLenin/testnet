@@ -14,6 +14,7 @@
  *   -> <YY> EB          (our burst is empty)
  *   -> <YY> EA          (when the hub's EB arrives)
  *   <- <hub> EA         (the hub's ack of our EB)
+ * With `holdBurst`, our EB and EA wait for finish() (a burst held open).
  * The hub's PING (`<hub> G ...`) is answered with a PONG (`<YY> Z ...`).
  *
  * Server flags: none by default.  No `h` (we are a leaf), no `s` (services),
@@ -48,6 +49,14 @@ export interface FakeServerOptions {
   /** Server flags after the '+' (default none). */
   flags?: string;
   info?: string;
+  /**
+   * Hold our (empty) burst open: connect() returns once the hub's EB has
+   * arrived, and our EB (then the EA for the hub's EB) goes only at
+   * finish().  Until then the hub has a direct link IsBurst, which gates
+   * the burst of any link it makes meanwhile while it has a bouncer session
+   * (bounce_convergence_pending(); see burst-gate-passes.test.ts).
+   */
+  holdBurst?: boolean;
 }
 
 export class FakeServer {
@@ -62,6 +71,7 @@ export class FakeServer {
   private closed = false;
   private gotHubEB = false;
   private gotHubEA = false;
+  private finished = false;
   private listeners: Array<() => void> = [];
   private nextUser = 0;
 
@@ -97,7 +107,7 @@ export class FakeServer {
     this.send(`SERVER ${this.name} 1 ${now} ${now} J10 ${this.numeric}]]] +${this.opts.flags ?? ''} :${this.opts.info ?? 'fake leaf for S2S handler tests'}`);
 
     const deadline = Date.now() + timeout;
-    while (!(this.gotHubEB && this.gotHubEA)) {
+    while (!(this.gotHubEB && (this.gotHubEA || this.opts.holdBurst))) {
       if (this.closed)
         throw new Error(`fake server: link closed during handshake; last lines: ${this.lines.slice(-5).join(' | ')}`);
       if (Date.now() > deadline)
@@ -126,14 +136,17 @@ export class FakeServer {
       // SERVER <name> <hop> <start> <link> J10 <YY><CCC> +<flags> :<info>
       this.hubName = w[1];
       this.hubNumeric = w[6].slice(0, 2);
-      // Our burst is empty: end it right away.
-      this.send(`${this.numeric} EB`);
+      // Our burst is empty: end it right away (held: at finish()).
+      if (!this.opts.holdBurst) {
+        this.finished = true;
+        this.send(`${this.numeric} EB`);
+      }
       return;
     }
     if (w[0] === 'ERROR' || w[0] === 'PASS') return;
     if (w[1] === 'EB' && w[0] === this.hubNumeric) {
       this.gotHubEB = true;
-      this.send(`${this.numeric} EA`);
+      if (this.finished) this.send(`${this.numeric} EA`); // held: the EA waits for our EB
     } else if (w[1] === 'EA' && w[0] === this.hubNumeric) {
       this.gotHubEA = true;
     } else if (w[1] === 'G') {
@@ -158,6 +171,22 @@ export class FakeServer {
   send(line: string): void {
     if (this.closed || !this.socket) throw new Error(`fake server: send on a closed link: ${line}`);
     this.socket.write(line + '\r\n');
+  }
+
+  /** Whether our EB has gone (always, unless holdBurst and before finish()). */
+  get isFinished(): boolean {
+    return this.finished;
+  }
+
+  /**
+   * End a held burst: our EB, then the EA for the hub's EB (a real server's
+   * order).  A no-op once done, or on a closed link (safe in cleanup).
+   */
+  finish(): void {
+    if (this.finished || this.closed) return;
+    this.finished = true;
+    this.send(`${this.numeric} EB`);
+    if (this.gotHubEB) this.send(`${this.numeric} EA`);
   }
 
   /** Index to pass to waitFor() so only lines received from now on match. */
