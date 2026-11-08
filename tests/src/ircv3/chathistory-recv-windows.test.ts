@@ -103,6 +103,25 @@ async function liveWindowCheck(c: RawSocketClient, chan: string, opHub: RawSocke
   expect(await fedStarted(opHub), 'answered locally: the hub\'s window is live').toBe(before);
 }
 
+/**
+ * After a relink the leaf's absence stays open until its burst has ended
+ * (Task 12), and a page then is partial: wait (<= 60 s) until a probe page
+ * on a fresh channel of `c`'s is not.
+ */
+async function waitLeafAbsenceClosed(c: RawSocketClient): Promise<void> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const probe = uniqueChannel('rwp');
+    c.send(`JOIN ${probe}`);
+    await c.waitForJoin(probe);
+    const p = await history(c, `LATEST ${probe} * 10`);
+    c.send(`PART ${probe}`);
+    if (!p.partial) return;
+    if (Date.now() >= deadline) throw new Error('the leaf\'s absence never closed');
+    await sleep(2000);
+  }
+}
+
 /** `c`'s nick, as its 001 named it. */
 function nickOf(c: RawSocketClient): string {
   for (const l of c.allLines) {
@@ -368,20 +387,9 @@ describe('chathistory receive windows: a page federates over spans this server d
     } finally {
       if (!healed) await restoreLinks([LEAF_NAME]);
     }
-    // The absence stays open until the leaf's burst has ended (Task 12):
-    // a page then is partial.  Wait for a probe page that is not.
+    // The absence stays open until the leaf's burst has ended (Task 12).
     const h = track(await authed(HUB, 'rwr', pool, undefined, CH_MSG_CAPS));
-    const deadline = Date.now() + 60_000;
-    for (;;) {
-      const probe = uniqueChannel('rwp');
-      h.send(`JOIN ${probe}`);
-      await h.waitForJoin(probe);
-      const p = await history(h, `LATEST ${probe} * 10`);
-      h.send(`PART ${probe}`);
-      if (!p.partial) break;
-      if (Date.now() >= deadline) throw new Error('the leaf\'s absence never closed');
-      await sleep(2000);
-    }
+    await waitLeafAbsenceClosed(h);
     await sleep(1100);   // the case's channel is created in a later second
 
     const before = await fedStarted(opHub);
@@ -397,4 +405,49 @@ describe('chathistory receive windows: a page federates over spans this server d
     expect(page.end).toBe(true);
     expect(await fedStarted(opHub)).toBe(before);
   }, 180_000);
+
+  (RUN_RESTART ? it : it.skip)('a split the hub did not receive still federates after four more splits of the same peer', async () => {
+    // H stays on the hub throughout, so the hub's window is open across every
+    // split: only the leaf's absence says the hub did not receive what the
+    // leaf's side said during split 1.  The hub keeps a few absences per
+    // peer; four more splits must not make it forget split 1's.
+    const opHub = track(await operOn(HUB));
+    const chan = uniqueChannel('rwa');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const h = track(await authed(HUB, 'rwh', pool, undefined, CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    const l = track(await authed(LEAF, 'rwl', pool, undefined, CH_MSG_CAPS));
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    await sleep(1500);
+    const t1 = new Date(Date.now() - 1000).toISOString();
+
+    let linked = true;
+    try {
+      await splitLeaf(opHub);
+      linked = false;
+      await say(l, chan, t('split1-a'));
+      await say(l, chan, t('split1-b'));
+      await sleep(500);
+      await healLeaf(opHub);
+      linked = true;
+      const t2 = new Date(Date.now() + 1000).toISOString();
+      for (let i = 0; i < 4; i++) {
+        await waitLeafAbsenceClosed(h);
+        await splitLeaf(opHub);
+        linked = false;
+        await sleep(1000);
+        await healLeaf(opHub);
+        linked = true;
+      }
+      await waitLeafAbsenceClosed(h);
+
+      const page = await history(h, `BETWEEN ${chan} timestamp=${t1} timestamp=${t2} 50`);
+      expect(page.rows.map((r) => r.text)).toEqual([t('split1-a'), t('split1-b')]);
+    } finally {
+      if (!linked) await restoreLinks([LEAF_NAME]);
+    }
+  }, 900_000);
 });
