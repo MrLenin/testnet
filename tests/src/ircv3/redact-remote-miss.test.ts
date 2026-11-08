@@ -31,6 +31,7 @@ import {
   RawSocketClient,
   uniqueChannel,
   releaseTestAccount,
+  IRC_OPER,
 } from '../helpers/index.js';
 import {
   HUB,
@@ -85,6 +86,7 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
   let P: RawSocketClient;
   let M: string;
   let M2: string;
+  let M3: string;
   /** ` REDACT <chan> <M>` -- the live line (and the echo) of M's redaction. */
   let redactM: string;
 
@@ -100,6 +102,7 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
     await sleep(500);
     M = await say(S, chan, 'w5-remote-miss');
     M2 = await say(S, chan, 'w5-second-row');
+    M3 = await say(S, chan, 'w5-third-row');
     redactM = ` REDACT ${chan} ${M}`;
     await sleep(1000);
     O = await operOn(HUB);
@@ -136,9 +139,16 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
   it('a repeat is an idempotent success: echo only, nothing relayed', async () => {
     const n = W.allLines.filter((l) => l.includes(redactM)).length;
     O.send(`REDACT ${chan} ${M} :again`);
-    expect(await O.waitForLine(new RegExp(`${reEscape(`REDACT ${chan} ${M}`)}|FAIL REDACT`), 12000)).not.toMatch(/FAIL/);
+    const again = await O.waitForLine(new RegExp(`${reEscape(`REDACT ${chan} ${M}`)}|FAIL REDACT`), 12000);
+    expect(again).not.toMatch(/FAIL/);
     await sleep(2000);
     expect(W.allLines.filter((l) => l.includes(redactM)).length).toBe(n);
+    /* The echo names the first REDACT event (the store returned it as the
+     * row's context child): the same msgid and time as the first echo. */
+    const first = O.allLines.find((l) => l.includes(redactM))!;
+    expect(tagOf(again, 'msgid')).toBeTruthy();
+    expect(tagOf(again, 'msgid')).toBe(tagOf(first, 'msgid'));
+    expect(tagOf(again, 'time')).toBe(tagOf(first, 'time'));
   }, 30000);
 
   it('a msgid no store holds fails UNKNOWN_MSGID', async () => {
@@ -176,8 +186,52 @@ describe('REDACT on a local miss asks the storage peers (W5 Task 4)', () => {
     clients.push(L);
     L.send(`JOIN ${chan}`);
     await L.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const mark = L.allLines.length;
     L.send(`@label=w5rm REDACT ${chan} ${M2}`);
     const first = await L.waitForLine(/label=w5rm|FAIL REDACT/, 12000);
     expect(first).toMatch(new RegExp(`^@(\\S*;)?label=w5rm[; ].* FAIL REDACT REDACT_FORBIDDEN ${reEscape(`${chan} ${M2}`)} `));
+    /* One labeled answer, and no ACK after it. */
+    await sleep(2000);
+    const after = L.allLines.slice(mark);
+    expect(after.filter((l) => /label=w5rm/.test(l))).toHaveLength(1);
+    expect(after.filter((l) => / ACK\s*$/.test(l))).toHaveLength(0);
+  }, 30000);
+
+  it('a labeled local miss that succeeds answers with one labeled echo, no ACK', async () => {
+    const K = await plain(HUB, 'w5k', [...CH_CAPS, 'labeled-response']);
+    clients.push(K);
+    K.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+    await K.waitForNumeric('381', 8000);
+    K.send(`JOIN ${chan}`);
+    await K.waitForLine(new RegExp(` JOIN :?${reEscape(chan)}`, 'i'), 8000);
+    const redactM3 = ` REDACT ${chan} ${M3}`;
+    const mark = K.allLines.length;
+    K.send(`@label=w5ok REDACT ${chan} ${M3} :w5 labeled`);
+    const echo = await K.waitForLine(new RegExp(`label=w5ok|FAIL REDACT`), 12000);
+    expect(echo).toMatch(new RegExp(`^@(\\S*;)?label=w5ok[; ].*${reEscape(redactM3)} `));
+    const live = await W.waitForLine(new RegExp(reEscape(redactM3)), 8000);
+    await sleep(2000);
+    const after = K.allLines.slice(mark);
+    expect(after.filter((l) => /label=w5ok/.test(l))).toHaveLength(1);
+    expect(after.filter((l) => / ACK\s*$/.test(l))).toHaveLength(0);
+    /* The witness's line is the same event, and carries no label. */
+    expect(tagOf(echo, 'msgid')).toBeTruthy();
+    expect(tagOf(live, 'msgid')).toBe(tagOf(echo, 'msgid'));
+    expect(tagOf(live, 'time')).toBe(tagOf(echo, 'time'));
+    expect(live).not.toMatch(/label=/);
+  }, 30000);
+
+  it('a local repeat echoes under the first REDACT event', async () => {
+    /* The leaf stores M2: S's REDACT there takes the local found path. */
+    const redactM2 = ` REDACT ${chan} ${M2}`;
+    S.send(`REDACT ${chan} ${M2} :w5 local`);
+    const first = await S.waitForLine(new RegExp(`${reEscape(redactM2)}|FAIL REDACT`), 12000);
+    expect(first).not.toMatch(/FAIL/);
+    S.send(`REDACT ${chan} ${M2} :w5 local again`);
+    const again = await S.waitForLine(new RegExp(`${reEscape(redactM2)}|FAIL REDACT`), 12000);
+    expect(again).not.toMatch(/FAIL/);
+    expect(tagOf(first, 'msgid')).toBeTruthy();
+    expect(tagOf(again, 'msgid')).toBe(tagOf(first, 'msgid'));
+    expect(tagOf(again, 'time')).toBe(tagOf(first, 'time'));
   }, 30000);
 });
