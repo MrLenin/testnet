@@ -51,7 +51,14 @@ import {
   say,
   history,
   sleep,
+  splitLeaf,
+  healLeaf,
 } from '../helpers/chathistory-bed.js';
+import { restoreLinks } from '../helpers/topology.js';
+import { LEAF_NAME } from '../helpers/s2s-wire.js';
+
+/** Cases that SQUIT the leaf run only under RUN_RESTART_TESTS=1, alone. */
+const RUN_RESTART = process.env.RUN_RESTART_TESTS === '1';
 
 /** How long one STATS reply may take (the bed hub runs under valgrind). */
 const STATS_REPLY_MS = 45_000;
@@ -76,6 +83,15 @@ async function fedStarted(op: RawSocketClient): Promise<number> {
     .find((m) => m);
   if (!f) throw new Error(`no Federation line in STATS chathistory:\n${lines.join('\n')}`);
   return Number(f[1]);
+}
+
+/** `c`'s nick, as its 001 named it. */
+function nickOf(c: RawSocketClient): string {
+  for (const l of c.allLines) {
+    const m = /^(?:@\S+ )?:\S+ 001 (\S+) /.exec(l);
+    if (m) return m[1];
+  }
+  throw new Error('no 001 seen');
 }
 
 /** The value a boolean feature has on `op`'s server (GET), 'TRUE' or 'FALSE'. */
@@ -233,7 +249,11 @@ describe('chathistory receive windows: a page federates over spans this server d
     const h1 = track(await plain(HUB, 'rwh', CH_MSG_CAPS));
     h1.send(`JOIN ${chan}`);
     await h1.waitForJoin(chan);
-    await sleep(500);
+    // H1's window opens 30 s after its JOIN (a relay in flight may carry
+    // earlier times), and a span is widened to whole seconds: A1 must fall
+    // in a later second than the window's start, or the span would not be
+    // received for that reason alone and the case would not discriminate.
+    await sleep(31_500);
     for (const s of ['A1', 'A2', 'A3', 'A4']) await say(l1, chan, t(s));
     await sleep(33_000);
     h1.send(`PART ${chan}`);
@@ -248,5 +268,111 @@ describe('chathistory receive windows: a page federates over spans this server d
     // The hub alone: A1..A4, a full page entirely inside its closed window.
     const page = await history(h2, `LATEST ${chan} * 4`);
     expect(page.rows.map((r) => r.text)).toEqual([t('A2'), t('A3'), t('A4'), t('B1')]);
-  }, 90_000);
+  }, 120_000);
+
+  it('a hub member that SILENCEs the speaker does not count: the page is filled from the leaf', async () => {
+    // The speaker's server skips a member who silences it (FEAT
+    // SILENCE_CHANMSGS; positive masks reach every server), so a hub whose
+    // only member silences S is not sent S's lines.
+    const chan = uniqueChannel('rwq');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const s = track(await authed(LEAF, 'rwq', pool, undefined, CH_MSG_CAPS));
+    const sNick = nickOf(s);
+
+    // U (plain: X3 keeps no SILENCE for it) is alone on the hub and silences S.
+    const u = track(await plain(HUB, 'rwu', CH_MSG_CAPS));
+    u.send(`JOIN ${chan}`);
+    await u.waitForJoin(chan);
+    u.send(`SILENCE +${sNick}!*@*`);
+    await sleep(1500);
+
+    s.send(`JOIN ${chan}`);
+    await s.waitForJoin(chan);
+    await sleep(500);
+    await say(s, chan, t('S1'));
+    await say(s, chan, t('S2'));
+    await sleep(1000);
+
+    const v = track(await plain(HUB, 'rwv', CH_MSG_CAPS));
+    v.send(`JOIN ${chan}`);
+    await v.waitForJoin(chan);
+    await sleep(500);
+    const page = await history(v, `LATEST ${chan} * 50`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('S1'), t('S2')]);
+    u.send(`SILENCE -${sNick}!*@*`);
+  });
+
+  it('a deaf hub member does not count: the page is filled from the leaf', async () => {
+    // Channel PRIVMSG/NOTICE skip deaf (+d) members: a hub whose only member
+    // is deaf is not sent the channel's lines.
+    const chan = uniqueChannel('rwd');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+    const u = track(await plain(HUB, 'rwd', CH_MSG_CAPS));
+    u.send(`JOIN ${chan}`);
+    await u.waitForJoin(chan);
+    u.send(`MODE ${nickOf(u)} +d`);
+    await sleep(1500);
+
+    const s = track(await authed(LEAF, 'rws', pool, undefined, CH_MSG_CAPS));
+    s.send(`JOIN ${chan}`);
+    await s.waitForJoin(chan);
+    await sleep(500);
+    await say(s, chan, t('D1'));
+    await say(s, chan, t('D2'));
+    await sleep(1000);
+
+    const v = track(await plain(HUB, 'rwv', CH_MSG_CAPS));
+    v.send(`JOIN ${chan}`);
+    await v.waitForJoin(chan);
+    await sleep(500);
+    const page = await history(v, `LATEST ${chan} * 50`);
+    expect(page.rows.map((r) => r.text)).toEqual([t('D1'), t('D2')]);
+  });
+
+  (RUN_RESTART ? it : it.skip)('after a relink, a short page over a received span still answers locally', async () => {
+    // The hub keeps the leaf's absence [SQUIT, end of its burst] for up to
+    // retention.  A channel created after it is untouched by it: the
+    // absence is checked over the span the page claims, clamped to the
+    // channel's creation -- not over "everything back to the horizon".
+    const opHub = track(await operOn(HUB));
+    let healed = false;
+    try {
+      await splitLeaf(opHub);
+      await sleep(1000);
+      await healLeaf(opHub);
+      healed = true;
+    } finally {
+      if (!healed) await restoreLinks([LEAF_NAME]);
+    }
+    // The absence stays open until the leaf's burst has ended (Task 12):
+    // a page then is partial.  Wait for a probe page that is not.
+    const h = track(await authed(HUB, 'rwr', pool, undefined, CH_MSG_CAPS));
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const probe = uniqueChannel('rwp');
+      h.send(`JOIN ${probe}`);
+      await h.waitForJoin(probe);
+      const p = await history(h, `LATEST ${probe} * 10`);
+      h.send(`PART ${probe}`);
+      if (!p.partial) break;
+      if (Date.now() >= deadline) throw new Error('the leaf\'s absence never closed');
+      await sleep(2000);
+    }
+    await sleep(1100);   // the case's channel is created in a later second
+
+    const before = await fedStarted(opHub);
+    const chan = uniqueChannel('rwf');
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    await sleep(300);
+    await say(h, chan, 'one');
+    await say(h, chan, 'two');
+    await sleep(300);
+    const page = await history(h, `LATEST ${chan} * 10`);
+    expect(page.rows.map((r) => r.text)).toEqual(['one', 'two']);
+    expect(page.end).toBe(true);
+    expect(await fedStarted(opHub)).toBe(before);
+  }, 180_000);
 });
