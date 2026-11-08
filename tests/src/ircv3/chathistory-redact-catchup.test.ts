@@ -6,7 +6,9 @@ import {
   createRawSocketClient,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
+  releaseTestAccount,
 } from '../helpers/index.js';
+import { HUB, LEAF, CH_CAPS, authed, plain } from '../helpers/chathistory-bed.js';
 
 /**
  * Redaction catch-up on the linked bed (fork 2b98f1d, 2026-09-21; design B
@@ -21,6 +23,16 @@ import {
  * Linked bed: the primary and the leaf both store the channel (a member on
  * each).  The leaf is SQUIT, a row is redacted on the primary, the leaf is
  * reconnected: its CH A S re-advertisement triggers the catch-up.
+ *
+ * W5 Task 5: applying a redaction stores no orphans and repeats nothing.
+ * The catch-up re-reads every redaction since the leaf's watermark (less a
+ * 60 s slack), so it returns the one the leaf already applied live: that
+ * one is not shown to the leaf's members again.  A second channel `o` has
+ * no leaf member when the hub's authenticated H speaks there, so its row N
+ * never reaches the leaf's store; the leaf's V joins afterwards.  N is
+ * redacted during the split, and its catch-up row is an orphan on the leaf:
+ * no REDACT row stored there and nothing shown to V.  A page on the leaf
+ * still shows N redacted, through federation (the hub holds both rows).
  */
 
 const CAPS = ['batch', 'server-time', 'message-tags', 'echo-message', 'draft/chathistory', 'draft/message-redaction'];
@@ -99,13 +111,21 @@ async function until<T>(what: string, fn: () => Promise<T>, ok: (v: T) => boolea
 
 describe('redaction catch-up after a split (linked bed)', () => {
   const clients: RawSocketClient[] = [];
+  const pool: string[] = [];
   const chan = `#rdc${Math.random().toString(36).slice(2, 7)}`;
+  /** No leaf member while H speaks there: N reaches the hub's store alone. */
+  const o = `#rdo${Math.random().toString(36).slice(2, 7)}`;
+  const nText = `orphan row ${Math.random().toString(36).slice(2, 6)}`;
   let speaker: RawSocketClient;
   let oper: RawSocketClient;
+  let witness: RawSocketClient;
+  let H: RawSocketClient;
+  let V: RawSocketClient;
+  let N: string;
   const rows: { id: string; text: string }[] = [];
 
   beforeAll(async () => {
-    const witness = await client(SECONDARY_SERVER, uniqueNick('rcw'));
+    witness = await client(SECONDARY_SERVER, uniqueNick('rcw'));
     clients.push(witness);
     witness.send(`JOIN ${chan}`);
     await sleep(800);
@@ -119,6 +139,16 @@ describe('redaction catch-up after a split (linked bed)', () => {
       await sleep(300);
     }
     await sleep(1500);
+    H = await authed(HUB, 'rch', pool);
+    clients.push(H);
+    H.send(`JOIN ${o}`);
+    await sleep(1000);
+    N = await say(H, o, nText);
+    await sleep(1000);
+    V = await plain(LEAF, 'rcv', CH_CAPS);
+    clients.push(V);
+    V.send(`JOIN ${o}`);
+    await sleep(1000);
     oper = await client(PRIMARY_SERVER, uniqueNick('rco'));
     clients.push(oper);
     oper.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
@@ -128,6 +158,8 @@ describe('redaction catch-up after a split (linked bed)', () => {
   afterAll(async () => {
     try { oper.send(`CONNECT ${SECONDARY_NAME}`); await sleep(3000); } catch { /* */ }
     for (const c of clients) { try { c.send('QUIT'); c.close(); } catch { /* */ } }
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
   });
 
   it('the leaf stores the rows and sees a live redaction', async () => {
@@ -142,6 +174,7 @@ describe('redaction catch-up after a split (linked bed)', () => {
     oper.send(`SQUIT ${SECONDARY_NAME} :redaction catch-up test`);
     await sleep(2500);
     speaker.send(`REDACT ${chan} ${rows[1].id} :while you were away`);
+    H.send(`REDACT ${o} ${N} :the leaf never had it`);
     await sleep(2000);
     /* the leaf still serves the row unredacted while split */
     expect(await pageView(SECONDARY_SERVER, chan, rows[1].id, rows[1].text)).toMatchObject({ contentVisible: true, redactRows: 0 });
@@ -155,4 +188,13 @@ describe('redaction catch-up after a split (linked bed)', () => {
     /* and the one it saw live is still exactly one row (idempotent replay) */
     expect(await pageView(SECONDARY_SERVER, chan, rows[0].id, rows[0].text)).toMatchObject({ contentVisible: false, redactRows: 1 });
   }, 180000);
+
+  it('a redaction the leaf applied live is not sent to its clients again at relink', () => {
+    expect(witness.allLines.filter(l => l.includes(` REDACT ${chan} ${rows[0].id}`)).length).toBe(1);
+  });
+
+  it('a catch-up row for a message the leaf never stored reaches no client', async () => {
+    expect(V.allLines.some(l => l.includes(` REDACT ${o} ${N}`))).toBe(false);
+    expect(await pageView(LEAF, o, N, nText)).toEqual({ contentVisible: false, redactRows: 1 });   // via federation
+  }, 30000);
 });
