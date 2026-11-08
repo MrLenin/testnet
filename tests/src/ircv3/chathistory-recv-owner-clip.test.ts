@@ -172,7 +172,8 @@ describe('chathistory receive windows: an owner eviction clips the open window',
 
       const evicted = s1!.deleted!.owner - s0!.deleted!.owner;
       expect(evicted, 'the drain evicted the flooder\'s oldest rows').toBeGreaterThanOrEqual(200);
-      expect(s1!.deleted!.oldest - s0!.deleted!.oldest, 'owner path only: no floor moved').toBe(0);
+      expect(s1!.deleted!.oldest - s0!.deleted!.oldest, 'owner path only: no oldest-overall eviction').toBe(0);
+      expect(s1!.deleted!.emergency - s0!.deleted!.emergency, 'owner path only: no emergency eviction').toBe(0);
       expect(await ownerBytes(op, floodOwner), 'trimmed to its share').toBeLessThanOrEqual(share);
 
       /* The first 100 rows (one a millisecond from `base`) were evicted, and
