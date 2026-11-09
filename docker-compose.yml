@@ -90,6 +90,7 @@ services:
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data:/home/nefarious/ircd/ssl
      - ./nefcores:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6667:6667
       - 0.0.0.0:6675:6675
@@ -101,6 +102,10 @@ services:
     env_file:
       - .env
       - .env.local
+    environment:
+      # valgrind (NEFARIOUS_VALGRIND=1) reads extra options from here: the
+      # bed's suppressions (third-party leaks only), see the file.
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious-init:
         condition: service_completed_successfully
@@ -172,6 +177,7 @@ services:
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data2:/home/nefarious/ircd/ssl
      - ./nefcores2:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6668:6667
       - 0.0.0.0:6698:6697
@@ -181,6 +187,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=2
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious:
         condition: service_healthy

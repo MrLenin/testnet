@@ -1,0 +1,19 @@
+# Valgrind suppressions for the bed's fork ircd containers (nefarious,
+# nefarious2), handed to valgrind through VALGRIND_OPTS in
+# docker-compose.yml, so the ircd image and its entrypoint stay as they are.
+# Keep each entry narrow: third-party only, with a known bound.
+
+# libssh2 keeps the server's auth-method list that libssh2_userauth_list()
+# returns, and libgit2 never frees it: one block (~44 bytes) per process,
+# on gitsync's first SSH clone (gitsync_clone -> git_clone ->
+# git_remote_connect_ext).  Third-party, bounded; nothing for the ircd to free.
+{
+   libssh2-userauth-list-under-libgit2-remote-connect
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:malloc
+   ...
+   fun:libssh2_userauth_list
+   ...
+   fun:git_remote_connect_ext
+}
