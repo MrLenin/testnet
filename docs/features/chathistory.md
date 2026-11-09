@@ -258,21 +258,34 @@ never the end tag. Pages over spans this server fully received ask nothing.
 `CHATHISTORY_FED_CHILDREN` (default on) turns the request off on a server, and
 takes `K` off its storage ad at its next link; it still answers requests.
 
-On any fan-out, a peer's row that is a reaction or REDACT of a row of the page
-is context, spliced after that row and never counted -- whether the peer
-declared it or not: a page keeps 64 declarations, and a child past them arrives
-bare (W5 Task 15). A reaction to a reaction stays a row, as does a copy of a
-local row. The context a page's peers send has a bound of its own (500),
-apart from the rows' (500): past it a child is dropped, which is never partial
-and never costs a row.
+A peer declares each context child (`CH C`) right before it sends it, and the
+page takes the declaration out when the row comes, so every declared child is
+spliced as context, however many one page has (W5 Task 15). A peer's own
+reaction inside its page's span is never declared and stays an ordinary row,
+at its own time, as on a local page. Only if a declaration is lost (64 in
+flight whose rows never came) does the page fall back to treating an
+undeclared reaction or REDACT whose parent is on the page as context. The
+context a page's peers send has a bound of its own (500), apart from the
+rows' (500): past it a child is dropped, which is never partial and never
+costs a row. A REDACT is never lost to a bound: its target is kept and still
+hidden, and if even that cannot be kept the page's peer rows are withheld
+(fail closed; partial when they were the page's own rows). A peer's row lost
+before it could be read (a full reassembly table, an undecodable line) makes
+the page partial, and a REDACT lost that way withholds the peer rows too.
 
 A page never shows what was redacted. Every message a REDACT on the page names
 is hidden, however many REDACTs the page carries; the reactions hung on a
-redacted message go with it (its REDACT stays); and a reaction shown as
-context, whose own REDACT is on the page only when its time is (context has no
-context of its own), is looked up in this server's store -- which holds every
-REDACT, a tombstone where the message is not held -- and hidden if it was
-redacted, or if the lookup cannot be read.
+redacted message go with it, as context or as rows of the page (its REDACT
+stays); a row whose children this server could not read is hidden; and a
+reaction shown as context, whose own REDACT is on the page only when its time
+is (context has no context of its own), is looked up in this server's store --
+which holds every REDACT, a tombstone where the message is not held -- and
+hidden if it was redacted, or if the lookup cannot tell (a read error). The
+reply index records which child is a REDACT, so the lookup reads the answer
+off the index however many reactions the reaction has; only entries an older
+build wrote are read row by row, at most 32 of them. A server with no store
+hides every such reaction. A store does not send a peer a context reaction it
+cannot show to be unredacted.
 
 The span a page claims runs from where it starts to where it stopped: its
 last row when it filled up, the far bound when the walk ran out. `LATEST`
