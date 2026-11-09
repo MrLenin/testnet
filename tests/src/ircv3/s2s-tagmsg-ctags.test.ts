@@ -37,14 +37,18 @@ import {
  * legacy peer that has no TAGMSG handler at all.
  *
  * After: the channel/DM origin and relay sites arm the new `,C`
- * override (`sendcmdto_set_s2s_client_tags`, consumed by
- * `sendcmdto_serv_butone_v3`) or route the DM through
+ * override (`sendcmdto_set_s2s_client_tags`, consumed by the channel
+ * sender -- `sendcmdto_serv_butone_v3` then, since W5 Task 13
+ * `sendcmdto_channel_serv_butone_v3`, which builds the same lines but
+ * sends them only toward IRCv3-aware links with a member of the channel
+ * behind them) or route the DM through
  * `sendcmdto_one_tags_with_client`, so client tags ride `,C` -- always
  * the last tag-region segment, per Task 4 -- instead of the body; the
  * channel relay also restates the origin's msgid via
  * `sendcmdto_set_s2s_cptr`. A DM TAGMSG is now gated on
  * `IsIRCv3Aware(cli_from(acptr))` at both the origin and relay sites,
  * so a legacy next hop gets nothing instead of a body it can't frame.
+ * Every channel case here has a member on the receiving server.
  */
 describe("TAGMSG client tags ride ,C; a DM TAGMSG only reaches an IRCv3-aware next hop (audit 0.1)", () => {
   const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));

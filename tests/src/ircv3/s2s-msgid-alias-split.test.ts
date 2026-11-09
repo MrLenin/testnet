@@ -29,7 +29,10 @@ import {
  *   link's stash still held P's previous line. A's message reached the
  *   leaf under the msgid of P's message, not the one A's echo carries.
  * - A channel TAGMSG from A goes out through `sendcmdto_serv_butone_v3`
- *   with the same tag source and leaked the same way.
+ *   (since W5 Task 13 `sendcmdto_channel_serv_butone_v3`, which builds
+ *   its lines the same way and sends them only toward links with a
+ *   member behind them -- the leaf has P and O) with the same tag source
+ *   and leaked the same way.
  *
  * Now an armed override wins, a link's stash is read only while that
  * link's line is being handled (`packet.c` marks the inbound link around

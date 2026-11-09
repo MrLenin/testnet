@@ -323,9 +323,9 @@ describe('chathistory receive windows: a page federates over spans this server d
     // 2026-11-08, option B).  Here the page's own span is inside the hub's
     // window, but the reaction came while the hub had no member: the page
     // fans out for its context (the STATS "context" count).  A channel
-    // TAGMSG reaches every IRCv3-aware server whatever its members, so the
-    // hub may hold the reaction already; what this case pins is the
-    // decision, and that the reaction is on the page either way.
+    // TAGMSG goes only toward links with a member behind them (W5 Task 13),
+    // so the hub, with no member then, was never sent the reaction and
+    // never stored it: the page gets it from the leaf.
     const opHub = track(await operOn(HUB));
     const chan = uniqueChannel('rwc');
     const id = uniqueId();
@@ -364,6 +364,21 @@ describe('chathistory receive windows: a page federates over spans this server d
       .find((x) => /^@[^ ]*batch=hist/.test(x) && / TAGMSG /.test(x) && x.includes(t('r')));
     expect(react, 'the reaction reaches the hub page as context').toBeTruthy();
     expect(react!).toMatch(/draft\/chathistory-context/);
+
+    // ... and the hub never stored it (W5 Task 13): its own page, with
+    // federation off, holds no line of the reaction.
+    const priorFed = await featureNow(opHub, 'CHATHISTORY_FEDERATION');
+    opHub.send('SET CHATHISTORY_FEDERATION FALSE');
+    await sleep(500);
+    try {
+      const start2 = h2.allLines.length;
+      await history(h2, `BEFORE ${chan} timestamp=${tMid} 50`);
+      const own = h2.allLines.slice(start2).filter((x) => /^@[^ ]*batch=hist/.test(x));
+      expect(own.filter((x) => x.includes(t('r'))), 'the hub stored no reaction').toEqual([]);
+    } finally {
+      opHub.send(`SET CHATHISTORY_FEDERATION ${priorFed}`);
+      await sleep(500);
+    }
   }, 90_000);
 
   it('a page whose context range was received is answered locally, with its end tag', async () => {
