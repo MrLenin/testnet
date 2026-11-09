@@ -134,6 +134,88 @@ CHATHISTORY LATEST #channel * 50
 :server BATCH -abc
 ```
 
+### TARGETS
+
+`CHATHISTORY TARGETS <timestamp> <timestamp> <limit>` lists the requester's
+**own** targets (W5 Task 11, 2026-11): the channels it is a member of now
+(an unjoined `+H` channel is not one of them, though anyone may read its
+history), and with `CHATHISTORY_PRIVATE` its PM conversations, each named
+after the other party (its live nick, else the nick its newest row
+carries, else its account; a pair whose other party is only a session id
+with no row here, or a service bot, is not listed). Each row carries the
+target's latest stored message time, network-wide: the latest over every
+store that answered. A server looks the requester's targets up one by one
+(one read per channel, the PM pairs through a per-identity index); it no
+longer walks every target it holds.
+
+It has the spec's BETWEEN semantics (`extensions/chathistory.md`: TARGETS
+"parameters have the same semantics as BETWEEN"):
+
+- **Both bounds are exclusive.** A target whose latest is exactly a bound
+  is not listed.
+- **The limit counts from the first argument, and the argument order is
+  the direction.** `TARGETS <older> <newer> N` pages forwards: the N
+  oldest after `<older>`. `TARGETS <newer> <older> N` pages backwards: the
+  N newest before `<newer>`.
+- **Rows are sent in ascending time order** either way, ties ordered by
+  the folded name, so the same request gives the same page.
+- **A group of targets with the same latest millisecond is never split at
+  the page's far edge**: the page runs on past `limit` to finish it (the
+  spec lets a server return more). The next page from that time then
+  starts exactly after the group: nothing is skipped and nothing repeats.
+  A page is never shorter than `limit` while more is eligible (a client
+  that stops on a short page, as goguma does, is right to).
+- Times compare as integers, so any year works as a bound (a start before
+  2001-09-09 or an end after 2286 used to list nothing and say so with
+  the end tag). A far-future newer bound is just a bound: pad it for clock
+  skew, as the spec's own example does (`now + 1 day` is fine).
+
+**Paging.** A target's latest only ever moves forwards (a new message,
+stored reaction, TOPIC or REDACT; the trim never lowers it). Paging
+forwards is therefore the exhaustive direction: a target that moves while
+a client pages is listed again later, never lost. Paging backwards suits
+a single "newest N" request (gamja; Seance since evilnet/seance#217): a
+target that moves above the cursor mid-way drops out of the remaining
+pages, and live delivery of the new message covers it.
+
+**The end tag.** `draft/chathistory-end` ("the next page will return an
+empty batch") is set only when nothing eligible lies beyond the page in its
+direction and every store that could hold one of the requester's targets
+answered in full.
+
+**Partial.** When a store's answer is known to be missing -- a storage
+server is away right now (the absence table below), a responder timed out
+or was split mid-query, a responder could not answer (`CH E ... U`), or no
+federation request slot was free -- the batch opener carries
+`evilnet.github.io/chathistory-partial` and never the end tag, as a
+`chathistory` batch does. A responder sends at most 500 rows (in-window
+rows nearest the first bound first); one that had more ends its answer `T`:
+the page then has no end tag, and is partial when it reaches past the last
+in-window row that responder sent.
+
+**Federation.** A server asks the storage peers whenever one could hold a
+newer stamp for one of the requester's targets than it does: with PM
+history on, always (a PM conversation is stored only where one of its
+parties had a connection); otherwise for a channel this server did not
+receive, or that a storage peer's absence crosses, from the channel's own
+latest here (or its creation) up to now.
+
+Changed 2026-11 (W5 Task 11; ircv3/ircv3-specifications#604): TARGETS used
+to return the newest `limit` targets whatever the argument order, newest
+first, with inclusive bounds, from a walk over every target on the server
+capped at three times the limit (so a requester with more targets got an
+alphabetical slice), and listed every `+H` channel to everyone. A client
+that sent the older bound first and relied on the newest `limit` must now
+send the newer bound first. Not built (waiting for the spec, #604): the
+latest msgid on each row, msgid references, the oldest message in the span.
+
+Limits: the cost is the requester's own targets, one read per channel and
+per PM conversation (a time-ordered per-identity index would bound it; not
+needed for any real account yet). A server holding none of a PM
+conversation's rows names it by the other party's account and drops it when
+that party has only a session id (the fix needs the responder to send the
+name: a new field).
+
 ### Completeness: the `evilnet.github.io/chathistory-partial` batch tag
 
 A store holds a channel's messages only for the time its server received
@@ -386,6 +468,9 @@ opener when any of these held when the answer was assembled:
 - the aggregate federation cap dropped rows from the merge;
 - no federation slot was free and the page fell back to local-only.
 
+(The `draft/chathistory-targets` batch carries the same tag on the same
+grounds: see TARGETS above.)
+
 The last three apply only to a page that fanned out for its own span. A page
 that fanned out for its context only is as complete as its local walk: a lost
 responder or a missing slot costs it context, never a row.
@@ -483,6 +568,7 @@ are not retroactive: rows skipped while a gate was on are gone.
 | Subcmd | Format | Purpose |
 |--------|--------|---------|
 | `Q` | `CH Q <target> <subcmd> <ref> <limit> <reqid>` | Query request |
+| `T` | `CH T <reqid> <target> <latest>` | TARGETS row (`CH Q * T`: the named requester's own targets; see `P10_PROTOCOL_REFERENCE.md`) |
 | `R` | `CH R <reqid> <msgid> <ts> <type> <sender> <acct> :<text>` | Response (plain text) |
 | `Z` | `CH Z <reqid> <msgid> <ts> <type> <sender> <acct> :<b64_zstd>` | Response (compressed) |
 | `B` | `CH B <reqid> <msgid> <ts> <type> <sender> <acct> [+] :<b64>` | Response (chunked) |

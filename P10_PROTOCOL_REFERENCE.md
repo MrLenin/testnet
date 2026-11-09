@@ -726,6 +726,53 @@ far store with no selector and matched every row.  An older middle hop
 still drops it (SKEW-SAFE: nothing new on the line).  Not reachable on
 prod today (the fork servers link directly).
 
+**TARGETS** (`T`; W5 Task 11, 2026-11) -- the named requester's own
+targets, with the client's TARGETS window:
+```
+[REQ]   CH Q * T <ts1>,<ts2> <limit> <reqid> <dest> * <P|F><yxx> 0 <A<account>|S<sessid>>
+          <ts1>,<ts2>  the client's two bounds as it sent them (ISO 8601), in its
+                       order: <ts1> is the first selector (the direction)
+          0            the type mask's slot (a responder parses parv[10] as a hex
+                       mask for every subcommand; 0 = all)
+          A<account> | S<sessid>
+                       the requester's identity (parv[11]): its account, else its
+                       session id
+[STORE] CH T <reqid> <target> <latest>      one per row; <target> is the folded
+                                            channel name or PM pair key, <latest>
+                                            its stamp ("sec.mmm")
+[STORE] CH E <reqid> <n> [T|U]
+```
+- The responder names the requester by `<P|F><yxx>` and the identity
+  token: the numeric's client when it carries that account (`A`) or that
+  session id with no account (`S`); for `S`, else the one non-alias user
+  carrying that session id (the numeric was reused, or `BX P` swapped it
+  in place). It cannot name one: `E <reqid> 0 U`. A request without the
+  token (an older origin) is resolved by the numeric alone, as before.
+- It sends that requester's own targets it holds a stamp for above the
+  window's lower bound (exclusive), compared as integer milliseconds: the
+  channels the requester is a member of that its access rules allow, and
+  (with `CHATHISTORY_PRIVATE`) the PM pairs one half of which is its
+  identity. In-window rows first, nearest `<ts1>` (ascending when `<ts1>` is
+  the older bound, else descending), then the **veto rows** -- at or past
+  the upper bound, which can only disqualify a target another store holds
+  in the window -- at most 500 lines, past that only to finish a group of
+  equal in-window stamps. `T` on the `E` when it cut. An unparsable span or
+  a read error answers `E <reqid> 0 U`. It never walks every target it
+  holds (it used to, capped at min(3 x limit, 500) in key order, veto rows
+  counted, bounds swapped).
+- The requester takes each target's maximum stamp over its own and every
+  answer, keeps the window (both bounds exclusive), and pages from `<ts1>`
+  (`docs/features/chathistory.md`, TARGETS). A responder lost (timeout,
+  SQUIT) or answering `U` makes the page partial; one answering `T`
+  withholds the end tag, and makes the page partial when the page reaches
+  past the last in-window row that responder sent (it sent no veto row).
+- The origin asks every storage peer whenever one could hold a newer
+  stamp for one of the requester's targets: with PM history on, always.
+- Skew: SKEW-SAFE lines (`CH T` and `CH E` unchanged; older responders
+  read only up to `<requester>`/`<mask>` in the T branch and ignore the
+  token). An older responder still answers with its capped key-order walk
+  and does not flag its cut, so both fork servers take this in one window.
+
 **Children request** (`K`, 2026-11-09, W5 Task 14) -- the context
 children (reactions, REDACTs) of named msgids:
 ```
@@ -906,7 +953,7 @@ and only query peers that advertised it.
 | `A` | AFTER | Messages after reference |
 | `R` | AROUND | Messages around reference |
 | `W` | BETWEEN | Messages between two references (federated 2026-08-30: second ref rides after dest numeric) |
-| `T` | TARGETS | Channels with recent activity (federated; latest may exceed the window as a veto row, see 2026-09-01 notes) |
+| `T` | TARGETS | The named requester's own targets above the window's lower bound, in-window rows first, veto rows last (W5 Task 11; see **TARGETS** above) |
 | `X` | EXACT | Exact message lookup by msgid (for federated REDACT) |
 | `S` | SEARCH | Federated search; the selectors are the trailing parameter |
 | `D` | (none) | Redaction catch-up scan, `CH Q * D <since_ms> <limit> <reqid> <dest>` |
@@ -2938,6 +2985,7 @@ In a network with mixed old/new servers:
 | 2.6 | November 2026 | CH W ordering and REDACT rule (W5 Task 5): a non-storing server sends CH W/WB ahead of the message's relay (a best effort); a write-forwarded REDACT is stored once, beside its message or as a tombstone (user decision 2026-11-08). RD and the federated REDACT lookup: every store keeps one REDACT row per message, beside it or as a tombstone, and the requester of a federated REDACT stores its own row (R23); corrected the two "the requester stores no row" lines. |
 | 2.7 | November 2026 | Federated rows keep their client-only tags (W5 Task 2): the `CH R` line and the first `CH B` line of a tagged row carry `@A<row time><row msgid>,C<tags>`; continuation `B` and `Z` unchanged (Z's record holds the tags); a middle hop forwards the tag region; the requester's merge hands a dropped duplicate's tags to an untagged kept row. SKEW-SAFE. |
 | 2.8 | November 2026 | The children request (W5 Task 14): `CH Q <target> K` asks a store for the context children (reactions, REDACTs) of the listed msgids on the `<reqid>K` reply leg, one `E` per store after the `*` line; `CH A S <days> [<features>]`, `K` = it answers; a CAPABILITY-GATED subcommand. A middle hop now forwards a `CH Q`'s trailing parameter (SEARCH selectors were dropped through a fork middle hop; SKEW-SAFE). |
+| 2.9 | November 2026 | TARGETS (W5 Task 11): `CH Q * T` carries the requester's identity after the type mask (`A<account>` / `S<sessid>`); the responder answers for that requester only (its channels and PM pairs above the window's lower bound, in-window rows first, veto rows last, at most 500 with `T` on `E` when it cut), `E 0 U` when it cannot name it; BETWEEN semantics on the requester (exclusive bounds, integer ms, direction by argument order); a responder's `T` or lost answer withholds the end tag / makes the page partial. SKEW-SAFE lines, one window for F1 and F2. |
 
 ---
 
@@ -2980,7 +3028,9 @@ pattern).
   so the requester takes the per-target max across servers and
   re-filters the merged list to the window before answering the client
   (`filter_targets_window`). Old responders omit veto rows, degrading
-  to the previous (admit-too-much) behavior.
+  to the previous (admit-too-much) behavior.  (Superseded by W5 Task 11,
+  2026-11: the responder sends the named requester's own targets, veto
+  rows last; see **TARGETS** under the CH section.)
 
 - `<start>`/`<end>`: epoch seconds of a CLOSED presence interval for
   `<account>` in `<channel>`.
