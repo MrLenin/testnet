@@ -21,6 +21,7 @@
  * `+`).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -166,5 +167,104 @@ describe('CLIENTTAGDENY follows the message-tags spec (hotfix 6)', () => {
     const line = await b.waitForLine(/ TAGMSG /, 8000);
     expect(tagOf(line, '+draft/language'), `+draft/language must be dropped (deny-all):\n${line}`).toBeUndefined();
     expect(tagOf(line, '+draft/react'), `+draft/react must pass (exempted):\n${line}`).toBe('z');
+  });
+});
+
+/**
+ * Fix round 1 (HIGH, blocker): init_isupport() (s_user.c) -- run at boot
+ * and unconditionally on every REHASH (s_conf.c rehash()) -- used to
+ * re-add FEAT_CLIENTTAGDENY's raw string verbatim, bypassing both the "+"
+ * normalisation and the #600 dedup that set_isupport_clienttagdeny()'s
+ * change notify applies.  A config-form "+draft/language" kept
+ * advertising "+draft/language" after every REHASH.
+ *
+ * This needs a value that SURVIVES a REHASH's feature_unmark()/
+ * feature_mark() pass (which resets any feature with no F: line back to
+ * its default) -- a runtime SET alone does not, since nothing re-marks
+ * it during the config re-read.  So this uses an actual `Features {}`
+ * config block, injected via the gitsync include every fork container
+ * mounts (same mechanism bouncer-self-ban.test.ts and
+ * bouncer-member-end-carry.test.ts use for a Kill/Operator block) --
+ * `data/ircd.conf` itself is never touched.  The include can be rewritten
+ * by a real gitsync pull at any time (GITSYNC_ENABLE/300s on the hub), so
+ * the window between append and cleanup is kept short, and a stray
+ * marked region a dead run left behind is swept in beforeAll/afterAll.
+ */
+describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 fix round 1, HIGH 1)', () => {
+  const HUB_CONTAINER = 'nefarious';
+  const HUB_INCLUDE = '/home/nefarious/ircd/gitsync/gitsync.conf';
+  const MARK_BEGIN = '\n# clienttagdeny-rehash begin\n';
+  const MARK_END = '# clienttagdeny-rehash end\n';
+
+  function readInclude(): string {
+    return execFileSync('docker', ['exec', HUB_CONTAINER, 'cat', HUB_INCLUDE], { encoding: 'utf8' });
+  }
+  function writeInclude(text: string): void {
+    execFileSync('docker', ['exec', '-i', HUB_CONTAINER, 'sh', '-c', `cat > ${HUB_INCLUDE}`],
+      { input: text, encoding: 'utf8' });
+  }
+  function withoutOurs(text: string): string {
+    let rest = text;
+    for (;;) {
+      const b = rest.indexOf(MARK_BEGIN);
+      if (b < 0) break;
+      const e = rest.indexOf(MARK_END, b);
+      const end = e < 0 ? rest.length : e + MARK_END.length;
+      rest = rest.slice(0, b) + rest.slice(end);
+    }
+    return rest;
+  }
+  function sweepStrayRegion(): void {
+    const before = readInclude();
+    const swept = withoutOurs(before);
+    if (swept !== before) writeInclude(swept);
+  }
+
+  const clients: RawSocketClient[] = [];
+  const track = (c: RawSocketClient): RawSocketClient => {
+    clients.push(c);
+    return c;
+  };
+  let opHub: RawSocketClient;
+
+  async function rehash(): Promise<void> {
+    opHub.clearRawBuffer();
+    opHub.send('REHASH');
+    await opHub.waitForLine(/ 382 /, 10_000);
+  }
+
+  beforeAll(async () => {
+    opHub = track(await operOn(PRIMARY_SERVER));
+    sweepStrayRegion();
+  });
+
+  afterAll(async () => {
+    sweepStrayRegion();
+    await rehash();
+    for (const c of clients) {
+      try {
+        c.send('QUIT');
+        c.close();
+      } catch {
+        /* already gone */
+      }
+    }
+  });
+
+  it('a config-form CLIENTTAGDENY value keeps the 005 in spec form across a REHASH', async () => {
+    const before = readInclude();
+    writeInclude(before + MARK_BEGIN + 'Features { "CLIENTTAGDENY" = "+draft/language"; };\n' + MARK_END);
+    try {
+      await rehash();
+
+      const { c: a } = await connect('ctdg');
+      track(a);
+      expect(ctdToken(a.allLines),
+        `005 must stay in spec form after a REHASH loaded the config value:\n${a.allLines.filter((l) => / 005 /.test(l)).join('\n')}`)
+        .toBe('draft/language');
+    } finally {
+      sweepStrayRegion();
+      await rehash();
+    }
   });
 });
