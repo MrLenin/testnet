@@ -359,8 +359,9 @@ one storage gate every channel row passes (`channel_store_wanted`, channel.c):
 messages, reactions (`TAGMSG`), multiline batches and every channel event alike;
 and the receive windows read the same rule (`channel_store_open`), so a span
 whose rows this rule refused is never answered locally as complete. The rule
-must be set the same on every storage server: one with it on refuses rows a
-peer without it keeps, and its windows then send those spans to the peers. Strict presence never gates storage: every
+should be set the same on every storage server. A mismatch is safe: a server
+with it on refuses rows a peer without it keeps, and its windows send those
+spans to the peers, so it only federates more. Strict presence never gates storage: every
 connection has a presence anchor (account or ephemeral session), so someone
 present can always retrieve. The sender counts as a member, so a user alone in
 a scratchpad channel keeps their own history. There is no sole-member cull: it
