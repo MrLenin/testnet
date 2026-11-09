@@ -29,7 +29,7 @@ import {
   releaseTestAccount,
   RawSocketClient,
 } from '../helpers/index.js';
-import { HUB, LEAF, CH_CAPS, authed, sleep } from '../helpers/chathistory-bed.js';
+import { HUB, LEAF, CH_CAPS, authed, sleep, tagOf } from '../helpers/chathistory-bed.js';
 import { linkFakeServer, type FakeServer } from '../helpers/fake-server.js';
 
 const RUN_RESTART = process.env.RUN_RESTART_TESTS === '1';
@@ -140,11 +140,22 @@ describe.skipIf(!RUN_RESTART)('a relayed channel TAGMSG / multiline goes only to
     const id = uniqueId();
     const from = fake.mark();
     lu.send(`@+draft/react=r-${id} TAGMSG ${chan}`);
+    const echo = await lu.waitForLine(new RegExp(`r-${id}.* TAGMSG `), 10_000);
+    const msgid = tagOf(echo, 'msgid');
+    expect(msgid, `Lu's echo carries the TAGMSG's msgid:\n${echo}`).toBeTruthy();
     await h.waitForLine(new RegExp(`r-${id}`), 10_000);
     await sendBatch(lu, h, chan, id);
     const lines = await fenceFake(h, chan, from);
 
-    expect(lines.filter((l) => tmFor(chan).test(l)), 'one TM').toHaveLength(1);
+    const tms = lines.filter((l) => tmFor(chan).test(l));
+    expect(tms, 'one TM').toHaveLength(1);
+    // The relay restates the origin's msgid in @A (after its 7-char time)
+    // and carries the reaction in ,C.
+    const tag = tms[0].split(' ', 1)[0];
+    expect(tag.startsWith('@A') && tag.slice(9).startsWith(msgid!),
+      `the TM's @A carries the origin's msgid ${msgid}:\n${tms[0]}`).toBe(true);
+    expect(/,C[^ ]*\+draft\/react=r-/.test(tag) && tag.includes(`r-${id}`),
+      `the TM's ,C carries the reaction:\n${tms[0]}`).toBe(true);
     const ml = lines.filter((l) => mlFor(chan).test(l));
     const frames = ml.map((l) => /,M([+.c-])([^, ]+)/.exec(l)).map((m) => (m ? [m[1], m[2]] : ['?', '?']));
     expect(frames.map((f) => f[0]), `the batch's lines:\n${ml.join('\n')}`).toEqual(['+', '.', '.', '-']);

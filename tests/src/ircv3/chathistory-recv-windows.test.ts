@@ -61,6 +61,7 @@ import {
   healLeaf,
 } from '../helpers/chathistory-bed.js';
 import { restoreLinks } from '../helpers/topology.js';
+import { setFeature } from '../helpers/trim-stats.js';
 import { LEAF_NAME } from '../helpers/s2s-wire.js';
 
 /** Cases that SQUIT the leaf run only under RUN_RESTART_TESTS=1, alone. */
@@ -368,16 +369,16 @@ describe('chathistory receive windows: a page federates over spans this server d
     // ... and the hub never stored it (W5 Task 13): its own page, with
     // federation off, holds no line of the reaction.
     const priorFed = await featureNow(opHub, 'CHATHISTORY_FEDERATION');
-    opHub.send('SET CHATHISTORY_FEDERATION FALSE');
-    await sleep(500);
+    await setFeature(opHub, 'CHATHISTORY_FEDERATION', 'FALSE');
+    expect(await featureNow(opHub, 'CHATHISTORY_FEDERATION'), 'federation off on the hub').toBe('FALSE');
     try {
       const start2 = h2.allLines.length;
       await history(h2, `BEFORE ${chan} timestamp=${tMid} 50`);
       const own = h2.allLines.slice(start2).filter((x) => /^@[^ ]*batch=hist/.test(x));
       expect(own.filter((x) => x.includes(t('r'))), 'the hub stored no reaction').toEqual([]);
     } finally {
-      opHub.send(`SET CHATHISTORY_FEDERATION ${priorFed}`);
-      await sleep(500);
+      await setFeature(opHub, 'CHATHISTORY_FEDERATION', priorFed);
+      expect(await featureNow(opHub, 'CHATHISTORY_FEDERATION'), 'federation restored').toBe(priorFed);
     }
   }, 90_000);
 

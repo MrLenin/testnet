@@ -349,7 +349,10 @@ describe('chathistory: one local-interest gate for every channel row a store rec
       const ops = [track(await operOn(HUB)), track(await operOn(LEAF))];
       const prior = await Promise.all(ops.map((op) => featureNow(op, 'CHATHISTORY_REQUIRE_AUTH')));
       try {
-        for (const op of ops) await setFeature(op, 'CHATHISTORY_REQUIRE_AUTH', 'TRUE');
+        for (const op of ops) {
+          await setFeature(op, 'CHATHISTORY_REQUIRE_AUTH', 'TRUE');
+          expect(await featureNow(op, 'CHATHISTORY_REQUIRE_AUTH'), 'REQUIRE_AUTH on').toBe('TRUE');
+        }
         await during();
       } finally {
         for (let i = 0; i < ops.length; i++) {
@@ -362,18 +365,18 @@ describe('chathistory: one local-interest gate for every channel row a store rec
       }
     }
 
-    /** H (hub, plain) creates `chan`; L (leaf, authed if `leafAuthed`) joins;
-     * with `plusH` H sets +H first.  Under REQUIRE_AUTH, H reacts and sets
-     * the topic; L sees both.  Returns each server's own page. */
-    async function reactAndTopic(opts: { leafAuthed: boolean; plusH: boolean }): Promise<{
+    /** H (hub, plain, multiline) creates `chan`; L (leaf, authed if
+     * `leafAuthed`) and K (leaf, plain) join; with `plusH` H sets +H first.
+     * Under REQUIRE_AUTH, H reacts, sets the topic, sends a 3-line multiline
+     * batch and kicks K; L sees all four.  Returns each server's own page. */
+    async function channelRows(opts: { leafAuthed: boolean; plusH: boolean }): Promise<{
       hub: string[];
       leaf: string[];
       id: string;
-      chan: string;
     }> {
       const chan = uniqueChannel('lia');
       const id = uniqueId();
-      const h = track(await plain(HUB, 'lih'));
+      const h = track(await plain(HUB, 'lih', [...CH_CAPS, 'draft/multiline']));
       h.send(`JOIN ${chan}`);
       await h.waitForJoin(chan);
       if (opts.plusH) {
@@ -383,45 +386,56 @@ describe('chathistory: one local-interest gate for every channel row a store rec
       const l = track(opts.leafAuthed ? await authed(LEAF, 'lil', pool) : await plain(LEAF, 'lil'));
       l.send(`JOIN ${chan}`);
       await l.waitForJoin(chan);
+      const k = track(await plain(LEAF, 'lik'));
+      k.send(`JOIN ${chan}`);
+      await k.waitForJoin(chan);
+      const kn = ownNick(k);
       await sleep(1000);
 
       await withRequireAuth(async () => {
         h.send(`@+draft/react=ra-${id} TAGMSG ${chan}`);
         h.send(`TOPIC ${chan} :ta-${id}`);
+        const ref = `ml${id.slice(0, 6)}`;
+        h.send(`BATCH +${ref} draft/multiline ${chan}`);
+        for (const s of ['mla', 'mlb', 'mlc']) h.send(`@batch=${ref} PRIVMSG ${chan} :${s}-${id}`);
+        h.send(`BATCH -${ref}`);
+        h.send(`KICK ${chan} ${kn} :ka-${id}`);
         await l.waitForLine(new RegExp(`ra-${id}`), 10000);
         await l.waitForLine(new RegExp(` TOPIC ${esc(chan)} :ta-${id}`, 'i'), 10000);
+        await l.waitForLine(new RegExp(`mlc-${id}`), 10000);
+        await l.waitForLine(new RegExp(` KICK ${esc(chan)} ${kn} :ka-${id}`, 'i'), 10000);
         await sleep(500);
       });
-      return { hub: await localPage(HUB, chan), leaf: await localPage(LEAF, chan), id, chan };
+      return { hub: await localPage(HUB, chan), leaf: await localPage(LEAF, chan), id };
     }
 
-    const reacts = (page: string[], id: string) =>
-      page.filter((l) => / TAGMSG /.test(l) && l.includes(`ra-${id}`));
-    const topics = (page: string[], id: string) =>
-      page.filter((l) => / TOPIC /.test(l) && l.includes(`ta-${id}`));
+    /** How many rows of each kind `page` holds: the reaction, the TOPIC,
+     * the multiline batch's lines (a page client without draft/multiline
+     * gets each line as its own PRIVMSG) and the KICK. */
+    const kinds = (page: string[], id: string) => ({
+      react: page.filter((l) => / TAGMSG /.test(l) && l.includes(`ra-${id}`)).length,
+      topic: page.filter((l) => / TOPIC /.test(l) && l.includes(`ta-${id}`)).length,
+      multiline: page.filter((l) => / PRIVMSG /.test(l) && /ml[abc]-/.test(l) && l.includes(id)).length,
+      kick: page.filter((l) => / KICK /.test(l) && l.includes(`ka-${id}`)).length,
+    });
+    const none = { react: 0, topic: 0, multiline: 0, kick: 0 };
+    const all = { react: 1, topic: 1, multiline: 3, kick: 1 };
 
-    it('a TAGMSG and a TOPIC in an unauthenticated, non-+H channel are stored nowhere', async () => {
-      const { hub, leaf, id } = await reactAndTopic({ leafAuthed: false, plusH: false });
-      expect(reacts(hub, id), 'the origin (hub) stored no reaction').toEqual([]);
-      expect(topics(hub, id), 'the origin (hub) stored no TOPIC').toEqual([]);
-      expect(reacts(leaf, id), 'the leaf stored no reaction').toEqual([]);
-      expect(topics(leaf, id), 'the leaf stored no TOPIC').toEqual([]);
+    it('a TAGMSG, a TOPIC, a multiline batch and a KICK in an unauthenticated, non-+H channel are stored nowhere', async () => {
+      const { hub, leaf, id } = await channelRows({ leafAuthed: false, plusH: false });
+      expect({ hub: kinds(hub, id), leaf: kinds(leaf, id) },
+        `the hub (origin) and the leaf stored none of them:\n${hub.join('\n')}\n--\n${leaf.join('\n')}`)
+        .toEqual({ hub: none, leaf: none });
     }, 90_000);
 
-    it('+H: the same TAGMSG and TOPIC are stored on both servers', async () => {
-      const { hub, leaf, id } = await reactAndTopic({ leafAuthed: false, plusH: true });
-      expect(reacts(hub, id)).toHaveLength(1);
-      expect(topics(hub, id)).toHaveLength(1);
-      expect(reacts(leaf, id)).toHaveLength(1);
-      expect(topics(leaf, id)).toHaveLength(1);
+    it('+H: the same rows are stored on both servers', async () => {
+      const { hub, leaf, id } = await channelRows({ leafAuthed: false, plusH: true });
+      expect({ hub: kinds(hub, id), leaf: kinds(leaf, id) }).toEqual({ hub: all, leaf: all });
     }, 90_000);
 
-    it('an authenticated member present: the same TAGMSG and TOPIC are stored on both servers', async () => {
-      const { hub, leaf, id } = await reactAndTopic({ leafAuthed: true, plusH: false });
-      expect(reacts(hub, id)).toHaveLength(1);
-      expect(topics(hub, id)).toHaveLength(1);
-      expect(reacts(leaf, id)).toHaveLength(1);
-      expect(topics(leaf, id)).toHaveLength(1);
+    it('an authenticated member present: the same rows are stored on both servers', async () => {
+      const { hub, leaf, id } = await channelRows({ leafAuthed: true, plusH: false });
+      expect({ hub: kinds(hub, id), leaf: kinds(leaf, id) }).toEqual({ hub: all, leaf: all });
     }, 90_000);
   });
 });
