@@ -159,13 +159,22 @@ are relayed to: a local user, a local bouncer alias or a local held ghost --
 never a remote alias membership, a deaf (`+d`) member, or a member with any
 positive `SILENCE` mask (the sender's server skips those, and which senders a
 member silences is not something a window can record). They open and close
-with membership and those two modes only -- a stored row, a REDACT kept as a
-tombstone for a message this server never held included, never opens one. A
-window opens when the first such member joins (at the channel's creation when
-that member, with its own devices, created the channel; else 30 s after now,
-since a relay sent before the JOIN reached its sender is not routed here) and
-closes when the last one leaves, 30 s back from then (a relay still in flight
-can carry earlier times), so a stay shorter than that leaves no window. Both
+with membership and those two modes -- a stored row, a REDACT kept as a
+tombstone for a message this server never held included, never opens one --
+and with the channel's own storage rule (W5 Task 13 R43): a window is open
+only while the store keeps the channel's rows at all (`channel_store_open`:
+not `+P`, and with `CHATHISTORY_REQUIRE_AUTH` on, an authenticated member or
+`+H`). That rule is channel state every server holds, but a row that crosses
+a change of it made on another server (the channel's first authenticated
+member arriving, its last leaving, `±H`, `±P`) is judged on either side of
+the change, so the window opens and closes on those changes too, and on a
+`SET CHATHISTORY_REQUIRE_AUTH`. A window opens when the first such member
+joins or the rule starts to hold (at the channel's creation when that member,
+with its own devices, created the channel and the rule has held since; else
+30 s after now, since a relay sent before the change reached its sender is not
+routed or kept here) and closes when the last one leaves or the rule stops
+holding, 30 s back from then (a relay still in flight can carry earlier
+times), so a stay shorter than that leaves no window. Both
 30 s margins assume that an event reaches and is processed by every server
 within 30 s; a sender whose main loop stalls longer than that can break them.
 A channel row this server received but could not store (a failed write) drops
@@ -347,7 +356,11 @@ anyone retrieve is not stored. With `CHATHISTORY_REQUIRE_AUTH` on, a row sent
 into a channel with no authenticated member (`authusers == 0`) is skipped
 unless the channel is `+H` public-history. Since W5 Task 13 this is part of the
 one storage gate every channel row passes (`channel_store_wanted`, channel.c):
-messages, reactions (`TAGMSG`), multiline batches and every channel event alike. Strict presence never gates storage: every
+messages, reactions (`TAGMSG`), multiline batches and every channel event alike;
+and the receive windows read the same rule (`channel_store_open`), so a span
+whose rows this rule refused is never answered locally as complete. The rule
+must be set the same on every storage server: one with it on refuses rows a
+peer without it keeps, and its windows then send those spans to the peers. Strict presence never gates storage: every
 connection has a presence anchor (account or ephemeral session), so someone
 present can always retrieve. The sender counts as a member, so a user alone in
 a scratchpad channel keeps their own history. There is no sole-member cull: it
