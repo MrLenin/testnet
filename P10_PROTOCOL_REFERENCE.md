@@ -730,15 +730,17 @@ prod today (the fork servers link directly).
 targets, with the client's TARGETS window:
 ```
 [REQ]   CH Q * T <ts1>,<ts2> <limit> <reqid> <dest> * <P|F><yxx> 0 <A<account>|S<sessid>>
-          <ts1>,<ts2>  the client's two bounds as it sent them (ISO 8601), in its
-                       order: <ts1> is the first selector (the direction)
+          <ts1>,<ts2>  the client's two bounds forwarded unchanged, in its order --
+                       ISO 8601, or "sec[.mmm]" when that is what the client sent;
+                       <ts1> is the first selector (the direction)
           0            the type mask's slot (a responder parses parv[10] as a hex
                        mask for every subcommand; 0 = all)
           A<account> | S<sessid>
                        the requester's identity (parv[11]): its account, else its
                        session id
-[STORE] CH T <reqid> <target> <latest>      one per row; <target> is the folded
-                                            channel name or PM pair key, <latest>
+[STORE] CH T <reqid> <target> <latest>      one per row; <target> is the channel's
+                                            name (its current spelling) or the PM
+                                            pair key (folded, as stored); <latest>
                                             its stamp ("sec.mmm")
 [STORE] CH E <reqid> <n> [T|U]
 ```
@@ -748,6 +750,8 @@ targets, with the client's TARGETS window:
   carrying that session id (the numeric was reused, or `BX P` swapped it
   in place). It cannot name one: `E <reqid> 0 U`. A request without the
   token (an older origin) is resolved by the numeric alone, as before.
+  A store whose PM pair index could not be rebuilt at its start answers
+  `E <reqid> 0 U` while PM history is on: its answer could lack pairs.
 - It sends that requester's own targets it holds a stamp for above the
   window's lower bound (exclusive), compared as integer milliseconds: the
   channels the requester is a member of that its access rules allow, and
@@ -764,8 +768,10 @@ targets, with the client's TARGETS window:
   answer, keeps the window (both bounds exclusive), and pages from `<ts1>`
   (`docs/features/chathistory.md`, TARGETS). A responder lost (timeout,
   SQUIT) or answering `U` makes the page partial; one answering `T`
-  withholds the end tag, and makes the page partial when the page reaches
-  past the last in-window row that responder sent (it sent no veto row).
+  withholds the end tag, and -- when it sent no veto row, so it cut among
+  its in-window rows -- makes the page partial when the page reaches past
+  the last in-window row that responder sent or claims the rest of the
+  window (nothing eligible beyond it).
 - The origin asks every storage peer whenever one could hold a newer
   stamp for one of the requester's targets: with PM history on, always.
 - Skew: SKEW-SAFE lines (`CH T` and `CH E` unchanged; older responders

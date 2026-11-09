@@ -140,9 +140,12 @@ CHATHISTORY LATEST #channel * 50
 **own** targets (W5 Task 11, 2026-11): the channels it is a member of now
 (an unjoined `+H` channel is not one of them, though anyone may read its
 history), and with `CHATHISTORY_PRIVATE` its PM conversations, each named
-after the other party (its live nick, else the nick its newest row
-carries, else its account; a pair whose other party is only a session id
-with no row here, or a service bot, is not listed). Each row carries the
+after the other party from the newest rows this server stores of it: the
+nick the other party's newest row carries (that same session's current
+nick while it is still connected), else the nick the requester addressed,
+else the other party's account -- never another live client's nick. A
+pair whose other party is only a session id with no row here, or a
+service bot, is not listed. Each row carries the
 target's latest stored message time, network-wide: the latest over every
 store that answered. A server looks the requester's targets up one by one
 (one read per channel, the PM pairs through a per-identity index); it no
@@ -190,8 +193,13 @@ federation request slot was free -- the batch opener carries
 `evilnet.github.io/chathistory-partial` and never the end tag, as a
 `chathistory` batch does. A responder sends at most 500 rows (in-window
 rows nearest the first bound first); one that had more ends its answer `T`:
-the page then has no end tag, and is partial when it reaches past the last
-in-window row that responder sent.
+the page then has no end tag, and when that responder cut before any of its
+veto rows, the page is partial if it reaches past the last in-window row
+that responder sent or claims the rest of the window (nothing eligible
+beyond it). A server whose PM conversation index could not be rebuilt at
+its start (logged) answers every TARGETS that lists PM conversations
+partial -- and a peer's request `U` -- until a start whose rebuild
+completes.
 
 **Federation.** A server asks the storage peers whenever one could hold a
 newer stamp for one of the requester's targets than it does: with PM
@@ -481,6 +489,20 @@ rows are a durable answer for the span they cover, whether or not the end tag
 is present (the end tag still means only "the walk was exhausted"). A local
 scan-cap truncation is not partial: it stops early but leaves no hole inside
 the rows returned.
+
+**Decommissioning a store.** An absence that is still open never ages out:
+it closes only when a server with the same numeric links again and
+advertises storage (once its burst has ended), and the table lives in
+memory, so a fork server's restart clears it. A store removed from the
+network for good therefore stays "away right now" on every remaining fork
+server that saw it: every `TARGETS` (with `CHATHISTORY_PRIVATE` on), and
+every page whose span reaches past the moment the store left -- any
+`LATEST`, and any `BEFORE`/`AFTER`/`BETWEEN`/`AROUND` reaching that far --
+is answered `evilnet.github.io/chathistory-partial` with no end tag, for
+as long as that server runs. To decommission a store: SQUIT it for good,
+then restart each remaining fork server in a maintenance window (or link a
+storage server under the removed store's numeric). An operator command to
+forget a store is registered, not built.
 
 Limits: the absence table is per origin, so a server that never saw a store's
 ad cannot flag its absence (wave-3 re-flooding makes that rare after the first
