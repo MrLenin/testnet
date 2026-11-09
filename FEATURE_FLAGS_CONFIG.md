@@ -216,6 +216,7 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 | `FEAT_CHATHISTORY_ADVERTISE_PM` | FALSE | Include `pm=` in capability value |
 | `FEAT_CHATHISTORY_PM_NOTICE` | FALSE | Send policy notice on connect |
 | `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S chathistory queries to other servers |
+| `FEAT_CHATHISTORY_FED_CHILDREN` | TRUE | A federated channel page asks the stores that advertise `K` for the context children (reactions, REDACTs) of its own rows whose `[row, now]` this server did not receive (`CH Q K`, W5 Task 14), and this server's `CH A S` carries `K`. FALSE stops the requests and drops `K` from the ad at the next link; the server still answers requests. An operator off switch. |
 | `FEAT_CHATHISTORY_TIMEOUT` | 5 | Seconds to wait for S2S federation responses |
 | `FEAT_CHATHISTORY_STORE` | TRUE | Actually store messages locally to RocksDB |
 | `FEAT_CHATHISTORY_WRITE_FORWARD` | TRUE | Forward writes to storage servers (Phase 4 federation) |
@@ -537,6 +538,7 @@ features {
     "CHATHISTORY_RETENTION" = "7";
     "CHATHISTORY_PRIVATE" = "FALSE";
     "CHATHISTORY_FEDERATION" = "TRUE"; # Enable S2S chathistory queries
+    "CHATHISTORY_FED_CHILDREN" = "TRUE"; # Ask K-capable stores for the children of a page's rows
     "CHATHISTORY_TIMEOUT" = "5";       # Seconds to wait for S2S responses
     "CHATHISTORY_STORE" = "TRUE";      # Store messages locally (FALSE = relay-only)
 

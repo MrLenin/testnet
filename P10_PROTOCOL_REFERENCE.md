@@ -705,7 +705,7 @@ The S2S format is optimized for efficiency (single-char subcmd, compact referenc
          A message's history row and its live @time carry the origin's stamp (the S2S tag
          time, else the HLC mint time of its msgid), never the receiving server's clock.
 
-[SERVER] CH Q <target> <subcmd> <ref> <limit> <reqid> [<dest_numeric> [<ref2> [<requester>]]]
+[SERVER] CH Q <target> <subcmd> <ref> <limit> <reqid> [<dest_numeric> [<ref2> [<requester> [<mask> [:<trailing>]]]]]
          <ref2>       second reference (BETWEEN/W); "*" when absent but <requester> follows
          <requester>  P<yxx> | F<yxx> — the requesting client's numeric (2026-09-02, presence-aware
                       paging): a storage server walks with that client's replicated ACCOUNT
@@ -713,7 +713,66 @@ The S2S format is optimized for efficiency (single-char subcmd, compact referenc
                       client asked for ":full" (responder applies has_ops_override itself).
                       Session-anchored or unresolvable requesters get the unfiltered walk and
                       the origin post-filters. Older responders ignore both trailing params.
+         <mask>       the row types the requester can receive (hex, bit = 1 << type; 0 = all)
+         <trailing>   SEARCH (S): the selectors; the children request (K): the msgid list
 ```
+
+**Middle hop** (2026-11-09, W5 Task 14).  A destination-addressed `CH Q`
+that is not for this server is forwarded toward `<dest_numeric>` with
+every parameter it carried, `<trailing>` included.  Until W5 Task 14 a
+middle hop re-emitted the parameters only up to `<mask>` and dropped
+`<trailing>`, so a SEARCH relayed through a fork middle hop reached the
+far store with no selector and matched every row.  An older middle hop
+still drops it (SKEW-SAFE: nothing new on the line).  Not reachable on
+prod today (the fork servers link directly).
+
+**Children request** (`K`, 2026-11-09, W5 Task 14) -- the context
+children (reactions, REDACTs) of named msgids:
+```
+[REQ]   CH Q <target> K <+|*> <cap> <reqid>K <dest> * <P|F><yxx> <mask> :<msgid> [<msgid> ...]
+          <+|*>  + = more K lines of this request follow to this store; * = the last
+          <cap>  the most children the requester takes (500)
+[STORE] CH C <reqid>K <parent> <child> [:<child's client tags>]   } per child of each listed
+[STORE] CH R|Z|B <reqid>K <child> ...                              } msgid, as page context
+[STORE] CH E <reqid>K <n> [U]                                      after the * line only
+```
+- A channel page federated by the requester lists its own rows whose
+  context range `[row, now]` it did not receive (or that meets a storage
+  peer's absence) -- checked newest first, the first such row taking
+  every older one -- and sends them, in parallel with the page query, to
+  every store whose `CH A S` carried `K` (below), whatever the page's
+  retention filter (a child's time is not its parent's).  Channel pages
+  only; not TARGETS, SEARCH, X, D or the bouncer replay.
+- A store answers from its reply index, which is keyed by the parent's
+  msgid and written when the child is stored: it answers for a parent it
+  never held.  The children are found exactly as a local page attaches
+  context (a TAGMSG or REDACT, in time order), filtered by `<mask>` and
+  the typing-only veto, at most `min(<cap>, 500)` per line, each after a
+  `CH C` naming the msgid it was asked about.  No presence filter: the
+  requester filters every row it is sent, as for page context.
+- Stateless per line: each line is answered as it arrives and one `E`
+  follows the `*` line (P10 is FIFO per link and the path is fixed).
+  `U` only there (no store).  A `K` with no destination is ignored, never
+  propagated.  One whose list an older middle hop dropped is answered with
+  nothing, then `E`.
+- The replies are their own leg: the requester tells `<reqid>K` from
+  `<reqid>` (a minted reqid ends in a digit) and never lets a children
+  reply touch the page's count, truncation or partial state: a lost, cut
+  or unanswered children leg costs the page context, never a row, and
+  that is not partial.  The children are spliced after their parents
+  like page context -- once, uncounted -- and reach the client through
+  the same redaction, strict-presence and capability filters.
+- A middle hop relays the replies by the reqid's first two characters, as
+  every reply.
+- Lines are packed to fit 510 bytes: about 28 compact msgids per line on
+  a 30-character channel, 16 at worst (a 200-character channel and a long
+  reqid).
+
+Skew class: CAPABILITY-GATED -- `K` goes only to a store whose `CH A S`
+carried the `K` letter.  An older store neither advertises nor is asked;
+an older requester never asks.  An older middle hop drops the letter on
+relay (the store behind it looks K-less) and drops the list (answered
+empty).
 
 **Response** - Send messages back to requester:
 ```
@@ -810,6 +869,10 @@ any other letter, so an older requester reads a lone `U` exactly as it
 reads a bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to
 begin with.
 
+A children request (`CH Q K`, W5 Task 14) gets ONE `E <reqid>K <n> [U]`
+per store, after its last (`*`) line.  Its flags are logged by the
+requester, never applied: they concern context, which is never partial.
+
 **Rule for new CH subcommands vs. new CH E flags.** A new letter in the
 *flags* slot of an existing response (`T`, now `U`) ships RECEIVER-FIRST,
 because every build already scans that slot character-by-character and
@@ -836,6 +899,9 @@ and only query peers that advertised it.
 | `W` | BETWEEN | Messages between two references (federated 2026-08-30: second ref rides after dest numeric) |
 | `T` | TARGETS | Channels with recent activity (federated; latest may exceed the window as a veto row, see 2026-09-01 notes) |
 | `X` | EXACT | Exact message lookup by msgid (for federated REDACT) |
+| `S` | SEARCH | Federated search; the selectors are the trailing parameter |
+| `D` | (none) | Redaction catch-up scan, `CH Q * D <since_ms> <limit> <reqid> <dest>` |
+| `K` | (none) | Children request: the context children of the listed msgids, on the `<reqid>K` leg; only to a store whose `CH A S` carried `K` (W5 Task 14) |
 
 #### S2S Reference Format
 
@@ -961,8 +1027,17 @@ Servers advertise their storage capabilities and channel coverage to enable inte
 
 **Storage Advertisement** (sent at BURST):
 ```
-[SERVER] CH A S <retention_days>
+[SERVER] CH A S <retention_days> [<features>]
 ```
+`<features>` (2026-11-09, W5 Task 14): letters, any order, unknown ones
+ignored, so later features add letters.  `K` = this store answers the
+children request (`CH Q K`); a server sends it unless its
+`CHATHISTORY_FED_CHILDREN` is off (it answers `K` regardless).  The
+receiver replaces the ad's letters on every `CH A S` (never OR'd), and
+relays and re-floods them with the ad; `STATS chathistoryads` shows them
+as ` features=K` after `(updated ...)`.  An older receiver reads only
+`<retention_days>`; an older middle hop relays and re-floods
+`A S <days>` without them.
 
 **Retention Update** (sent on REHASH if retention changed):
 ```
@@ -2850,6 +2925,7 @@ In a network with mixed old/new servers:
 | 2.5 | November 2026 | Federated REDACT (W5 Task 4): `CH Q X` now runs on a local miss too, not only on a server without a store; the X responder strips the `M` of its reference (it never did, so every X lookup answered `E 0`); an X reply carries the row's context children after it (`CH C` + rows), and a REDACT among them marks an idempotent repeat; a read error answers `E 0 U`; corrected "does not cascade" (a dest-less CH Q is forwarded to the responder's other storage links) and "deletes from local store" (the requester stores no row). |
 | 2.6 | November 2026 | CH W ordering and REDACT rule (W5 Task 5): a non-storing server sends CH W/WB ahead of the message's relay (a best effort); a write-forwarded REDACT is stored once, beside its message or as a tombstone (user decision 2026-11-08). RD and the federated REDACT lookup: every store keeps one REDACT row per message, beside it or as a tombstone, and the requester of a federated REDACT stores its own row (R23); corrected the two "the requester stores no row" lines. |
 | 2.7 | November 2026 | Federated rows keep their client-only tags (W5 Task 2): the `CH R` line and the first `CH B` line of a tagged row carry `@A<row time><row msgid>,C<tags>`; continuation `B` and `Z` unchanged (Z's record holds the tags); a middle hop forwards the tag region; the requester's merge hands a dropped duplicate's tags to an untagged kept row. SKEW-SAFE. |
+| 2.8 | November 2026 | The children request (W5 Task 14): `CH Q <target> K` asks a store for the context children (reactions, REDACTs) of the listed msgids on the `<reqid>K` reply leg, one `E` per store after the `*` line; `CH A S <days> [<features>]`, `K` = it answers; a CAPABILITY-GATED subcommand. A middle hop now forwards a `CH Q`'s trailing parameter (SEARCH selectors were dropped through a fork middle hop; SKEW-SAFE). |
 
 ---
 

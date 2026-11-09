@@ -236,6 +236,28 @@ other fan-out merges the peers' rows; a merged `AROUND` page is then cut on its
 reference as a local one is (half the limit before it, the reference and what
 follows after), not to the newest rows.
 
+A peer declares context only for rows of its own page, and a peer that never
+held a row cannot know its children belong on this page. So a channel page that
+fans out also asks for the children of its own rows directly (the children
+request, `CH Q K`; W5 Task 14): it lists the rows whose context range
+`[row, now]` this server did not receive -- checked newest first, the first
+such row taking every older one -- and sends them, beside the page query, to
+every store that advertised it answers such requests (`K` on its storage ad).
+A store finds the children by their parent's msgid in its reply index, which
+it writes when it stores the child, so it answers for rows it never held: a
+reaction said on one server while the other had no member, to a message only
+the other holds, now reaches the other's pages. Every store that answers is
+asked whatever the page's retention filter (a reaction can be much newer than
+its message). The children are spliced in after their parents like any context
+-- once, never counted against the limit -- and pass the same filters as
+context attached locally: a REDACT hides its parent, strict presence judges
+each child by its own time (a reaction does not inherit its parent's
+visibility), and the client's caps decide which kinds it sees. A store that
+does not answer, or answers late, costs the page context only: never partial,
+never the end tag. Pages over spans this server fully received ask nothing.
+`CHATHISTORY_FED_CHILDREN` (default on) turns the request off on a server, and
+takes `K` off its storage ad at its next link; it still answers requests.
+
 The span a page claims runs from where it starts to where it stopped: its
 last row when it filled up, the far bound when the walk ran out. `LATEST`
 starts at now (`[oldest row, now]` when full, `[anchor or open, now]` when
@@ -279,6 +301,14 @@ walks were wider than the page's own: under strict presence a responder
 filters only by account presence, so a requester with no account gets the
 peers' unfiltered rows; and a peer's presence records, replicated by
 observation, can differ from this server's.
+
+The next line, `Federation children: asked N (lines N), rows N, dropped N,
+unanswered N`, counts the children request since the server started: the
+stores asked and the lines sent them; the children kept, and those dropped
+(past the request's cap of 500, with no parent, or not a reaction or REDACT);
+and the stores that had not answered when the request timed out.
+`STATS chathistoryads` shows a store's letters after its retention, as
+` features=K` when it answers the children request.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:
