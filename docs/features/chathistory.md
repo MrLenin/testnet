@@ -349,7 +349,9 @@ page fans out and is complete. The row ages out as a closed absence does:
 once this store's own floor (retention, eviction) has passed the time it
 last had a peer, no page can lack that peer's rows from then (never with
 unlimited retention and no eviction floor). A server that never had a
-storage peer has no such row and is unaffected.
+storage peer has no such row and is unaffected. The row is first written when
+a storage peer links under a Push F build, so each server's first restart after
+the Push F deploy (before any peer has linked under it) is not yet covered.
 
 **Federation off.** With `CHATHISTORY_FEDERATION` off while a storage peer
 is linked, a page that would have asked it -- for its own span: unreceived,
@@ -491,7 +493,8 @@ Netsplits are tracked separately:
 
 `STATS chathistory` reports `Federation: started N (unreceived N, short N,
 absence N, context N), slot misses N, window misses N`: the pages this server fanned out since it started,
-by reason; those that wanted to but found no request slot free; and the pages
+by reason (since W5 Push F this includes bouncer catch-up legs, under the
+unreceived and absence reasons); those that wanted to but found no request slot free; and the pages
 fanned out for their context only whose peers held a row inside the page's
 own span that this store lacks. That span was received, so such a row is a
 sign -- not proof -- that a receive window claimed what this server did not
@@ -614,7 +617,11 @@ the storage peers, and the answer is merged by the same chain the storeless
 auto-replay uses (merge, context, the redaction filters, presence). The
 catch-up waits for each federated leg before it reads the next channel, so
 the order and batching are as before; a leg answered within
-`CHATHISTORY_TIMEOUT` costs that much delay at most. A peer's rows at or
+`CHATHISTORY_TIMEOUT` costs that much delay at most -- normally one round
+trip, but with a lagging peer N federated channels can take N times the
+timeout, and meanwhile the outer `bouncer-replay` batch stays open, so live
+lines for channels not yet replayed can arrive before their replay. Each
+federated leg holds one of the 64 request slots until it ends. A peer's rows at or
 before the ATTACH cursor's own row are dropped (the client saw them). The
 leg's batch carries the end tag when the merged page is complete, and
 `evilnet.github.io/chathistory-partial` (no end tag) when a responder was cut
@@ -693,8 +700,9 @@ messages and `P10_PROTOCOL_REFERENCE.md`.
 **Topology limit: W5 federation is built for exactly TWO directly linked fork
 stores.** A third fork store is blocked by registered items: T9 C3 (a storage
 peer first seen after boot brings no absence), F-5 (a parent only a peer holds,
-whose child sits on a third store, is never fetched), N5 (an intermediate
-fork server's `DETACH` forwarding) and Push C M3. Do not link a third fork
+whose child sits on a third store, is never fetched), N5 (the single global
+REDACT catch-up watermark, which a third store's catch-up at its end of burst
+would read after another store's catch-up had moved it) and Push C M3. Do not link a third fork
 store until they are fixed.
 
 ### Build points
