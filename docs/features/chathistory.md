@@ -177,9 +177,11 @@ federates. The trim narrows the windows too: nothing at or below the
 store's own floor (retention, and the coverage floor eviction leaves) counts
 as received -- and that floor never goes down: a store keeps the highest floor
 it has applied, across restarts too, so raising retention, setting it to 0 or a
-clock stepped back never makes deleted rows look received again; nor does it
-pass now (a clock stepped forward or a stored floor from the future is cut to
-now and logged) -- and an
+clock stepped back never makes deleted rows look received again. A run never
+raises it past now (a floor past now raises it only to now, logged); at boot a
+stored floor beyond the last run's heartbeat (plus two minutes) and this run's
+now is corrupt and is cut and logged, while one above a clock that is merely
+behind is kept -- and an
 over-share owner's eviction in a channel clips its windows up to the newest row
 it deleted there, the one still open included.
 
