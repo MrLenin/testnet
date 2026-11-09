@@ -257,6 +257,10 @@ does not answer, or answers late, costs the page context only: never partial,
 never the end tag. Pages over spans this server fully received ask nothing.
 `CHATHISTORY_FED_CHILDREN` (default on) turns the request off on a server, and
 takes `K` off its storage ad at its next link; it still answers requests.
+Turned off, it reopens on that server the gap the request closes: since Task
+13 a store holds a reaction only if it had a member there, so a reaction said
+on another store while this one had none, to a row only this one holds, never
+reaches this server's pages. Leave it on wherever stores federate.
 
 A peer declares each context child (`CH C`) right before it sends it, and the
 page takes the declaration out when the row comes, so every declared child is
@@ -285,9 +289,35 @@ which holds every REDACT, a tombstone where the message is not held -- and
 hidden if it was redacted, or if the lookup cannot tell (a read error). The
 reply index records which child is a REDACT, so the lookup reads the answer
 off the index however many reactions the reaction has; only entries an older
-build wrote are read row by row, at most 32 of them. A server with no store
+build wrote are read row by row, at most 32 of them: past 32 such children,
+with no REDACT among them, the reaction is hidden. That one byte is ignored by
+an older build, which reads the index's keys only, so rolling back is safe
+(its lookups then read every child row, as before). A server with no store
 hides every such reaction. A store does not send a peer a context reaction it
-cannot show to be unredacted.
+cannot show to be unredacted, and never leaves a REDACT out of what it sends
+-- not for the asking client's caps, not for a cap on how many children it
+sends: the asking server's replay drops REDACT lines for a client without
+`draft/message-redaction`, after its redaction filter has used them.
+
+Log lines from these paths (SYSTEM log):
+
+- INFO `history: CHATHISTORY_REQUIRE_AUTH changed: receive windows opened for
+  N channel(s), closed for N` -- a `SET` of the rule re-decides every
+  channel's window in one batch (WARNING `... not stored ...` if the batch
+  fails);
+- WARNING `chathistory <target>: N context row(s) not shown, their redaction
+  could not be read` -- a store read error during the page's lookups; the
+  reactions were hidden (fail closed);
+- NOTICE `chathistory <target>: request <reqid> lost a peer's row <msgid>
+  (type N) before reading it` -- a reassembly slot was not free, or a line
+  would not decode, or a compressed row came to a build without zstd;
+- NOTICE `chathistory <target>: request <reqid> lost a REDACT it could not
+  keep; N row(s) of the page withheld (fail closed)`.
+
+The two NOTICEs should essentially never appear: they take a full 64-slot
+reassembly table, an undecodable line, a build without zstd, or more than
+2048 distinct REDACT targets in one request. Repeated, they point at a broken
+or hostile peer.
 
 The span a page claims runs from where it starts to where it stopped: its
 last row when it filled up, the far bound when the walk ran out. `LATEST`
@@ -336,8 +366,9 @@ observation, can differ from this server's.
 The next line, `Federation children: asked N (lines N), rows N, dropped N,
 unanswered N`, counts the children request since the server started: the
 stores asked and the lines sent them; the children kept, and those dropped
-(past the request's cap of 500, with no parent, or not a reaction or REDACT);
-and the stores that had not answered when the request timed out.
+(past the request's cap of 500, with no parent, with a parent the request did
+not ask about, arriving after the page was answered, or not a reaction or
+REDACT); and the stores that had not answered when the request timed out.
 `STATS chathistoryads` shows a store's feature letters after its retention, as
 it sent them (` features=K` when it answers the children request); a server
 passes every letter on with the store's ad, including ones it does not know.
