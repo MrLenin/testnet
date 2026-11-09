@@ -44,7 +44,7 @@ Client ─► Server A ─┬─► Local LMDB
 |------|---------|-------------|
 | `FEAT_CAP_chathistory` | TRUE | Enable capability advertisement |
 | `FEAT_CHATHISTORY_STORE` | TRUE | Store messages locally |
-| `FEAT_CHATHISTORY_MAX` | 100 | Max messages per request |
+| `FEAT_CHATHISTORY_MAX` | 100 | Max messages per request. Above 500 (`MAX_FED_MESSAGES`, the peer rows one federated request keeps), a federated page whose peers send more than 500 rows is partial (see Completeness) |
 | `FEAT_CHATHISTORY_DB` | "history" | LMDB database path |
 | `FEAT_CHATHISTORY_RETENTION` | 7 | Days to keep messages |
 
@@ -52,7 +52,7 @@ Client ─► Server A ─┬─► Local LMDB
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S queries |
+| `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S queries. Off while a storage peer is linked, a page (or `TARGETS`, or a bouncer catch-up leg) that would have asked it is answered from the local store, partial with no end tag (W5 Push F) |
 | `FEAT_CHATHISTORY_TIMEOUT` | 5 | S2S response timeout (sec) |
 | `FEAT_CHATHISTORY_WRITE_FORWARD` | TRUE | Forward writes to storage servers |
 | `FEAT_CHATHISTORY_STORE_REGISTERED` | TRUE | Store registered channels on non-storage servers |
@@ -71,7 +71,7 @@ Client ─► Server A ─┬─► Local LMDB
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `FEAT_CHATHISTORY_PRIVATE` | FALSE | Enable PM history |
+| `FEAT_CHATHISTORY_PRIVATE` | TRUE | Enable PM history (with it on, every `TARGETS` asks the storage peers) |
 | `FEAT_CHATHISTORY_PRIVATE_CONSENT` | 2 | PM consent mode |
 | `FEAT_CHATHISTORY_ADVERTISE_PM` | FALSE | Advertise PM policy in CAP |
 | `FEAT_CHATHISTORY_PM_NOTICE` | FALSE | Send policy notice on connect |
@@ -196,17 +196,27 @@ rows nearest the first bound first); one that had more ends its answer `T`:
 the page then has no end tag, and when that responder cut before any of its
 veto rows, the page is partial if it reaches past the last in-window row
 that responder sent or claims the rest of the window (nothing eligible
-beyond it). A server whose PM conversation index could not be rebuilt at
-its start (logged) answers every TARGETS that lists PM conversations
-partial -- and a peer's request `U` -- until a start whose rebuild
-completes.
+beyond it). A responder that cut nothing in-window sends one veto row past
+the 500 (W5 Push F), so its `T` is never taken for an in-window cut. A
+server whose PM conversation index could not be rebuilt at its start
+(logged; `STATS chathistory` shows `PM pair index: rebuild FAILED ...`)
+answers every TARGETS that lists PM conversations partial, and answers a
+peer's request with the rows it has (every channel, the conversations the
+index holds) followed by `U`, which keeps those rows on the peer's page and
+makes it partial -- until a start whose rebuild completes. The rebuild runs
+at start, before any client or link, so the index is never seen rebuilding;
+there is no runtime retry (registered).
 
 **Federation.** A server asks the storage peers whenever one could hold a
 newer stamp for one of the requester's targets than it does: with PM
 history on, always (a PM conversation is stored only where one of its
 parties had a connection); otherwise for a channel this server did not
 receive, or that a storage peer's absence crosses, from the channel's own
-latest here (or its creation) up to now.
+latest here (or its creation) up to now. A storage peer away right now --
+or, after this server restarted, one it has had that is not back yet
+(Completeness, below) -- makes the page partial whether or not anyone is
+left to ask, as it does a `chathistory` page over a span this server never
+received.
 
 Changed 2026-11 (W5 Task 11; ircv3/ircv3-specifications#604): TARGETS used
 to return the newest `limit` targets whatever the argument order, newest
@@ -312,6 +322,41 @@ creation and to the widest retention (below), so a storage peer's absence from
 before the channel existed does not make its pages fan out. A short page over a span this server received is answered
 locally and is complete. A **PM** page keeps the old rule: it fans out when it
 is short, or overlaps an absence interval.
+
+**A span never received here, with nobody to ask (W5 Push F).** A channel
+page whose own span this server did not receive, and a PM page that ran
+short, are the pages whose own rows a peer may complete. When a storage
+server is away right now -- any absence still open, wherever it started,
+not only one overlapping the page's span -- such a page is partial with no
+end tag, whether or not another peer was asked: the store that is away may
+hold the span (a span only it had members for, before it left). Before Push
+F such a page found no peer to ask and was answered complete. A page that
+fans out for its context only is never partial on this account: its own
+span was received.
+
+**After a restart.** The absence table lives in memory, and nothing is
+received until the first storage peer's burst has ended, so right after a
+fork server restarts every page over the time since is unreceived and
+nobody is asked yet -- the moment every deploy hits, as clients reconnect
+before the peer's `CH A S`. A fork server therefore also keeps, on disk (a
+meta row `recv_peer` in the receive-window store, beside the heartbeat), the
+last time it had a storage peer linked: written when the first one is back
+after its burst, and with every heartbeat while one is. After a restart,
+until the first storage peer's burst has ended, a server with that row
+treats a storage peer as away: the pages above are partial with no end tag
+(and every `TARGETS` with PM history on). Once the peer is back, the same
+page fans out and is complete. The row ages out as a closed absence does:
+once this store's own floor (retention, eviction) has passed the time it
+last had a peer, no page can lack that peer's rows from then (never with
+unlimited retention and no eviction floor). A server that never had a
+storage peer has no such row and is unaffected.
+
+**Federation off.** With `CHATHISTORY_FEDERATION` off while a storage peer
+is linked, a page that would have asked it -- for its own span: unreceived,
+short, or crossing an absence -- is answered from the local store, partial
+with no end tag: the peer may hold what the page lacks. Before Push F such a
+page was complete. (A page that would have asked only for its context is
+not affected.)
 
 A page that fans out for its context only (its own span passed) keeps its
 local rows as the page: they are complete for that span, so a peer's page --
@@ -456,6 +501,9 @@ filters only by account presence, so a requester with no account gets the
 peers' unfiltered rows; and a peer's presence records, replicated by
 observation, can differ from this server's.
 
+`PM pair index: whole`, or `rebuild FAILED at this start ...` (TARGETS above),
+follows the federation lines.
+
 The next line, `Federation children: asked N (lines N), rows N, dropped N,
 unanswered N`, counts the children request since the server started: the
 stores asked and the lines sent them; the children kept, and those dropped
@@ -471,17 +519,28 @@ opener when any of these held when the answer was assembled:
 
 - a storage server whose absence interval overlaps the page's own span is
   still absent;
+- a channel page whose own span this server did not receive, or a PM page
+  that ran short, while a storage server is away right now -- any open
+  absence, or, after this server restarted and before the first storage
+  peer's burst has ended, the on-disk mark that it has had one (W5 Push F,
+  above);
 - a responder was still outstanding when the federation timeout fired or when
   it was SQUIT mid-query;
-- the aggregate federation cap dropped rows from the merge;
-- no federation slot was free and the page fell back to local-only.
+- the aggregate federation cap dropped rows from the merge: one request keeps
+  at most 500 peer rows (`MAX_FED_MESSAGES`), so with `CHATHISTORY_MAX` above
+  500 a page whose peers send more than 500 rows is partial (the default is
+  100; the bed runs 1000, which is not prod-shaped);
+- a storage server that could have been asked was not: no federation slot was
+  free, or `CHATHISTORY_FEDERATION` is off here (W5 Push F), and the page fell
+  back to local-only.
 
 (The `draft/chathistory-targets` batch carries the same tag on the same
 grounds: see TARGETS above.)
 
-The last three apply only to a page that fanned out for its own span. A page
-that fanned out for its context only is as complete as its local walk: a lost
-responder or a missing slot costs it context, never a row.
+None of these applies to a page that fanned out for its context only (its own
+span received, no absence overlapping it): it is as complete as its local
+walk, and a lost responder, a missing slot or a store away costs it context,
+never a row.
 
 When the tag is set `draft/chathistory-end` is withheld, so a client that does
 not know the tag keeps its existing safe behaviour. When the tag is absent the
@@ -492,17 +551,33 @@ the rows returned.
 
 **Decommissioning a store.** An absence that is still open never ages out:
 it closes only when a server with the same numeric links again and
-advertises storage (once its burst has ended), and the table lives in
-memory, so a fork server's restart clears it. A store removed from the
+advertises storage (once its burst has ended). A store removed from the
 network for good therefore stays "away right now" on every remaining fork
-server that saw it: every `TARGETS` (with `CHATHISTORY_PRIVATE` on), and
-every page whose span reaches past the moment the store left -- any
-`LATEST`, and any `BEFORE`/`AFTER`/`BETWEEN`/`AROUND` reaching that far --
-is answered `evilnet.github.io/chathistory-partial` with no end tag, for
-as long as that server runs. To decommission a store: SQUIT it for good,
-then restart each remaining fork server in a maintenance window (or link a
-storage server under the removed store's numeric). An operator command to
-forget a store is registered, not built.
+server that saw it, and these are answered
+`evilnet.github.io/chathistory-partial` with no end tag for as long as that
+server runs:
+
+- every `TARGETS` -- with `CHATHISTORY_PRIVATE` on (the default), all of
+  them; with it off, nearly all (any whose requester is in a channel it may
+  read: an open absence always meets that channel's span up to now);
+- every page whose span reaches past the moment the store left -- any
+  `LATEST`, and any `BEFORE`/`AFTER`/`BETWEEN`/`AROUND` reaching that far;
+- since W5 Push F, every channel page over a span this server never
+  received, and every PM page that runs short, whatever its time.
+
+The table lives in memory, but a restart no longer clears this (W5 Push F):
+the restarted server finds the on-disk mark that it had a storage peer
+(Completeness, above) and keeps answering those pages partial until a
+storage server links and its burst ends, or until this store's own floor
+(retention, eviction) has passed the time the removed store was last linked
+-- never with unlimited retention and no eviction floor. To decommission a
+store: SQUIT it for good and either link a storage server in its place (any
+numeric clears the mark after a restart; the removed store's numeric also
+closes its absence on servers that did not restart), or restart each
+remaining fork server and accept partial answers over spans it never
+received until its retention passes the time the store left. An operator
+command to forget a store (its absence and the mark) is registered, not
+built.
 
 Limits: the absence table is per origin, so a server that never saw a store's
 ad cannot flag its absence (wave-3 re-flooding makes that rare after the first
@@ -518,6 +593,43 @@ store had a member there) is not recoverable.
 Motivation (2026-09-08): a client-side coverage map ("verified spans") needs to
 know whether an answer can be trusted durably; without this bit it has to guess
 splits from QUIT floods.
+
+#### The bouncer catch-up (auto-replay)
+
+A client without `draft/chathistory` (or one that sends an ATTACH cursor) is
+replayed what it missed when it resumes a bouncer session: each channel it is
+in, then its PM conversations, newest `BOUNCER_AUTO_REPLAY_LIMIT` rows each
+since the session went idle (or since the cursor's row), inside an
+`evilnet.github.io/bouncer-replay` batch, paced by its sendQ.
+
+On a server with a store, each channel's leg is now decided as an on-demand
+`LATEST` page from that floor is (W5 Push F): its span, `[since, now]`, is
+checked against the receive windows and the absences. A leg this store did
+not wholly receive -- typically a session held on the other fork server and
+attached here, where nobody was in the channel meanwhile, so none of its
+traffic (since W5 Task 13 multiline batches, reactions and events as well as
+single lines) was routed here -- or that crosses a storage peer's absence, is
+federated: the local rows go with a page query (and a children request) to
+the storage peers, and the answer is merged by the same chain the storeless
+auto-replay uses (merge, context, the redaction filters, presence). The
+catch-up waits for each federated leg before it reads the next channel, so
+the order and batching are as before; a leg answered within
+`CHATHISTORY_TIMEOUT` costs that much delay at most. A peer's rows at or
+before the ATTACH cursor's own row are dropped (the client saw them). The
+leg's batch carries the end tag when the merged page is complete, and
+`evilnet.github.io/chathistory-partial` (no end tag) when a responder was cut
+or a store is away over the leg. A leg that cannot be federated while a
+storage peer that may hold the rest is linked (no request slot, federation
+off here), or while one is away, is the local rows, partial with no end tag.
+A single store with no storage peer replays exactly as before.
+
+Before Push F every leg was this store's rows alone, with the end tag when
+the local walk ran out: a client attaching on the server that had no member
+got nothing, or part of the channel, marked complete.
+
+The PM leg is unchanged: it lists only the conversations this store holds
+(a pair whose rows only a peer holds is not even listed), and is local
+(registered).
 
 #### Companions: incarnation filter and gate-derived storage
 
@@ -570,6 +682,80 @@ present can always retrieve. The sender counts as a member, so a user alone in
 a scratchpad channel keeps their own history. There is no sole-member cull: it
 would make history incomplete and break single-user channels. Policy changes
 are not retroactive: rows skipped while a gate was on are gone.
+
+## Deploying and rolling back W5
+
+W5 (history federation, 2026-11) shipped in several pushes. Two fork servers
+can be linked at different points of it; this section says which pairs are
+safe and how to roll back. Line-level skew classes are in the commit
+messages and `P10_PROTOCOL_REFERENCE.md`.
+
+**Topology limit: W5 federation is built for exactly TWO directly linked fork
+stores.** A third fork store is blocked by registered items: T9 C3 (a storage
+peer first seen after boot brings no absence), F-5 (a parent only a peer holds,
+whose child sits on a third store, is never fetched), N5 (an intermediate
+fork server's `DETACH` forwarding) and Push C M3. Do not link a third fork
+store until they are fixed.
+
+### Build points
+
+| Name | Commit | What it is |
+|---|---|---|
+| P0 | 3132166f | pre-W5 (W3 Tasks 9 and 16) |
+| H1 | bace044e | kick nested-sweep hotfix |
+| A | ecccd1fa | Push A |
+| H2 | 93ea3c90 | +Z per-device hotfix |
+| B | bc5c14d7 | Push B |
+| H3 | 21a12e0f | SEARCH hides redacted messages hotfix |
+| C | 6061eaf4 | Push C |
+| D | f72f4f16 | Push D |
+| F | 7946d19a | Tasks 13-15 |
+| E | 20931f3c | Push E (Task 11, TARGETS) |
+| PF | (Push F) | the final review's I-1, I-2, I-3 and the Task 11 leftovers |
+
+### Linking two servers at different points
+
+| Pair | Linkable? | What happens |
+|---|---|---|
+| Either side below H1 | Don't run it | The unfixed side aborts on a bouncer self-KICK. |
+| A / B / C mixed | Yes | All SKEW-SAFE. A requester at B or later that misses a REDACT locally asks an older responder, which answers UNKNOWN_MSGID. That is degraded, not broken. |
+| D with anything below D | Yes | Receive windows are local. |
+| F with D or below | Not recommended | The older side never gets reactions or multiline said on the F side while it has no member there, and it has no K leg. Its pages lack them until it upgrades. Upgrade both in one window. |
+| E with F or below | Not recommended | Nothing leaks: the origin re-checks every row. But an old responder's unflagged cut can give a false end tag or an older stamp, and an old origin gets exclusive, own-only answers. Upgrade both in one window. |
+| PF with E | Yes | SKEW-SAFE. Push F changes no line an E server reads differently: the bouncer catch-up's federated leg is the existing page query and children request; a TARGETS responder whose pair index failed sends its rows then `E <reqid> <n> U` (an E, F or D origin keeps the rows and withholds the end tag; E and later also tag the page partial) and may send one veto row past 500. The E side keeps its own gaps (I-1..I-3) until it upgrades. |
+
+### Rolling back
+
+Roll back both servers together. A staggered rollback is the same as a
+staggered deploy.
+
+| Rolling back to | Safe? | What happens |
+|---|---|---|
+| Below PF | Safe | The receive-window store's `recv_peer` row is ignored (an older boot walk skips every NUL-prefixed key). The gaps return: pages over spans never received answer complete while the peer is away or not yet linked after a restart, the bouncer catch-up replays the local store only, and a failed REDACT catch-up waits for the next relink. |
+| Below E | Safe | Old TARGETS semantics. Seance with #217 still works. Orphaned `pm_pairs` entries are rebuilt when you upgrade again. |
+| Below F | Safe for data | While rolled back, these leaks return: redacted reactions, reactions to redacted rows (F-7), and redacted text past the 100th REDACT on a page (F-6). Reply-index entries written meanwhile are untyped. |
+| Below D | Safe | Receive windows are ignored. When you upgrade again, the heartbeat, the R34 reset and the high-water floor keep the claims safe. |
+| Below B | Avoid | Federation of REDACTs missed locally stops working. |
+| Below H3 | Don't | SEARCH leaks redacted text. |
+| Below H2 | Don't | A user can trigger the +Z crash. |
+| Below H1 | Don't | The self-KICK crash returns. |
+
+### Prod deploy
+
+1. Wait until prod Seance includes evilnet/seance#217 (it sends the newer
+   bound first; TARGETS follows the spec's argument order since E).
+2. Deploy the tip to F1 and F2 in one window, F1 first.
+3. Leave `CHATHISTORY_FED_CHILDREN` on (the default) on both servers.
+4. Set `CHATHISTORY_REQUIRE_AUTH` to the same value on both servers.
+5. Set `P10_MESSAGE_TAGS` to TRUE on both servers.
+6. Afterwards, check `STATS chathistory`: the `Federation` line, the
+   `Federation children` line, slot misses, and `PM pair index: whole`.
+
+Expect, from Push F on: right after each server restarts, until the other
+has linked and finished its burst, its clients' pages over the time since
+the restart are partial with no end tag (they were wrongly complete before);
+and a REDACT catch-up that times out is asked again (NOTICE `REDACT catch-up
+from <server>: ...; asking again in N s while it stays linked`).
 
 ## P10 Federation Protocol
 

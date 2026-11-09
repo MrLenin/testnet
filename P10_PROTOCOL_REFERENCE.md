@@ -750,8 +750,13 @@ targets, with the client's TARGETS window:
   carrying that session id (the numeric was reused, or `BX P` swapped it
   in place). It cannot name one: `E <reqid> 0 U`. A request without the
   token (an older origin) is resolved by the numeric alone, as before.
-  A store whose PM pair index could not be rebuilt at its start answers
-  `E <reqid> 0 U` while PM history is on: its answer could lack pairs.
+  A store whose PM pair index could not be rebuilt at its start (PM
+  history on) sends the rows it has -- every channel, the pairs the index
+  holds -- then `E <reqid> <n> [T]U`: its answer could lack pairs (W5 Push
+  F; it used to answer a bare `E <reqid> 0 U`). Every W5 origin keeps
+  `CH T` rows and reads `U` as an unanswered store: E (20931f3c) and later
+  mark the page partial; F (7946d19a) and D (f72f4f16) withhold the end
+  tag.
 - It sends that requester's own targets it holds a stamp for above the
   window's lower bound (exclusive), compared as integer milliseconds: the
   channels the requester is a member of that its access rules allow, and
@@ -760,7 +765,9 @@ targets, with the client's TARGETS window:
   the older bound, else descending), then the **veto rows** -- at or past
   the upper bound, which can only disqualify a target another store holds
   in the window -- at most 500 lines, past that only to finish a group of
-  equal in-window stamps. `T` on the `E` when it cut. An unparsable span or
+  equal in-window stamps, or (W5 Push F) to send one veto row when nothing
+  in-window was cut, so the requester never takes the cut for an in-window
+  one. `T` on the `E` when it cut. An unparsable span or
   a read error answers `E <reqid> 0 U`. It never walks every target it
   holds (it used to, capped at min(3 x limit, 500) in key order, veto rows
   counted, bounds swapped).
@@ -798,7 +805,9 @@ children (reactions, REDACTs) of named msgids:
   every older one -- and sends them, in parallel with the page query, to
   every store whose `CH A S` carried `K` (below), whatever the page's
   retention filter (a child's time is not its parent's).  Channel pages
-  only; not TARGETS, SEARCH, X, D or the bouncer replay.
+  only, a store's bouncer catch-up leg included (W5 Push F: it is a
+  federated LATEST page); not TARGETS, SEARCH, X, D or the storeless
+  auto-replay (it has no rows of its own to list).
 - A store answers from its reply index, which is keyed by the parent's
   msgid and written when the child is stored: it answers for a parent it
   never held.  The children are found exactly as a local page attaches
@@ -1170,6 +1179,23 @@ for every EB, relayed ones included; one EB can settle several stores
 behind it).  A `CH A S` that arrives after that (an ungated relink: the
 store's EB comes first) closes the absence at once, as before.  The wire
 format does not change (SKEW-SAFE).
+
+**Catch-up retry (W5 Push F).**  A catch-up that did not get everything --
+a round that keeps its watermark (a timeout, `CH E ... U`, a row not read),
+a first round or a continuation that found no free request slot, a last
+(8th) round that left more -- is asked again while the store stays linked
+(its ad up and its burst ended): the same `CH Q * D` from the watermark,
+after 30 s doubling to 10 min (30 s after a last round that moved on),
+reset by a complete round, dropped when the store leaves or advertises
+again.  It used to wait for the store's next relink.  Local; no wire
+change (SKEW-SAFE).
+
+**Bouncer catch-up (W5 Push F).**  On a server with a store, a bouncer
+catch-up channel leg whose span the store did not receive, or that crosses
+an absence, is federated as an on-demand `LATEST` page from the leg's floor
+is: `CH Q <channel> L <iso floor> <limit> <reqid> <dest> * P<yxx> <mask>`
+plus the children request for its local rows.  The existing lines
+(SKEW-SAFE).
 
 #### S2S Write Forwarding (CH W / CH WB)
 
@@ -2992,6 +3018,7 @@ In a network with mixed old/new servers:
 | 2.7 | November 2026 | Federated rows keep their client-only tags (W5 Task 2): the `CH R` line and the first `CH B` line of a tagged row carry `@A<row time><row msgid>,C<tags>`; continuation `B` and `Z` unchanged (Z's record holds the tags); a middle hop forwards the tag region; the requester's merge hands a dropped duplicate's tags to an untagged kept row. SKEW-SAFE. |
 | 2.8 | November 2026 | The children request (W5 Task 14): `CH Q <target> K` asks a store for the context children (reactions, REDACTs) of the listed msgids on the `<reqid>K` reply leg, one `E` per store after the `*` line; `CH A S <days> [<features>]`, `K` = it answers; a CAPABILITY-GATED subcommand. A middle hop now forwards a `CH Q`'s trailing parameter (SEARCH selectors were dropped through a fork middle hop; SKEW-SAFE). |
 | 2.9 | November 2026 | TARGETS (W5 Task 11): `CH Q * T` carries the requester's identity after the type mask (`A<account>` / `S<sessid>`); the responder answers for that requester only (its channels and PM pairs above the window's lower bound, in-window rows first, veto rows last, at most 500 with `T` on `E` when it cut), `E 0 U` when it cannot name it; BETWEEN semantics on the requester (exclusive bounds, integer ms, direction by argument order); a responder's `T` or lost answer withholds the end tag / makes the page partial. SKEW-SAFE lines, one window for F1 and F2. |
+| 2.10 | November 2026 | W5 Push F: a TARGETS responder whose PM pair index failed sends its rows then `E <reqid> <n> [T]U` (was a bare `E 0 U`), and one veto row past 500 when nothing in-window was cut; the REDACT catch-up (`CH Q * D`) is asked again, backed off, while its store stays linked; a store's bouncer catch-up leg federates as a LATEST page (with the children request). No new line; SKEW-SAFE. |
 
 ---
 

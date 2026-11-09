@@ -185,6 +185,25 @@ newest row T | watermark T>`. An orphan in a `+P` channel stores no tombstone an
 "+P skipped". A REDACT of a message the store does hold is stored even in `+P`, because it
 redacts a row kept from before `+P` was set.
 
+**Asked again while the store stays linked (W5 Push F).** SEARCH (which reads the local store),
+a page's context-redaction lookup and the bouncer catch-up all trust this store to hold every
+REDACT, so a catch-up that did not get everything does not wait for the store's next relink
+(which could be weeks) -- as it used to:
+
+- a round that keeps the watermark (cut, a row not read, truncated with no row), a first round
+  that found no free federation request slot, and a continuation round that could not start
+  are asked again after 30 s, then 60, 120 ... up to 10 minutes;
+- a catch-up that stopped after the 8th round with more left is asked again after 30 s;
+- a complete round resets the interval; a fresh (re)advertisement kicks a catch-up at once and
+  drops a pending retry; the store leaving drops it too (its next advertisement kicks).
+
+Only while the store is linked, advertises storage and has finished its burst. No request slot
+is reserved for the catch-up: the retry covers a miss. The `LS_SYSTEM`/`NOTICE` lines:
+`REDACT catch-up from <server> (round N): no free request slot` (it used to be silent),
+`REDACT catch-up from <server>: <reason>; asking again in N s while it stays linked`, and
+`REDACT catch-up from <server>: asking again (after N s)`. A store whose catch-up can never
+complete (a row it can never read: store corruption) is asked every 10 minutes.
+
 ## Client Capability
 
 Clients must negotiate `draft/message-redaction` to receive redaction notifications:
