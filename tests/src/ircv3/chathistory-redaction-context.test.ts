@@ -226,6 +226,37 @@ describe('chathistory: redaction and context on history pages (W5 Task 15)', () 
       expect(reactionLines(a, start, t('R2gone')), 'the redacted reaction is not shown').toEqual([]);
     }, 60_000);
 
+    it('a reaction with 40 reactions of its own is still shown as context; redacted, it is hidden (S2, fix round 1)', async () => {
+      // The F-2 lookup walks the reaction's own children.  Anyone could
+      // hang more children on a reaction than the walk reads; that must
+      // not hide it.  The REDACT among 40 children is still found.
+      const chan = uniqueChannel('rcs2');
+      a.send(`JOIN ${chan}`);
+      await a.waitForJoin(chan);
+      await sleep(300);
+      const m = await say(a, chan, t('MS2'));
+      const x = await say(a, chan, t('XS2'));
+      const rKeep = await react(a, chan, m, t('RS2keep'));
+      const rGone = await react(a, chan, m, t('RS2gone'));
+      const ss = await senders(HUB, chan, 10, 'rcq');
+      await Promise.all(ss.map(async (s, i) => {
+        for (let j = 0; j < 4; j++) {
+          await react(s, chan, rKeep, t(`k${i}x${j}`));
+          await react(s, chan, rGone, t(`g${i}x${j}`));
+        }
+      }));
+      await redact(a, chan, rGone);
+      await sleep(500);
+
+      const start = a.allLines.length;
+      const page = await history(a, `BEFORE ${chan} msgid=${x} 10`);
+      expect(page.rows.map((y) => y.text)).toEqual([t('MS2')]);
+      const kept = reactionLines(a, start, t('RS2keep'));
+      expect(kept.length, 'the reaction with 40 children is shown').toBe(1);
+      expect(kept[0]).toMatch(/draft\/chathistory-context/);
+      expect(reactionLines(a, start, t('RS2gone')), 'the redacted one (40 children) is not').toEqual([]);
+    }, 120_000);
+
     it('F-7: the reactions to a redacted message are not shown', async () => {
       const chan = uniqueChannel('rc7');
       a.send(`JOIN ${chan}`);
@@ -252,6 +283,26 @@ describe('chathistory: redaction and context on history pages (W5 Task 15)', () 
     beforeAll(async () => {
       r = await buildResidue(pool, { track, holds, prefix: 'rx' });
     }, 180_000);
+
+    it('a peer\'s in-span reaction stays an ordinary row, as on a local page (F-3 narrowed, fix round 1)', async () => {
+      // r2 reacts to l1, which both stores hold; only the leaf holds r2.
+      // The hub's LATEST page fans out (the hub's gap) and the leaf's own
+      // page holds r2 as a row -- never declared.  It stays a row, at its
+      // own time (after l3), once; the children request's copy is the
+      // same message and goes.
+      const start = r.h2.allLines.length;
+      const page = await history(r.h2, `LATEST ${r.chan} * 50`);
+      expect(page.rows.map((x) => x.text)).toEqual(
+        [r.t('p0'), r.t('parent'), r.t('l1'), r.t('l2'), r.t('l3')]);
+      const lines = batchLines(r.h2, start);
+      const r2 = lines.filter((x) => / TAGMSG /.test(x) && x.includes(r.t('r2')));
+      expect(r2.length, 'r2 once').toBe(1);
+      expect(r2[0], 'an ordinary row, not context').not.toMatch(/draft\/chathistory-context/);
+      const i2 = lines.findIndex((x) => / TAGMSG /.test(x) && x.includes(r.t('r2')));
+      const i3 = lines.findIndex((x) => / PRIVMSG /.test(x) && x.includes(r.t('l3')));
+      expect(i2, 'at its own time, after l3').toBeGreaterThan(i3);
+      expect(page.partial).toBe(false);
+    }, 90_000);
 
     it('F-2: a redacted reaction the leaf alone holds, to a row the hub alone holds, is not shown', async () => {
       // The children request brings `r` (the leaf answers for `parent`).
