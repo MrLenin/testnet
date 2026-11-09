@@ -24,7 +24,7 @@ Feature flags are configured in the `features {}` block of the IRCd config file.
 |---------|---------|-------------|
 | `FEAT_MSGID` | TRUE | Generate unique message IDs for all messages |
 | `FEAT_SERVERTIME` | TRUE | Add server-time tags to messages |
-| `FEAT_CLIENTTAGDENY` | "" | `message-tags` client-only tag deny list, e.g. `"CLIENTTAGDENY" = "*,-draft/react,-draft/reply";`. Entries are written in spec form (no leading `+`, matching the 005); a leading `+` is also accepted on an entry and dropped before the 005 advertises it. `*` denies all client-only tags; `-name` (or `-+name`) exempts one; `name/*` is a prefix wildcard; exemptions win over denials. Comparisons ignore any `=value` the tag carries |
+| `FEAT_CLIENTTAGDENY` | "" | `message-tags` client-only tag deny list, e.g. `"CLIENTTAGDENY" = "*,-draft/react,-draft/reply";`. Entries are written in spec form (no leading `+`, matching the 005); a leading `+` is also accepted on an entry and dropped before the 005 advertises it, whether the value came from this `Features {}` block or a runtime `SET` -- both go through the same sanitiser, at boot and on every REHASH. `*` denies all client-only tags; `-name` (or `-+name`) exempts one; `name/*` is a prefix wildcard -- a fork extension, not spec: a strict spec client reads `draft/*` in the 005 as a literal tag name, not a pattern; exemptions win over denials. Comparisons ignore any `=value` the tag carries |
 
 ### Capability Features
 
