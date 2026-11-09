@@ -244,6 +244,45 @@ describe.skipIf(!RUN_RESTART)('the children request on the wire (W5 Task 14)', (
     expect(e).toMatch(reply(`E ${reqid} :?1(\\s|$)`));
   }, 60_000);
 
+  it('a REDACT child comes back whatever the requester\'s type mask (Task 15 final fixes, M-1)', async () => {
+    // A requester whose client lacks draft/message-redaction asks with a
+    // mask whose REDACT bit (11) is clear: the REDACT child must still come
+    // back, or a requester missing that REDACT (a split before catch-up)
+    // shows its own row with its text.  Its replay strips REDACT lines for
+    // that client anyway.
+    const num = fake.numeric;
+    const noRedact = (0x1 | 0x2 | 0x100 | 0x200 | 0x1000).toString(16);   // PRIVMSG NOTICE TAGMSG GAP MULTILINE
+    const reqid = `${num}12K`;
+    const from = fake.mark();
+    fake.send(`${num} CH Q ${r.chan} K * 500 ${reqid} ${leafNum} * P${num}AAA ${noRedact} :${r.l3}`);
+    await fake.waitFor((l) => reply(`E ${reqid} `).test(l), 15_000, from);
+    const lines = fake.lines.slice(from);
+    const row = lines.find((l) => reply(`(R|Z|B) ${reqid} \\S+ \\S+ 11 `).test(l));
+    expect(row, `the REDACT child came back under mask ${noRedact}: ${lines.join(' | ')}`).toBeTruthy();
+  }, 60_000);
+
+  it('a REDACT child never counts toward the children cap (Task 15 final fixes, M-1)', async () => {
+    // l2 gets a reaction, then L redacts it.  Asked with a cap of one, the
+    // leaf sends the reaction and still the REDACT.
+    const num = fake.numeric;
+    const seen = r.l.allLines.length;
+    r.l.send(`@+draft/reply=${r.l2};+draft/react=${r.t('rl2')} TAGMSG ${r.chan}`);
+    await sleep(500);
+    r.l.send(`REDACT ${r.chan} ${r.l2} :k-cap`);
+    await r.l.waitForLine(new RegExp(` REDACT \\S+ ${esc(r.l2)}`), 10_000);
+    await sleep(500);
+    expect(r.l.allLines.slice(seen).some((l) => / FAIL /.test(l)), 'the REDACT was accepted').toBe(false);
+    const reqid = `${num}13K`;
+    const from = fake.mark();
+    fake.send(`${num} CH Q ${r.chan} K * 1 ${reqid} ${leafNum} * P${num}AAA 0 :${r.l2}`);
+    await fake.waitFor((l) => reply(`E ${reqid} `).test(l), 15_000, from);
+    const lines = fake.lines.slice(from);
+    const row = lines.find((l) => reply(`(R|Z|B) ${reqid} \\S+ \\S+ 11 `).test(l));
+    expect(row, `the REDACT child came back past a cap of 1: ${lines.join(' | ')}`).toBeTruthy();
+    const kids = lines.filter((l) => reply(`(R|Z|B) ${reqid} `).test(l));
+    expect(kids.length, 'the cap held for the reaction, not the REDACT').toBe(2);
+  }, 60_000);
+
   it('a children request that is never answered costs a context-only page nothing', async () => {
     // The leaf is paused past CHATHISTORY_TIMEOUT (3 s on the bed): neither
     // the page query nor the children request is answered.  The page fanned

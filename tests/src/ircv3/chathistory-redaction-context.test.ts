@@ -257,6 +257,29 @@ describe('chathistory: redaction and context on history pages (W5 Task 15)', () 
       expect(reactionLines(a, start, t('RS2gone')), 'the redacted one (40 children) is not').toEqual([]);
     }, 120_000);
 
+    it('a client without draft/message-redaction: the redacted message is hidden and no REDACT line reaches it (M-1)', async () => {
+      // Its type mask leaves REDACT rows out of the walk, but the REDACT
+      // still comes as context and the filter runs first; the replay then
+      // strips REDACT lines for this client (should_send_message_type).
+      const chan = uniqueChannel('rcnr');
+      a.send(`JOIN ${chan}`);
+      await a.waitForJoin(chan);
+      await sleep(300);
+      const m = await say(a, chan, t('MNR'));
+      const x = await say(a, chan, t('XNR'));
+      await redact(a, chan, m);
+      await sleep(500);
+      const b = track(await plain(HUB, 'rcnr', CH_MSG_CAPS.filter((c) => c !== 'draft/message-redaction')));
+      b.send(`JOIN ${chan}`);
+      await b.waitForJoin(chan);
+      await sleep(300);
+      const start = b.allLines.length;
+      const page = await history(b, `BEFORE ${chan} msgid=${x} 10`);
+      expect(page.rows.map((y) => y.text), 'the redacted message is hidden').toEqual([]);
+      expect(batchLines(b, start).filter((l) => / REDACT /.test(l)), 'no REDACT line').toEqual([]);
+      expect(b.allLines.slice(start).some((l) => / REDACT /.test(l)), 'none outside the batch either').toBe(false);
+    }, 60_000);
+
     it('F-7: the reactions to a redacted message are not shown', async () => {
       const chan = uniqueChannel('rc7');
       a.send(`JOIN ${chan}`);
