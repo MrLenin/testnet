@@ -27,9 +27,10 @@ import {
   SECONDARY_SERVER,
   type ServerConfig,
 } from './ircv3-client.js';
-import { uniqueNick } from './cap-bundles.js';
+import { uniqueNick, uniqueChannel, uniqueId } from './cap-bundles.js';
 import { getTestAccount, IRC_OPER } from './x3-client.js';
 import { authenticateSaslPlain } from './sasl.js';
+import { bouncerDisableHold } from './bouncer.js';
 import { LEAF_NAME } from './s2s-wire.js';
 import { acrossLeafSplit, leafLinked } from './bed-control.js';
 import { waitLink, ircOper } from './topology.js';
@@ -285,4 +286,141 @@ export async function pageView(
       /* already gone */
     }
   }
+}
+
+/** An account the residue's clients log in as. */
+export interface ResidueAccount {
+  account: string;
+  password: string;
+}
+
+/** What buildResidue() leaves behind (W5 Task 14). */
+export interface Residue {
+  chan: string;
+  /** `${s}-<id>`: the texts the residue said. */
+  t: (s: string) => string;
+  /** ISO, 2 s before the channel was created (an AFTER/BETWEEN lower bound). */
+  tStart: string;
+  /** ISO, after p0/parent and before the leaf's first member joined. */
+  tMid: string;
+  /** Hub-only rows: said while the leaf had no member. */
+  p0: string;
+  parent: string;
+  /** Rows both stores hold (said on the leaf while the hub still had members). */
+  l1: string;
+  l2: string;
+  l3: string;
+  /** The hub's member now (plain, CH_MSG_CAPS); joined at `tH2`. */
+  h2: RawSocketClient;
+  /** acctB on the hub; it PARTed before the reaction and is still connected. */
+  h3: RawSocketClient;
+  /** The leaf's member (authed, a pool account), still in the channel. */
+  l: RawSocketClient;
+  opHub: RawSocketClient;
+  opLeaf: RawSocketClient;
+  acctA: ResidueAccount;
+  acctB: ResidueAccount;
+  /** Epoch ms right after h2's JOIN on the hub. */
+  tH2: number;
+}
+
+/**
+ * The children residue (W5 Task 14): a reaction only the leaf holds, to a
+ * row only the hub holds.
+ *
+ *   1. H1 (acctA) creates the channel on the hub; H3 (acctB) joins.
+ *   2. H1 says p0 and parent: the leaf has no member, so neither reaches it.
+ *   3. tMid; L joins on the leaf and says l1..l3 (both stores keep them).
+ *   4. The hub stays a member until tMid + 33 s, so its receive window
+ *      covers [creation, tMid] once it closes (a close is backdated 30 s).
+ *   5. H3 PARTs, H1 QUITs: the hub has no member.
+ *   6. A2 (acctA) joins on the leaf; L reacts to parent.  A channel TAGMSG
+ *      goes only toward links with members (W5 Task 13): the hub is not
+ *      sent it and does not store it; the leaf does.  A2 QUITs.
+ *   7. H2 (plain) joins on the hub (tH2).
+ *
+ * Every authed client QUITs only after bouncerDisableHold (a held ghost on
+ * the hub would keep its window open).  `track` registers each client for
+ * the caller's cleanup; `holds` gets the authed ones that stay connected,
+ * so the caller disables their hold before it QUITs them.
+ */
+export async function buildResidue(
+  pool: string[],
+  opts: {
+    track: <T extends RawSocketClient>(c: T) => T;
+    holds: RawSocketClient[];
+    prefix?: string;
+  },
+): Promise<Residue> {
+  const { track, holds } = opts;
+  const prefix = opts.prefix ?? 'kr';
+  const chan = uniqueChannel(prefix);
+  const id = uniqueId();
+  const t = (s: string): string => `${s}-${id}`;
+  const account = async (): Promise<ResidueAccount> => {
+    const a = await getTestAccount();
+    if (a.fromPool) pool.push(a.account);
+    return { account: a.account, password: a.password };
+  };
+  const acctA = await account();
+  const acctB = await account();
+  const opHub = track(await operOn(HUB));
+  const opLeaf = track(await operOn(LEAF));
+
+  const tStart = new Date(Date.now() - 2000).toISOString();
+  const h1 = track(await authed(HUB, `${prefix}a`, pool, acctA, CH_MSG_CAPS));
+  h1.send(`JOIN ${chan}`);
+  await h1.waitForJoin(chan);
+  const h3 = track(await authed(HUB, `${prefix}b`, pool, acctB, CH_MSG_CAPS));
+  holds.push(h3);
+  h3.send(`JOIN ${chan}`);
+  await h3.waitForJoin(chan);
+  await sleep(300);
+  const p0 = await say(h1, chan, t('p0'));
+  const parent = await say(h1, chan, t('parent'));
+  await sleep(1100);
+  const tMidMs = Date.now();
+  const tMid = new Date(tMidMs).toISOString();
+  await sleep(300);
+
+  const l = track(await authed(LEAF, `${prefix}l`, pool, undefined, CH_MSG_CAPS));
+  holds.push(l);
+  l.send(`JOIN ${chan}`);
+  await l.waitForJoin(chan);
+  const l1 = await say(l, chan, t('l1'));
+  const l2 = await say(l, chan, t('l2'));
+  const l3 = await say(l, chan, t('l3'));
+
+  // The hub's window covers [creation, tMid] once it closes 30 s back.
+  const wait = tMidMs + 33_000 - Date.now();
+  if (wait > 0) await sleep(wait);
+  h3.send(`PART ${chan}`);
+  await h3.waitForLine(/ PART /, 5000).catch(() => undefined);
+  expect(await bouncerDisableHold(h1), 'H1 hold off').toBe(true);
+  h1.send('QUIT');
+  await sleep(1000);
+
+  // Account A present via the leaf when the reaction is said.
+  const a2 = track(await authed(LEAF, `${prefix}c`, pool, acctA, CH_MSG_CAPS));
+  a2.send(`JOIN ${chan}`);
+  await a2.waitForJoin(chan);
+  await sleep(300);
+  const seen = a2.allLines.length;
+  l.send(`@+draft/reply=${parent};+draft/react=${t('r')} TAGMSG ${chan}`);
+  const deadline = Date.now() + 5000;
+  while (!a2.allLines.slice(seen).some((x) => / TAGMSG /.test(x) && x.includes(t('r')))) {
+    if (Date.now() > deadline) throw new Error('the reaction never reached A2 on the leaf');
+    await sleep(100);
+  }
+  await sleep(500);
+  expect(await bouncerDisableHold(a2), 'A2 hold off').toBe(true);
+  a2.send('QUIT');
+  await sleep(1000);
+
+  const h2 = track(await plain(HUB, `${prefix}h`, CH_MSG_CAPS));
+  h2.send(`JOIN ${chan}`);
+  await h2.waitForJoin(chan);
+  const tH2 = Date.now();
+  await sleep(300);
+  return { chan, t, tStart, tMid, p0, parent, l1, l2, l3, h2, h3, l, opHub, opLeaf, acctA, acctB, tH2 };
 }

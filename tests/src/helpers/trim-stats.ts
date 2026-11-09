@@ -44,7 +44,9 @@
  *
  * `STATS chathistoryads` (any fork server, its own view) lists each storage
  * peer as `A :  <server>: STORE retention=<n> days (updated <time>)`: the
- * last CH A S / CH A R that server sent (leafAdDays).
+ * last CH A S / CH A R that server sent (leafAdDays), then ` features=K`
+ * when its CH A S carried the children-request letter (adFeatures; W5
+ * Task 14).
  *
  * The bed charges opers fake lag, so every poll here sends ONE command and
  * waits for its 219 before the next.
@@ -209,6 +211,22 @@ export async function leafAdDays(op: RawSocketClient, server = HUB_NAME): Promis
     if (at < 0) continue;
     const m = /^(-?\d+) days/.exec(l.slice(at + want.length));
     if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
+/** `STATS chathistoryads` on `op`'s own server: the feature letters it holds
+ * for the storage server `server` -- the ` features=<letters>` its STORE line
+ * carries after `(updated …)` (CH A S <days> [<letters>]; K = it answers the
+ * children request, W5 Task 14).  '' for a STORE line without them,
+ * undefined when it lists no such line. */
+export async function adFeatures(op: RawSocketClient, server = HUB_NAME): Promise<string | undefined> {
+  const raw = await statsLines(op, 'STATS chathistoryads');
+  const want = `${server}: STORE retention=`.toLowerCase();
+  for (const l of raw) {
+    if (!l.toLowerCase().includes(want)) continue;
+    const m = / features=(\S+)/.exec(l);
+    return m ? m[1] : '';
   }
   return undefined;
 }
