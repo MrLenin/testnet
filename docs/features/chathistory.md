@@ -307,8 +307,9 @@ unanswered N`, counts the children request since the server started: the
 stores asked and the lines sent them; the children kept, and those dropped
 (past the request's cap of 500, with no parent, or not a reaction or REDACT);
 and the stores that had not answered when the request timed out.
-`STATS chathistoryads` shows a store's letters after its retention, as
-` features=K` when it answers the children request.
+`STATS chathistoryads` shows a store's feature letters after its retention, as
+it sent them (` features=K` when it answers the children request); a server
+passes every letter on with the store's ad, including ones it does not know.
 
 `evilnet.github.io/chathistory-partial` is set on the `chathistory` batch
 opener when any of these held when the answer was assembled:

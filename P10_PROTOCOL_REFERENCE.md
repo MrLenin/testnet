@@ -735,6 +735,8 @@ children (reactions, REDACTs) of named msgids:
 [STORE] CH C <reqid>K <parent> <child> [:<child's client tags>]   } per child of each listed
 [STORE] CH R|Z|B <reqid>K <child> ...                              } msgid, as page context
 [STORE] CH E <reqid>K <n> [U]                                      after the * line only
+          <n>    the children sent for the * line alone (the store keeps no state
+                 across lines); informational: the requester ignores it
 ```
 - A channel page federated by the requester lists its own rows whose
   context range `[row, now]` it did not receive (or that meets a storage
@@ -870,8 +872,11 @@ reads a bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to
 begin with.
 
 A children request (`CH Q K`, W5 Task 14) gets ONE `E <reqid>K <n> [U]`
-per store, after its last (`*`) line.  Its flags are logged by the
-requester, never applied: they concern context, which is never partial.
+per store, after its last (`*`) line.  `<n>` is the number of children
+that store sent for the `*` line alone -- a store answers each line as it
+comes and keeps no count across them -- and the requester ignores it.
+Its flags are logged by the requester, never applied: they concern
+context, which is never partial.
 
 **Rule for new CH subcommands vs. new CH E flags.** A new letter in the
 *flags* slot of an existing response (`T`, now `U`) ships RECEIVER-FIRST,
@@ -1033,11 +1038,14 @@ Servers advertise their storage capabilities and channel coverage to enable inte
 ignored, so later features add letters.  `K` = this store answers the
 children request (`CH Q K`); a server sends it unless its
 `CHATHISTORY_FED_CHILDREN` is off (it answers `K` regardless).  The
-receiver replaces the ad's letters on every `CH A S` (never OR'd), and
-relays and re-floods them with the ad; `STATS chathistoryads` shows them
-as ` features=K` after `(updated ...)`.  An older receiver reads only
-`<retention_days>`; an older middle hop relays and re-floods
-`A S <days>` without them.
+receiver keeps the letters as the store sent them -- `[A-Za-z]` only, at
+most 8, known to it or not -- replacing them on every `CH A S` (never
+OR'd), and relays and re-floods them verbatim with the ad: a hop never
+strips a letter it does not know, and its own `CHATHISTORY_FED_CHILDREN`
+decides only its own ad (Task 14 fix round 1).  `STATS chathistoryads`
+shows them as ` features=<letters>` after `(updated ...)`.  An older
+receiver reads only `<retention_days>`; an older middle hop (before W5
+Task 14) relays and re-floods `A S <days>` without them.
 
 **Retention Update** (sent on REHASH if retention changed):
 ```
