@@ -248,7 +248,11 @@ describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 f
   });
 
   afterAll(async () => {
-    if (sweepStrayRegion()) await rehash();
+    // REHASH also when the value is still set: a case's own sweep may have
+    // removed the region and then failed before its REHASH, leaving the
+    // config value live with nothing left for this sweep to find.
+    const swept = sweepStrayRegion();
+    if (swept || (await getStr(opHub, 'CLIENTTAGDENY')) !== '') await rehash();
     expect(await getStr(opHub, 'CLIENTTAGDENY'), 'CLIENTTAGDENY unset on the hub when this suite is done').toBe('');
     for (const c of clients) {
       try {
