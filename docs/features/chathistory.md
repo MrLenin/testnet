@@ -137,10 +137,18 @@ CHATHISTORY LATEST #channel * 50
 ### Completeness: the `evilnet.github.io/chathistory-partial` batch tag
 
 A store holds a channel's messages only for the time its server received
-them. P10 relays a channel `PRIVMSG`/`NOTICE`/`TAGMSG` only toward links with
-members behind them, so a server receives a channel's messages only while it
-has a local member there (JOIN/PART/MODE/TOPIC/KICK/REDACT reach every server
-and are stored whatever the membership). Stores therefore differ in two ways:
+them. P10 relays a channel `PRIVMSG`/`NOTICE`, `TAGMSG` and multiline batch
+only toward links with members behind them (`TAGMSG` and multiline since W5
+Task 13; a multiline batch goes to the links its start line went to), so a
+server receives a channel's messages only while it has a local member there.
+Channel events (JOIN/PART/MODE/TOPIC/KICK/NICK/QUIT) still reach every server,
+but every channel row passes one storage gate (`channel_store_wanted`, W5
+Task 13): it is stored only when it was made on this server or a local member
+(a user, a local bouncer device, a local held ghost; not a remote alias
+membership) is in the channel at that moment, and only past the
+`CHATHISTORY_REQUIRE_AUTH` rule below. REDACT is not gated: it reaches every
+server and is applied wherever its parent is, kept as a tombstone where it is
+not. Stores therefore differ in two ways:
 over the windows in which a server had no member in the channel, and over
 netsplits. A query is answered by the local store plus, when the local answer
 may be incomplete, a fan-out to the storage servers currently linked.
@@ -335,10 +343,11 @@ channel) merges normally: those rows are that channel's history and everyone
 present on the surviving side sees them, ops included, and can REDACT.
 
 Storage follows the retrieval policy: a row that no enabled gate would ever let
-anyone retrieve is not stored. This is existing behaviour (channel.c /
-ircd_relay.c storage gate): with `CHATHISTORY_REQUIRE_AUTH` on, a row sent into
-a channel with no authenticated member (`authusers == 0`) is skipped unless the
-channel is `+H` public-history. Strict presence never gates storage: every
+anyone retrieve is not stored. With `CHATHISTORY_REQUIRE_AUTH` on, a row sent
+into a channel with no authenticated member (`authusers == 0`) is skipped
+unless the channel is `+H` public-history. Since W5 Task 13 this is part of the
+one storage gate every channel row passes (`channel_store_wanted`, channel.c):
+messages, reactions (`TAGMSG`), multiline batches and every channel event alike. Strict presence never gates storage: every
 connection has a presence anchor (account or ephemeral session), so someone
 present can always retrieve. The sender counts as a member, so a user alone in
 a scratchpad channel keeps their own history. There is no sole-member cull: it

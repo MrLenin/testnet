@@ -557,13 +557,14 @@ Tags follow IRCv3 message-tags specification:
 2. Extract client-only tags from message
 3. Validate target exists and is accessible
 4. Relay to local recipients with `message-tags` capability
-5. Send `TM @+typing=active #channel` to servers
+5. Send `TM #channel` (client tags in the `,C` tag segment; the `@<tags>` body form only with `P10_MESSAGE_TAGS` off) toward each IRCv3-aware server link with a member of the channel behind it, once per link, deaf members skipped (`sendcmdto_channel_serv_butone_v3`, W5 Task 13). A server with no member, and every legacy link, gets nothing. A DM goes toward the target's server only, when that next hop is IRCv3-aware.
 
 **Receiver (Nefarious)**:
-1. Parse TM command with @tags parameter
+1. Parse TM command (client tags from `,C`, or the `@tags` parameter)
 2. Validate target (channel or user numeric)
 3. Relay to local recipients with `message-tags` capability
-4. Propagate to other servers
+4. Store a channel reaction only past the storage gate (W5 Task 13): a member of ours in the channel, and the `CHATHISTORY_REQUIRE_AUTH` rule; typing-only TAGMSGs are never stored
+5. Propagate member-routed, as the sender does (never back toward the source)
 
 **Services (X3)**:
 - Ignores TAGMSG commands
@@ -660,7 +661,7 @@ Example: `AB1703334400` (server AB, timestamp-based)
 #### Architecture
 
 Chathistory uses a **federated query** model:
-- Each storage server stores the channel messages it receives in local RocksDB. P10 relays a channel message only toward links with members behind them, so a server holds a channel's messages only for the windows in which it had a local member there (its *receive windows*, recorded per channel; W5 Task 9) -- not all of them
+- Each storage server stores the channel messages it receives in local RocksDB. P10 relays a channel message -- PRIVMSG/NOTICE, TAGMSG and multiline alike (W5 Task 13) -- only toward links with members behind them, so a server holds a channel's messages only for the windows in which it had a local member there (its *receive windows*, recorded per channel; W5 Task 9) -- not all of them. Channel events reach every server, but every channel row passes one storage gate (`channel_store_wanted`): made here, or a local member in the channel then; and `CHATHISTORY_REQUIRE_AUTH`. The gate's member predicate (non-zombie `MyConnect`) is never narrower than the window predicate, so a server stores every row inside its open windows
 - Clients query their connected server via the `CHATHISTORY` client command
 - When the local answer may be incomplete, servers query peers for additional messages: for a channel, when the span the page claims is not inside one receive window or overlaps a storage peer's absence (a full page included); for a PM, when the page is short or overlaps an absence
 - Results are merged and deduplicated by msgid before returning to client
@@ -2017,16 +2018,14 @@ ABAAB ML -ABAAB1735308001 BBAAC :
 1. Client completes multiline BATCH with `-batchid`
 2. `process_multiline_batch()` validates target and permissions
 3. Delivers to local clients (as BATCH for multiline-capable, individual PRIVMSG otherwise)
-4. Sends `ML +batchid target :first_line` to all other servers
-5. Sends continuation lines with `ML batchid` or `ML cbatchid`
-6. Sends `ML -batchid target :` to end batch
+4. For a channel, to each server link with a member behind it, once (`ml_channel_links()`): a multiline link gets the whole batch back to back -- `ML +batchid target :first_line`, the continuation lines (`ML batchid` / `ML cbatchid`), then `ML -batchid target :` -- and a legacy link gets the fallback PRIVMSGs. A DM goes toward the target's server.
 
 **Receiver (Nefarious - remote server)**:
 1. `ms_multiline()` receives ML command
-2. Propagates to other servers (except source)
-3. On `+`: Creates `S2SMultilineBatch` struct, stores first line
+2. On `+`: Creates `S2SMultilineBatch` struct, stores first line; for a channel batch it fixes the batch's relay route there: the multiline links with a member of the channel behind them, never the source (W5 Task 13)
+3. Propagates the line: a channel batch's lines go to exactly the links in its route, compared by pointer with the live downlinks (a link gained mid-batch gets nothing of it; one that lost its members still gets the end); a line of a batch this server has no record of goes to the links with a member now; a channel unknown here goes nowhere; a DM batch goes to every multiline link but the source
 4. On normal/concat: Adds line to batch with concat flag
-5. On `-`: Delivers batch to local clients via `deliver_s2s_multiline_batch()`
+5. On `-`: Delivers batch to local clients via `deliver_s2s_multiline_batch()`, sends the fallback PRIVMSGs to legacy links with members, and stores a channel batch only past the storage gate (a member of ours in the channel, and `CHATHISTORY_REQUIRE_AUTH`)
 6. Frees batch structure
 
 **Batch Storage**:
