@@ -258,6 +258,22 @@ never the end tag. Pages over spans this server fully received ask nothing.
 `CHATHISTORY_FED_CHILDREN` (default on) turns the request off on a server, and
 takes `K` off its storage ad at its next link; it still answers requests.
 
+On any fan-out, a peer's row that is a reaction or REDACT of a row of the page
+is context, spliced after that row and never counted -- whether the peer
+declared it or not: a page keeps 64 declarations, and a child past them arrives
+bare (W5 Task 15). A reaction to a reaction stays a row, as does a copy of a
+local row. The context a page's peers send has a bound of its own (500),
+apart from the rows' (500): past it a child is dropped, which is never partial
+and never costs a row.
+
+A page never shows what was redacted. Every message a REDACT on the page names
+is hidden, however many REDACTs the page carries; the reactions hung on a
+redacted message go with it (its REDACT stays); and a reaction shown as
+context, whose own REDACT is on the page only when its time is (context has no
+context of its own), is looked up in this server's store -- which holds every
+REDACT, a tombstone where the message is not held -- and hidden if it was
+redacted, or if the lookup cannot be read.
+
 The span a page claims runs from where it starts to where it stopped: its
 last row when it filled up, the far bound when the walk ran out. `LATEST`
 starts at now (`[oldest row, now]` when full, `[anchor or open, now]` when
