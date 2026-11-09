@@ -334,9 +334,11 @@ export interface Residue {
  *   4. The hub stays a member until tMid + 33 s, so its receive window
  *      covers [creation, tMid] once it closes (a close is backdated 30 s).
  *   5. H3 PARTs, H1 QUITs: the hub has no member.
- *   6. A2 (acctA) joins on the leaf; L reacts to parent.  A channel TAGMSG
- *      goes only toward links with members (W5 Task 13): the hub is not
- *      sent it and does not store it; the leaf does.  A2 QUITs.
+ *   6. A2 (acctA) joins on the leaf; L reacts to parent (`r`) and to l1
+ *      (`r2`).  A channel TAGMSG goes only toward links with members (W5
+ *      Task 13): the hub is not sent them and does not store them; the leaf
+ *      does.  `r2`'s parent is a row both stores hold, so the leaf declares
+ *      it on its own page too (the both-legs case).  A2 QUITs.
  *   7. H2 (plain) joins on the hub (tH2).
  *
  * Every authed client QUITs only after bouncerDisableHold (a held ghost on
@@ -407,9 +409,10 @@ export async function buildResidue(
   await sleep(300);
   const seen = a2.allLines.length;
   l.send(`@+draft/reply=${parent};+draft/react=${t('r')} TAGMSG ${chan}`);
+  l.send(`@+draft/reply=${l1};+draft/react=${t('r2')} TAGMSG ${chan}`);
   const deadline = Date.now() + 5000;
-  while (!a2.allLines.slice(seen).some((x) => / TAGMSG /.test(x) && x.includes(t('r')))) {
-    if (Date.now() > deadline) throw new Error('the reaction never reached A2 on the leaf');
+  while (!a2.allLines.slice(seen).some((x) => / TAGMSG /.test(x) && x.includes(t('r2')))) {
+    if (Date.now() > deadline) throw new Error('the reactions never reached A2 on the leaf');
     await sleep(100);
   }
   await sleep(500);

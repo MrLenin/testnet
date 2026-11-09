@@ -298,6 +298,31 @@ describe('chathistory: a federated page asks K-capable stores for its rows\' chi
     expect(lines.length).toBe(1);
   }, 60_000);
 
+  it('a child both the page leg and the children request bring shows once', async () => {
+    // r2 reacts to l1, which both stores hold.  The leaf's own AROUND page
+    // (l1 l2 l3) holds l1, so it declares r2 as l1's context on the page
+    // leg (CH C <reqid>); the hub also lists l1 in its children request,
+    // which brings r2 again (CH C <reqid>K).  The splice keeps one.
+    await sleep(1000);
+    const mark = new Date().toISOString();
+    const start = r.h2.allLines.length;
+    const page = await history(r.h2, `AROUND ${r.chan} msgid=${r.parent} 3`);
+    expect(page.rows.map((x) => x.text)).toEqual([r.t('p0'), r.t('parent'), r.t('l1')]);
+    const lines = r.h2.allLines.slice(start).filter((x) => /^@[^ ]*batch=hist/.test(x));
+    const r2 = lines.filter((x) => x.includes(r.t('r2')));
+    expect(r2.length, 'r2 once').toBe(1);
+    expect(r2[0]).toMatch(/draft\/chathistory-context/);
+    const ri = lines.findIndex((x) => x.includes(r.t('r2')));
+    expect(lines[ri - 1], 'after its parent').toContain(r.t('l1'));
+    await sleep(500);
+    // The hub received it on both legs.
+    const decl = new RegExp(` CH C (\\S+) ${esc(r.l1)} (\\S+)`);
+    const legs = parsedServerLines('nefarious', mark)
+      .map((l) => decl.exec(l)).filter((m) => m).map((m) => m![1]);
+    expect(legs.some((q) => !q.endsWith('K')), `the page leg declared it: ${legs.join(' ')}`).toBe(true);
+    expect(legs.some((q) => q.endsWith('K')), `the children leg brought it: ${legs.join(' ')}`).toBe(true);
+  }, 60_000);
+
   it('with CHATHISTORY_FED_CHILDREN off the hub asks no children and the page is as before', async () => {
     await setFeature(r.opHub, 'CHATHISTORY_FED_CHILDREN', 'FALSE');
     try {
@@ -368,13 +393,18 @@ describe('chathistory: a federated page asks K-capable stores for its rows\' chi
 
     it('an account absent when the reaction was said does not see it', async () => {
       // acctB (H3) parted before the reaction: its rows, not the reaction.
+      // The children were still asked for (and the leaf answers without a
+      // presence filter): the hub's own filter is what drops the reaction.
       s.h3.send(`JOIN ${s.chan}`);
       await s.h3.waitForJoin(s.chan);
-      await sleep(500);
+      await sleep(1000);
+      const mark = new Date().toISOString();
       const start = s.h3.allLines.length;
       const page = await history(s.h3, `BEFORE ${s.chan} timestamp=${s.tMid} 50`);
       expect(page.rows.map((x) => x.text)).toEqual([s.t('p0'), s.t('parent')]);
       expect(reactionLines(s.h3, start, s.t('r'))).toEqual([]);
+      await sleep(500);
+      expect(leafQueries(s.chan, 'K', mark).length, 'the children were asked for').toBe(1);
     }, 90_000);
   });
 });

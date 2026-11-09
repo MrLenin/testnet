@@ -31,12 +31,14 @@
  *   - the K-leg declaration table overflowing (more than 16 in flight).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
   uniqueChannel,
   uniqueId,
   releaseTestAccount,
   bouncerDisableHold,
   parsedServerLines,
+  HUB_NAME,
   RawSocketClient,
 } from '../helpers/index.js';
 import {
@@ -96,6 +98,21 @@ async function relinkLeaf(opHub: RawSocketClient, c: RawSocketClient): Promise<v
     if (!linked) await restoreLinks([LEAF_NAME]);
   }
   await waitLeafAbsenceClosed(c);
+}
+
+/** `H :  Federation children: ... unanswered N` on the hub. */
+async function childrenUnanswered(op: RawSocketClient): Promise<number> {
+  op.clearRawBuffer();
+  op.send(`STATS chathistory ${HUB_NAME}`);
+  const lines: string[] = [];
+  for (;;) {
+    const m = await op.waitForParsedLine((x) => x.command === '249' || x.command === '219', 45_000);
+    if (m.command === '219') break;
+    lines.push(m.params[m.params.length - 1] ?? '');
+  }
+  const f = lines.map((l) => /Federation children: .* unanswered (\d+)/.exec(l)).find((m) => m);
+  if (!f) throw new Error(`no Federation children line:\n${lines.join('\n')}`);
+  return Number(f[1]);
 }
 
 /** A reply line from the leaf to the fake (an optional `@tags ` prefix). */
@@ -206,6 +223,55 @@ describe.skipIf(!RUN_RESTART)('the children request on the wire (W5 Task 14)', (
     expect(rows[0]).toContain(r.t('l2'));
   }, 60_000);
 
+  it('a REDACT is a child the leaf answers with', async () => {
+    // L redacts l3 (both stores hold it; the REDACT is broadcast and kept
+    // by both): asked for l3's children, the leaf answers with the REDACT.
+    const num = fake.numeric;
+    const seen = r.l.allLines.length;
+    r.l.send(`REDACT ${r.chan} ${r.l3} :k-redact`);
+    await r.l.waitForLine(new RegExp(` REDACT \\S+ ${esc(r.l3)}`), 10_000);
+    await sleep(500);
+    expect(r.l.allLines.slice(seen).some((l) => / FAIL /.test(l)), 'the REDACT was accepted').toBe(false);
+    const reqid = `${num}11K`;
+    const from = fake.mark();
+    fake.send(`${num} CH Q ${r.chan} K * 500 ${reqid} ${leafNum} * P${num}AAA 0 :${r.l3}`);
+    const e = await fake.waitFor((l) => reply(`E ${reqid} `).test(l), 15_000, from);
+    const lines = fake.lines.slice(from);
+    const c = lines.map((l) => reply(`C ${reqid} ${esc(r.l3)} :?(\\S+)`).exec(l)).find((m) => m);
+    expect(c, `l3's child was declared: ${lines.join(' | ')}`).toBeTruthy();
+    const row = lines.find((l) => reply(`(R|Z|B) ${reqid} ${esc(c![1])} \\S+ 11 `).test(l));
+    expect(row, 'the child is a REDACT row (type 11)').toBeTruthy();
+    expect(e).toMatch(reply(`E ${reqid} :?1(\\s|$)`));
+  }, 60_000);
+
+  it('a children request that is never answered costs a context-only page nothing', async () => {
+    // The leaf is paused past CHATHISTORY_TIMEOUT (3 s on the bed): neither
+    // the page query nor the children request is answered.  The page fanned
+    // out for its context only, so it keeps its rows and end tag; the lost
+    // children leg is counted (STATS "unanswered") and never makes it
+    // partial.  (A store that answers the page but not K -- an own-span
+    // page with only K lost -- needs a K-capable store that ignores K: not
+    // built on the bed; fed_timeout_callback marks only the page leg.)
+    const before = await childrenUnanswered(r.opHub);
+    const start = r.h2.allLines.length;
+    let page: Awaited<ReturnType<typeof history>>;
+    let paused = false;
+    try {
+      execFileSync('docker', ['pause', 'nefarious2']);
+      paused = true;
+      page = await history(r.h2, `BEFORE ${r.chan} timestamp=${r.tMid} 50`);
+    } finally {
+      if (paused) execFileSync('docker', ['unpause', 'nefarious2']);
+    }
+    expect(page.rows.map((x) => x.text)).toEqual([r.t('p0'), r.t('parent')]);
+    expect(r.h2.allLines.slice(start).filter((x) => /^@[^ ]*batch=hist/.test(x) && x.includes(r.t('r'))),
+      'no reaction: the leaf never answered').toEqual([]);
+    expect(page.partial, 'a lost children leg is not partial').toBe(false);
+    expect(page.end, 'its rows are complete: the end tag stays').toBe(true);
+    expect(await childrenUnanswered(r.opHub), 'the unanswered children store is counted').toBe(before + 1);
+    await sleep(2000);   // the leaf's late replies drain
+  }, 90_000);
+
   it('a store whose ad lacks K is asked no children; with K back it is', async () => {
     const page = async (): Promise<{ lines: string[]; end: boolean; partial: boolean; rows: string[]; mark: string }> => {
       await sleep(1000);
@@ -223,13 +289,19 @@ describe.skipIf(!RUN_RESTART)('the children request on the wire (W5 Task 14)', (
       };
     };
     const kRe = new RegExp(` CH Q ${esc(r.chan)} K `, 'i');
+    /** The leaf's CH A S as the hub relays it to the fake: its letters. */
+    const adRe = new RegExp(`^(?:@\\S+ )?${leafNum} CH A S \\d+(?: :?(\\S+))?$`);
     const bRe = new RegExp(` CH Q ${esc(r.chan)} B `, 'i');
 
     await setFeature(r.opLeaf, 'CHATHISTORY_FED_CHILDREN', 'FALSE');
     try {
       expect(await featureNow(r.opLeaf, 'CHATHISTORY_FED_CHILDREN'), 'the switch is off on the leaf').toBe('FALSE');
+      const offFrom = fake.mark();
       await relinkLeaf(r.opHub, r.h2);
       expect(await adFeatures(r.opHub, LEAF_NAME), 'the leaf\'s ad has no K').not.toContain('K');
+      // The hub relays the leaf's ad to its other links as it came: no letter.
+      expect(fake.lines.slice(offFrom).filter((l) => adRe.test(l)).map((l) => adRe.exec(l)![1] ?? ''),
+        'the relayed ad carries no letter').toContain('');
 
       const off = await page();
       expect(off.rows).toEqual([r.t('p0'), r.t('parent')]);
@@ -243,8 +315,11 @@ describe.skipIf(!RUN_RESTART)('the children request on the wire (W5 Task 14)', (
       await setFeature(r.opLeaf, 'CHATHISTORY_FED_CHILDREN', 'TRUE');
     }
     expect(await featureNow(r.opLeaf, 'CHATHISTORY_FED_CHILDREN'), 'the switch restored').toBe('TRUE');
+    const onFrom = fake.mark();
     await relinkLeaf(r.opHub, r.h2);
     expect(await adFeatures(r.opHub, LEAF_NAME), 'K is back in the leaf\'s ad').toContain('K');
+    expect(fake.lines.slice(onFrom).filter((l) => adRe.test(l)).map((l) => adRe.exec(l)![1] ?? ''),
+      'the relayed ad carries the leaf\'s K').toContain('K');
 
     const on = await page();
     expect(on.rows).toEqual([r.t('p0'), r.t('parent')]);
