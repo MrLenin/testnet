@@ -31,6 +31,7 @@ import {
   uniqueChannel,
   uniqueId,
   releaseTestAccount,
+  ownNick,
   HUB_NAME,
   RawSocketClient,
 } from '../helpers/index.js';
@@ -82,6 +83,11 @@ async function setBool(op: RawSocketClient, name: string, value: 'TRUE' | 'FALSE
 
 /** ISO time of `ms`. */
 const iso = (ms: number): string => new Date(ms).toISOString();
+
+/** How long after the hub processed an event (seen by its echo) its window
+ * surely opened: the 30 s slack, plus a margin for the second a span is
+ * widened to. */
+const SLACK_MARGIN_MS = 33_000;
 
 describe('a receive window is open only while the storage rule holds (W5 Task 13, R43)', () => {
   const clients: RawSocketClient[] = [];
@@ -145,9 +151,12 @@ describe('a receive window is open only while the storage rule holds (W5 Task 13
 
     // A, authenticated, joins on the hub: the channel's first.
     const a = track(await authed(HUB, 'rsa', pool, undefined, CH_MSG_CAPS));
-    const tJoin = Date.now();
     a.send(`JOIN ${chan}`);
     await a.waitForJoin(chan);
+    // Taken after the hub's echo: the hub (under valgrind) can process a
+    // JOIN seconds after it was sent, and the window opens 30 s after it
+    // processed it -- never after this.
+    const tJoin = Date.now();
     await sleep(300);
 
     // The hub's window was shut until now and opens 30 s after A's JOIN:
@@ -164,7 +173,7 @@ describe('a receive window is open only while the storage rule holds (W5 Task 13
     expect(await fedStarted(op), 'not yet received: federates').toBe(early + 1);
 
     // ... while one past the slack is: the window opened there.
-    await sleep(Math.max(0, tJoin + 31_500 - Date.now()));
+    await sleep(Math.max(0, tJoin + SLACK_MARGIN_MS - Date.now()));
     const tOpen = Date.now();
     await sleep(1100);
     await say(l, chan, t('m3'));
@@ -173,6 +182,58 @@ describe('a receive window is open only while the storage rule holds (W5 Task 13
     const after = await history(a, `AFTER ${chan} timestamp=${iso(tOpen)} 10`);
     expect(after.rows.map((r) => r.text)).toEqual([t('m3')]);
     expect(await fedStarted(op), 'received since the slack: answered locally').toBe(late);
+  }, 120_000);
+
+  it('the channel\'s last authenticated member leaving on the leaf shuts the hub\'s window', async () => {
+    // The prod path: the crossing to no authenticated member is a REMOTE
+    // member's PART here.  The hub has a member of its own all along (H),
+    // so only that crossing can shut its window.
+    const op = await hubOper();
+    await setBool(op, 'CHATHISTORY_REQUIRE_AUTH', 'TRUE');   // the hub alone
+    const chan = uniqueChannel('rsr');
+    const id = uniqueId();
+    const t = (s: string) => `${s}-${id}`;
+
+    const h = track(await plain(HUB, 'rsh', CH_MSG_CAPS));
+    h.send(`JOIN ${chan}`);
+    await h.waitForJoin(chan);
+    const l = track(await authed(LEAF, 'rsl', pool, undefined, CH_MSG_CAPS));
+    const ln = ownNick(l);
+    l.send(`JOIN ${chan}`);
+    await l.waitForJoin(chan);
+    // L's JOIN on the hub (H sees it): the channel's first authenticated
+    // member, so the hub's window opens 30 s after this.
+    await h.waitForLine(new RegExp(`:${ln}!\\S+ JOIN ${chan}`, 'i'), 10_000);
+    const tL = Date.now();
+    const l2 = track(await plain(LEAF, 'rsm', CH_MSG_CAPS));
+    l2.send(`JOIN ${chan}`);
+    await l2.waitForJoin(chan);
+    await sleep(Math.max(0, tL + SLACK_MARGIN_MS - Date.now()));
+    const tOpen = Date.now();
+    await sleep(1100);
+    // Received and kept by both: the hub's window is open.
+    await say(l2, chan, t('p'));
+    await h.waitForLine(new RegExp(t('p')), 8000);
+
+    // L parts on the leaf: the hub's count crosses to 0 on a remote PART.
+    l.send(`PART ${chan}`);
+    await h.waitForLine(new RegExp(`:${ln}!\\S+ PART :?${chan}`, 'i'), 10_000);
+    // The hub refuses m (no authenticated member); the leaf keeps it.
+    await say(l2, chan, t('m'));
+    await h.waitForLine(new RegExp(t('m')), 8000);
+
+    const a = track(await authed(HUB, 'rsa', pool, undefined, CH_MSG_CAPS));
+    a.send(`JOIN ${chan}`);
+    await a.waitForJoin(chan);
+    await sleep(300);
+    // A span from inside the window that was open: had the remote PART not
+    // shut it, the window would still claim [tOpen, now] and the page
+    // would be answered locally without m.
+    const before = await fedStarted(op);
+    const page = await history(a, `AFTER ${chan} timestamp=${iso(tOpen)} 10`);
+    expect(page.rows.map((r) => r.text), 'm, which only the leaf kept, is on the page')
+      .toEqual([t('p'), t('m')]);
+    expect(await fedStarted(op), 'the page federated').toBe(before + 1);
   }, 120_000);
 
   it('SET CHATHISTORY_REQUIRE_AUTH shuts the window of every channel with no authenticated member', async () => {
@@ -246,7 +307,7 @@ describe('a receive window is open only while the storage rule holds (W5 Task 13
     expect(await fedStarted(op), 'the +P stretch is not received: federates').toBe(before + 1);
 
     // Past the slack after -P the window is open again.
-    await sleep(Math.max(0, tMinus + 31_500 - Date.now()));
+    await sleep(Math.max(0, tMinus + SLACK_MARGIN_MS - Date.now()));
     const tOpen = Date.now();
     await sleep(1100);
     await say(h, chan, t('b1'));
