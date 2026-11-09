@@ -731,7 +731,8 @@ children (reactions, REDACTs) of named msgids:
 ```
 [REQ]   CH Q <target> K <+|*> <cap> <reqid>K <dest> * <P|F><yxx> <mask> :<msgid> [<msgid> ...]
           <+|*>  + = more K lines of this request follow to this store; * = the last
-          <cap>  the most children the requester takes (500)
+          <cap>  the most non-REDACT children the requester takes (500); every
+                 REDACT child is sent regardless
 [STORE] CH C <reqid>K <parent> <child> [:<child's client tags>]   } per child of each listed
 [STORE] CH R|Z|B <reqid>K <child> ...                              } msgid, as page context
 [STORE] CH E <reqid>K <n> [U]                                      after the * line only
@@ -748,9 +749,12 @@ children (reactions, REDACTs) of named msgids:
 - A store answers from its reply index, which is keyed by the parent's
   msgid and written when the child is stored: it answers for a parent it
   never held.  The children are found exactly as a local page attaches
-  context (a TAGMSG or REDACT, in time order), filtered by `<mask>` and
-  the typing-only veto, at most `min(<cap>, 500)` per line, each after a
-  `CH C` naming the msgid it was asked about.  No presence filter: the
+  context (a TAGMSG or REDACT, in time order), each after a `CH C` naming
+  the msgid it was asked about.  Non-REDACT children are filtered by
+  `<mask>` and the typing-only veto, at most `min(<cap>, 500)` per line;
+  every REDACT child is sent whatever `<mask>` and `<cap>` say (the
+  requester's redaction filter needs it even for a client that will never
+  see a REDACT line).  No presence filter: the
   requester filters every row it is sent, as for page context.
 - Stateless per line: each line is answered as it arrives and one `E`
   follows the `*` line (P10 is FIFO per link and the path is fixed).

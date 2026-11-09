@@ -294,10 +294,12 @@ with no REDACT among them, the reaction is hidden. That one byte is ignored by
 an older build, which reads the index's keys only, so rolling back is safe
 (its lookups then read every child row, as before). A server with no store
 hides every such reaction. A store does not send a peer a context reaction it
-cannot show to be unredacted, and never leaves a REDACT out of what it sends
--- not for the asking client's caps, not for a cap on how many children it
-sends: the asking server's replay drops REDACT lines for a client without
-`draft/message-redaction`, after its redaction filter has used them.
+cannot show to be unredacted, and never leaves out a REDACT it sends as
+context -- on a page or in a children answer -- not for the asking client's
+caps, not for a cap on how many children it sends: the asking server's replay
+drops REDACT lines for a client without `draft/message-redaction`, after its
+redaction filter has used them. The REDACT *rows* of a store's own page follow
+the asking client's caps, as a local page's do.
 
 Log lines from these paths (SYSTEM log):
 
@@ -306,8 +308,9 @@ Log lines from these paths (SYSTEM log):
   channel's window in one batch (WARNING `... not stored ...` if the batch
   fails);
 - WARNING `chathistory <target>: N context row(s) not shown, their redaction
-  could not be read` -- a store read error during the page's lookups; the
-  reactions were hidden (fail closed);
+  could not be read` -- a store read error during the page's lookups, or a
+  reaction with more than 32 children indexed before the upgrade (untyped,
+  none a REDACT); the reactions were hidden (fail closed);
 - NOTICE `chathistory <target>: request <reqid> lost a peer's row <msgid>
   (type N) before reading it` -- a reassembly slot was not free, or a line
   would not decode, or a compressed row came to a build without zstd;
