@@ -214,10 +214,13 @@ describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 f
     }
     return rest;
   }
-  function sweepStrayRegion(): void {
+  /** Removes a leftover marked region, if one is there; true if it was. */
+  function sweepStrayRegion(): boolean {
     const before = readInclude();
     const swept = withoutOurs(before);
-    if (swept !== before) writeInclude(swept);
+    if (swept === before) return false;
+    writeInclude(swept);
+    return true;
   }
 
   const clients: RawSocketClient[] = [];
@@ -235,12 +238,18 @@ describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 f
 
   beforeAll(async () => {
     opHub = track(await operOn(PRIMARY_SERVER));
-    sweepStrayRegion();
+    // A run that died mid-case may have left its region in the include
+    // (shared by every fork image through the gitsync_data volume) --
+    // same pattern as bouncer-self-ban.test.ts. REHASH only if the sweep
+    // actually found something: its F: line, if any, is already gone
+    // from the live feature until the next REHASH either way, but the
+    // 005 token the stray value last set stays up until one happens.
+    if (sweepStrayRegion()) await rehash();
   });
 
   afterAll(async () => {
-    sweepStrayRegion();
-    await rehash();
+    if (sweepStrayRegion()) await rehash();
+    expect(await getStr(opHub, 'CLIENTTAGDENY'), 'CLIENTTAGDENY unset on the hub when this suite is done').toBe('');
     for (const c of clients) {
       try {
         c.send('QUIT');
@@ -253,8 +262,8 @@ describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 f
 
   it('a config-form CLIENTTAGDENY value keeps the 005 in spec form across a REHASH', async () => {
     const before = readInclude();
-    writeInclude(before + MARK_BEGIN + 'Features { "CLIENTTAGDENY" = "+draft/language"; };\n' + MARK_END);
     try {
+      writeInclude(before + MARK_BEGIN + 'Features { "CLIENTTAGDENY" = "+draft/language"; };\n' + MARK_END);
       await rehash();
 
       const { c: a } = await connect('ctdg');
@@ -266,5 +275,84 @@ describe('CLIENTTAGDENY survives a REHASH when set through ircd.conf (hotfix 6 f
       sweepStrayRegion();
       await rehash();
     }
+  });
+});
+
+/**
+ * Fix round 2 (MEDIUM, pre-existing): build_isupport_lines() (s_user.c)
+ * trusted ircd_snprintf()'s "would-be length without truncation" return
+ * value for `used += len` even when the write into `buf + used` was
+ * actually truncated. `used`/`usable` were plain `int`, so one ISUPPORT
+ * value longer than the room left on the line (~410 bytes on the bed)
+ * made `usable - used` go negative -- a huge size_t the next time it
+ * reached ircd_snprintf() as a buffer size, or at the final
+ * `buf[used] = '\0'`, both landing past buf[BUFSIZE]. Reachable by an
+ * operator via config or a runtime SET, no client cooperation needed --
+ * CLIENTTAGDENY can run close to BUFSIZE since the rest of hotfix 6.
+ *
+ * Can't be covered by CMocka: build_isupport_lines() isn't pure (it
+ * walks the live #isupport linked list and allocates #isupport_lines
+ * SLinks via make_link()/DupString()). This drives it through the
+ * ordinary CLIENTTAGDENY SET/005 path instead, with a value sized to
+ * exceed one line's budget on its own.
+ */
+describe('an ISUPPORT value longer than the line budget gets its own line, not a buffer overflow (hotfix 6 fix round 2, stack overflow)', () => {
+  const clients: RawSocketClient[] = [];
+  const track = (c: RawSocketClient): RawSocketClient => {
+    clients.push(c);
+    return c;
+  };
+  let opHub: RawSocketClient;
+  let original = '';
+
+  beforeAll(async () => {
+    opHub = track(await operOn(PRIMARY_SERVER));
+    original = await getStr(opHub, 'CLIENTTAGDENY');
+  });
+
+  afterAll(async () => {
+    await setCTD(opHub, original);
+    expect(await getStr(opHub, 'CLIENTTAGDENY'), 'CLIENTTAGDENY restored to its original value').toBe(original);
+    for (const c of clients) {
+      try {
+        c.send('QUIT');
+        c.close();
+      } catch {
+        /* already gone */
+      }
+    }
+  });
+
+  it('a ~450-byte CLIENTTAGDENY still produces well-formed, in-budget 005 lines', async () => {
+    // Distinct short entries (no dedup collapsing): 38 * 11 + 37 commas
+    // =~ 455 bytes -- comfortably over the ~412-byte line budget
+    // (BUFSIZE - 10 - server name - RPL_ISUPPORT format - NICKLEN) on
+    // this bed on its own, the exact shape that used to run `used` past
+    // `usable` and past BUFSIZE. Kept well under the 512-byte IRC wire
+    // line limit for the SET command itself (`SET CLIENTTAGDENY ` + the
+    // value is ~474 bytes here) -- a value that only overflows by being
+    // too long to even SEND would test something else entirely.
+    const longValue = Array.from({ length: 38 }, (_, i) => `draft/tag${String(i).padStart(2, '0')}`).join(',');
+    expect(longValue.length).toBeGreaterThan(412);
+    expect(`SET CLIENTTAGDENY ${longValue}`.length).toBeLessThan(500);
+    await setCTD(opHub, longValue);
+    expect(await getStr(opHub, 'CLIENTTAGDENY')).toBe(longValue);
+
+    const { c } = await connect('ctdh');
+    track(c);
+    const lines005 = c.allLines.filter((l) => / 005 /.test(l));
+    expect(lines005.length, 'at least one 005 line').toBeGreaterThan(0);
+    for (const l of lines005) {
+      expect(l.length, `005 line within the 512-byte IRC line limit:\n${l}`).toBeLessThanOrEqual(512);
+      expect(l, `005 line well-formed (ends with the ISUPPORT trailer):\n${l}`).toMatch(/:are supported by this server$/);
+    }
+
+    // The server is still alive and responsive after rendering it --
+    // the crash this guards against would have taken the connection
+    // (and likely the process) down before this could ever run.
+    c.clearRawBuffer();
+    c.send('PING :still-here');
+    const pong = await c.waitForLine(/PONG/, 5000);
+    expect(pong).toMatch(/still-here/);
   });
 });
