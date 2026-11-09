@@ -267,11 +267,13 @@ flight whose rows never came) does the page fall back to treating an
 undeclared reaction or REDACT whose parent is on the page as context. The
 context a page's peers send has a bound of its own (500), apart from the
 rows' (500): past it a child is dropped, which is never partial and never
-costs a row. A REDACT is never lost to a bound: its target is kept and still
-hidden, and if even that cannot be kept the page's peer rows are withheld
-(fail closed; partial when they were the page's own rows). A peer's row lost
-before it could be read (a full reassembly table, an undecodable line) makes
-the page partial, and a REDACT lost that way withholds the peer rows too.
+costs a row. A REDACT is never lost to a bound, nor to the merge's own limit:
+the target of every REDACT a peer sends is kept and still hidden. A peer's row
+lost before it could be read (a full reassembly table, an undecodable line)
+makes the page partial; a REDACT lost that way still hides its target when it
+was declared, and when its target cannot be known -- or the kept targets
+overflow -- every row of the page a REDACT could name is withheld, this
+server's own included (fail closed, not partial).
 
 A page never shows what was redacted. Every message a REDACT on the page names
 is hidden, however many REDACTs the page carries; the reactions hung on a
