@@ -2682,22 +2682,14 @@ Client                Nefarious              X3
    |<--903 SASL success---|                   |
 ```
 
-### Mechanism Broadcast (M Subcmd) — NOT IMPLEMENTED
+### Mechanism Broadcast (M Subcmd)
 
-> **Status (2026-09-21):** live X3 has no emitter for this form; it existed only on an
-> abandoned X3 branch. The ircd handler and its end-of-burst re-send were removed from
-> both fork branches (`c290296`) and the mesh (`4924fc6`). The advertised `sasl=` value
-> is per-node configuration (`sasl_local_mechanisms()`, `SASL_LOCAL_MECHANISMS` /
-> `SASL_DEFAULT_MECHANISMS`) plus the iauth mechanism cache. A `SASL * * M` line on the
-> wire is now relayed like any other network-wide `SASL *` form and otherwise ignored.
-> The description below is kept for the record.
+**Purpose**: Services announce the SASL mechanisms they offer, so the `sasl=` CAP value can list them.
 
-**Purpose**: Dynamically advertise available SASL mechanisms.
-
-**Direction**: X3 → Nefarious (broadcast)
+**Direction**: services -> network (broadcast, relayed unchanged by every server)
 
 ```
-[X3_NUMERIC] SASL * * M :[MECHANISM_LIST]
+[SERVICES_NUMERIC] SASL * * M :[MECHANISM_LIST]
 ```
 
 **Example**:
@@ -2705,14 +2697,11 @@ Client                Nefarious              X3
 Az SASL * * M :PLAIN,EXTERNAL,OAUTHBEARER
 ```
 
-**When Sent**:
-1. After X3 completes burst (EOB acknowledgment)
-2. When Keycloak availability changes
-3. When any authentication backend status changes
+**Nefarious handling** (fork servers): `ms_sasl` stores the list (`sasl_mechanisms_announced()`, `ircd/sasl_mechs.c`), logs `SASL mechanisms set to: <list>`, and relays the line. The precedence for the advertised value (`cap_sasl_mechanisms()`): the server's own Keycloak mechanisms, then this list, then `SASL_DEFAULT_MECHANISMS`. The reply must be `M` exactly. The list must be comma-separated mechanism names (RFC 4422's characters, at most 24 each, no empty entry) and short enough to be stored whole (126 bytes); any other list is relayed but not stored, and a warning is logged once until a valid list arrives. An empty list withdraws a stored list that services announced, and leaves IAuth's list in place. Every other `SASL *` form is relayed only. Servers do not re-send the list at end of burst; services re-send it when servers link. (A handler for this line was removed in `c290296` while nothing sent it, and restored with X3's sender.)
 
-**Nefarious Handling** (historical, removed 2026-09-21):
-- Stored the mechanism list in global `SaslMechanisms[]` (the setter survives for iauth)
-- Used in CAP LS 302 response: `sasl=PLAIN,EXTERNAL,OAUTHBEARER`
+**What clients are told**: the ircd remembers what it last told cap-notify clients about `sasl` (offered or not, and the value; set at the end of start-up, before clients are accepted), and after every event that can change `CAP LS` -- a services list stored, replaced or cleared, a health change of the server's own Keycloak tier (`sasl_mark_unhealthy()` / `sasl_mark_healthy()`, `ircd/sasl_auth.c`), any server leaving (`sasl_mechanisms_server_gone()`), any server's end of burst (`sasl_mechanisms_server_linked()`), the end of a rehash (after a removed IAuth program is gone; skipped while a new IAuth program's policy has not arrived, so the next event tells) -- it tells the difference from what `CAP LS` now says (`sasl_tell_now()`, `ircd/sasl_mechs.c`): `CAP NEW :sasl=<value>` with the value `cap_sasl_mechanisms()` now gives, when `sasl` became offered or its value changed, `CAP DEL :sasl` only when `sasl` is no longer offered, and nothing otherwise. The stored list is never sent as is, so a server whose own Keycloak tier is healthy sends nothing, whatever services announce, and whichever servers link or leave. The tier going down sends `CAP NEW :sasl=<value>` while services' list or `SASL_DEFAULT_MECHANISMS` (with a server matching `SASL_SERVER` linked), or IAuth's list, still offers `sasl` (nothing when that is what clients hold), and `CAP DEL :sasl` only without such a fallback; under `SASL_SERVER = "*"` this server itself counts, so splits and links change nothing. Because any server's end of burst is told, a services server returning behind a hub in a net join (it sends no end of burst of its own, and the hub's does not match `SASL_SERVER`) is announced once, with `CAP NEW`. IAuth's list, on a server that never receives this line, keeps its old notifications, and while IAuth handles SASL the services server linking or leaving keeps its old notifications too (so a services server returning behind a hub is not announced there); what those send is remembered as told.
+
+**When the list is cleared**: when a server matching `SASL_SERVER` leaves (`free_client()`, `sasl_mechanisms_server_gone()`). With the default `SASL_SERVER = "*"`, every server matches, so any split clears the list until services announce it again (they re-send it when servers link), and the value falls back to `SASL_DEFAULT_MECHANISMS`, or `sasl` is no longer offered. Fork servers should therefore name the services server in `SASL_SERVER`. When IAuth handles SASL, IAuth's list replaces the cleared one.
 
 ### Data Chunking (C Subcmd)
 
@@ -2901,7 +2890,7 @@ In a network with mixed old/new servers:
 
 | Subcmd | Format | Purpose |
 |--------|--------|---------|
-| `M` | `[X3] SASL * * M :[mechanisms]` | Mechanism broadcast — never emitted by live X3; handler removed 2026-09-21 |
+| `M` | `[X3] SASL * * M :[mechanisms]` | Mechanism broadcast: fork servers store it for the `sasl=` cap value and every server relays it (see "Mechanism Broadcast (M Subcmd)"; the handler was removed 2026-09-21 and restored with X3's sender) |
 
 ### WEBPUSH Subcmds
 

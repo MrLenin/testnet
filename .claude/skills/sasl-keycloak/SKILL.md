@@ -12,7 +12,7 @@ Reference for Nefarious's local SASL path (direct Keycloak auth via libkc) and i
 - `ircd/sasl_auth.c` / `include/sasl_auth.h` — local SASL PLAIN via a Keycloak ROPC grant through libkc.
 - Three-tier dispatch in `m_authenticate.c`: **local Keycloak → IAuth → P10 relay**.
 - `sasl_local_available()` checks `sasl_local_initialized && FEAT_SASL_LOCAL && kc_sasl_healthy` (always 0 in a build without libkc).
-- Health tracking via `sasl_health_cb` — toggles CAP NEW/DEL for the `sasl` capability.
+- Health tracking via `sasl_health_cb` — `ircd/sasl_mechs.c` remembers what cap-notify clients were last told about `sasl` (set at the end of start-up, `sasl_told_set_now()`), and after a services list change, a health change of the local tier (`sasl_mark_unhealthy()` / `sasl_mark_healthy()`, after the flag flips), any server leaving, any server's END_OF_BURST, or a rehash, `sasl_tell_now()` tells the difference from what `CAP LS` now says: `CAP NEW` with the new value (e.g. a fallback's: services' list or `SASL_DEFAULT_MECHANISMS` while a server matching `SASL_SERVER` is linked, or IAuth's list), `CAP DEL` only when nothing offers `sasl`, nothing when clients already hold it. A services server returning behind a hub is therefore announced at the hub's END_OF_BURST. While IAuth handles SASL, the link and clear paths send what they always did (raw) and only record it.
 - libkc HTTP detail (libkc is vendored in `ircd/kc/`): `CURLOPT_POSTFIELDSIZE` must be set **before** `CURLOPT_COPYPOSTFIELDS` (per curl docs); `kc_http.c` does so. `kc_http_sync.c` uses plain `CURLOPT_POSTFIELDS` (no copy), where the order does not matter.
 
 ## Mechanism Support
@@ -36,9 +36,19 @@ The local handlers all live in `sasl_auth.c` and are dispatched by `sasl_start()
 - **CI id form (2026-09-23, plan 2 of the webhook audit)**: `CI <username|*> [<kc_id>]`. The positive cache entries carry the compact Keycloak id since step 5, so a delete or admin reset -- which Keycloak names only by uuid -- purges by id (`sasl_cache_invalidate_id`) here and on every fork server; `*` = no name. Old receivers ignore the second parameter and find nothing under `*`. Sender: `cache_invalidate_subject()` in `sasl_webhook.c`.
 - **Webhook subject by id**: `USER` admin events carry no username (delete, reset-password: only `resourcePath: users/<uuid>`; update: the changed fields, `enabled` among them when it changed). `include/webhook_subject.h` (pure, cmocka over real fixtures under `ircd/test/fixtures/webhook/`) turns an event into (kind, compact id, payload name); the handler deauths under every account name the id resolves to and matches clients by id when both sides carry one. `authDetails` is the acting admin, never the subject (the parser no longer reads its username). Bed e2e: testnet `tests/src/services/keycloak-webhook-e2e.test.ts` (real admin actions on a throwaway user).
 
+## X3 as a Keycloak client (x3 `feature/keycloak-backend`)
+
+- X3 has its own confidential client (bed `x3-services`, not the ircd's): password grant (`scope=openid`; the client's default `email` scope adds the address; id from the id token's `sub`, the address from its `email` claim) for AUTH, login-on-connect and SASL PLAIN that reach X3 (the stock slot relays SASL to X3); the service account's token (`manage-users` only) for look-ups, deletes, group membership and the level attribute. X3 carries a verbatim copy of the ircd's `ircd/kc/` client in `src/kc/` (from fork branch A 42c833fa; `tools/check-kc.sh` guards the copy), driven by X3's own `ioset` loop; the blocking `kc_http_sync.c` is deliberately absent (`src/x3_kc_nosync.c` stands in and always fails). Every call gets X3's own deadline (`keycloak_timeout`, 2500 ms), at most `keycloak_max_pending` (64) in flight.
+- Fork servers still log users in against Keycloak themselves (SASL_LOCAL) and stamp `AC R <acct> 0 <kc_id>`; X3 binds the stamp by id without asking Keycloak, and only looks a name up when it has no handle for it (auto-create). So a fork-server login works even when X3 asks another realm, and an X3 login (AUTH, slot SASL) asks X3's realm only.
+- Both sides must use the same realm: the ircd's `Keycloak {}` realm and X3's `keycloak_realm` (bed: `testnet`). Realm `testnet-native` (same set-up, no LDAP federation; `scripts/setup-keycloak.sh` with `REALM_NAME=testnet-native SKIP_LDAP_FEDERATION=1`) exists on the bed for X3-only passes; the ircd's webhook listener refuses its events (other realm).
+
+## SASL mechanism announcement (`SASL * * M`)
+
+X3 sends `SASL * * M :PLAIN,EXTERNAL` (its `nickserv_sasl_mechs()`, the same in LDAP, Keycloak or no-backend builds) once linked and once per batch of server links (2 s coalescing, one line per batch), when `sasl_announce` is 1 (default; not Keycloak-gated). Turning it off sends no empty list. Fork servers store a list of comma-separated names within 126 bytes and log "SASL mechanisms set to: ..."; a stock server relays the line unchanged. Pre-existing quirk: another server's `SASL * * M` makes X3 open a stale SASL session named `*` (reaped in 30-60 s). Bed test: `tests/src/services/x3-sasl-announce.test.ts`.
+
 ## Transition Architecture
 
-Read-only LDAP federation short-term (no services-side / X3 changes); Keycloak as authority long-term.
+Read-only LDAP federation short-term; Keycloak as authority long-term. X3's side: X3 master gets the Keycloak login backend above (LDAP retires before the network upgrades); account management moves to Keycloak's pages.
 
 ## Operational Notes
 

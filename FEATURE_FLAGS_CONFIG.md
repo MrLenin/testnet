@@ -613,15 +613,95 @@ Capabilities are defined in `include/capab.h` and automatically advertised based
 
 X3 configuration is in `x3.conf` or environment variables for Docker.
 
-### Keycloak Integration
+> **Scope note (2026-11-21).** The Keycloak login backend below is X3's
+> `feature/keycloak-backend` branch (from evilnet master; not yet a PR). The later
+> subsections (SASL architecture, session tokens, SCRAM in LMDB, ChanServ Keycloak
+> group sync, LMDB, `cert_autoregister`) describe an earlier X3 Keycloak branch;
+> none of those keys exist in X3 master or in `feature/keycloak-backend`.
 
-| Setting | Environment | Description |
-|---------|-------------|-------------|
-| `keycloak_enable` | `X3_KEYCLOAK_ENABLE` | Enable Keycloak integration |
-| `keycloak_url` | `X3_KEYCLOAK_URL` | Keycloak server URL |
-| `keycloak_realm` | `X3_KEYCLOAK_REALM` | Keycloak realm name |
-| `keycloak_client_id` | `X3_KEYCLOAK_CLIENT_ID` | OAuth client ID |
-| `keycloak_client_secret` | `X3_KEYCLOAK_CLIENT_SECRET` | OAuth client secret |
+### Keycloak Login Backend (X3 `feature/keycloak-backend`)
+
+Logins only. With `keycloak_enable 1`, AUTH, login-on-connect (LOC) and SASL PLAIN
+through X3 are checked by a password grant against a Keycloak realm, in the
+background (X3 never blocks on Keycloak; each call is answered within
+`keycloak_timeout`). X3's stored password hashes are never consulted. Account
+management happens on Keycloak's own pages: the commands that would change it
+answer with an address. SASL EXTERNAL (certificate) logins never reach Keycloak.
+
+All keys live in `"services"` / `"nickserv"`. Build: the vendored client in
+`src/kc/` is built automatically when libcurl, jansson and libcrypto are found;
+`--with-keycloak` makes a missing one an error, `--without-keycloak` leaves it out
+(and then `keycloak_enable 1` makes X3 refuse to start). `keycloak_enable` and
+`ldap_enable` may not both be on (X3 exits naming both). With `keycloak_enable 1`,
+X3 refuses to start (or, on a REHASH, exits) when `keycloak_url`, `keycloak_realm`,
+`keycloak_client_id`, `keycloak_client_secret` or `keycloak_account_url` is empty,
+or `keycloak_max_pending` is 0. `x3.conf.example` on the branch describes every key.
+
+| Setting | Environment | Default | Description |
+|---------|-------------|---------|-------------|
+| `keycloak_enable` | `X3_KEYCLOAK_ENABLE` | `0` | Master switch for the Keycloak backend. |
+| `keycloak_url` | `X3_KEYCLOAK_URL` | (empty; required) | Keycloak base address, no trailing slash (bed: `http://keycloak:8080`). |
+| `keycloak_realm` | `X3_KEYCLOAK_REALM` | (empty; required) | The realm the accounts live in (bed: `testnet`). |
+| `keycloak_client_id` | `X3_KEYCLOAK_CLIENT_ID` | (empty; required) | X3's own confidential client (bed: `x3-services`), not the ircd's. |
+| `keycloak_client_secret` | `X3_KEYCLOAK_CLIENT_SECRET` | (empty; required) | That client's secret; never written to any log. |
+| `keycloak_account_url` | `X3_KEYCLOAK_ACCOUNT_URL` | (empty; required) | The account page the off commands name (passwords, email, lost password). Bed: `http://localhost:8080/realms/testnet/account`. |
+| `keycloak_register_url` | `X3_KEYCLOAK_REGISTER_URL` | (empty) | The address REGISTER and OREGISTER answer with; empty = `keycloak_account_url`. |
+| `keycloak_autocreate` | `X3_KEYCLOAK_AUTOCREATE` | `0` | Create the X3 account at the first successful Keycloak login of a name X3 does not know, or when a fork server announces a login for such a name (X3 looks the name up in Keycloak first). An announced login with no Keycloak id and a non-zero account timestamp (X3's own old stamp) never creates an account. Auto-created accounts store no password hash. |
+| `keycloak_writeback` | `X3_KEYCLOAK_WRITEBACK` | `0` | Let X3 change Keycloak: delete the user (by its stored id) when an oper unregisters the account (OUNREGISTER, MERGE, SEARCH UNREGISTER) or it expires, and write the oper group / level attribute below. A delete is skipped while another X3 account holds the same Keycloak id. X3 never creates a Keycloak user or changes a password or email, whatever this says. |
+| `keycloak_oper_group` | `X3_KEYCLOAK_OPER_GROUP` | (empty) | Group path (leading `/`, bed `/x3-opers`) holding accounts above `keycloak_oper_group_level`. Empty = no membership written. Needs writeback. |
+| `keycloak_oper_group_level` | `X3_KEYCLOAK_OPER_GROUP_LEVEL` | `99` | An account must be above this OpServ level to be put in the group (99 is not in it, 100 is). |
+| `keycloak_field_oslevel` | `X3_KEYCLOAK_FIELD_OSLEVEL` | (empty) | User attribute that receives the OpServ level (bed `x3_opserv_level`); level 0 removes it. Empty = not written. Needs writeback. |
+| `keycloak_timeout` | `X3_KEYCLOAK_TIMEOUT` | `2500` | Every Keycloak call is answered within this many ms (as "unreachable" at the deadline; one limit for a call that makes several requests). Keep it below the ircd's 3 s login timeout. `0` = 10 s. |
+| `keycloak_max_pending` | `X3_KEYCLOAK_MAX_PENDING` | `64` | Requests in flight before new ones are answered "busy". Look-ups for announced logins and deletes beyond the limit wait in two queues instead (look-ups first); together they use at most `max(1, N - max(1, N/4))` slots, so logins keep a quarter. `0` is refused. |
+| `sasl_announce` | `X3_SASL_ANNOUNCE` | `1` | Send X3's mechanism list (`SASL * * M :PLAIN,EXTERNAL`) to the network once linked and once per batch of servers linking (2 s coalescing). Independent of the account backend (LDAP, Keycloak or neither) and of the build. `0` = never sent; turning it off sends no empty list. |
+| `keycloak_id_reset` | `X3_KC_ID_RESET` | `0` | (From master's account-identity work, not this branch.) A login under a bound name carrying a different Keycloak id: `0` refuse and report (an oper REBINDs), `1` reset the handle's data. |
+
+**Behaviour in Keycloak mode**
+
+- **Binding.** An account is bound to its Keycloak user by id (`kc_id` in x3.db, the
+  22-character compact UUID). Every write goes by that stored id, never by name. An
+  account with no stored id is X3-local: nothing X3 does to it touches Keycloak
+  (opers are told "Account X is not bound to a Keycloak user; only X3 was changed.").
+  `tools/bind-keycloak-ids.py` fills in ids offline before a switch (X3 stopped;
+  report mode first, then `--out`).
+- **Commands off, answering with an address:** REGISTER and OREGISTER
+  (`keycloak_register_url`); PASS, SET/OSET PASSWORD and SET/OSET EMAIL with a value,
+  SEARCH SET of those (`keycloak_account_url`); RESETPASS, AUTHCOOKIE, COOKIE
+  (`keycloak_account_url`). Refused: a user's own UNREGISTER, CHECKPASS, RENAME.
+  Passwords given to off commands are masked in X3's logs.
+- **Bindings.** RESETPASS, AUTHCOOKIE, COOKIE and SET EMAIL exist in Keycloak mode
+  whatever `email_enabled` says (outside Keycloak mode they check `email_enabled`
+  when run). x3.db keeps a service's command bindings and X3 does not bind a module's
+  new commands to a service that has some, so on such a network an oper binds them
+  once: `/msg O3 BIND AuthServ RESETPASS *nickserv.resetpass` (and AUTHCOOKIE, COOKIE).
+- **OpServ levels.** With writeback and a group or attribute set, ACCESS / OSET LEVEL
+  for a bound account changes Keycloak first and X3's level only once Keycloak
+  confirms (during an outage levels cannot change). A promotion writes the attribute
+  then adds the group; a demotion removes the group first. Level changes are audited.
+  One change per account (and per Keycloak user) at a time.
+- **Logins.** Only a wrong password feeds the failed-login policer; disabled,
+  not-set-up, busy and unreachable answers do not. A Keycloak id different from the
+  stored one is refused (or resets, with `keycloak_id_reset 1`). The email from the
+  token is stored at each password login.
+
+**Realm requirements** (what `scripts/setup-keycloak.sh` creates; a realm with no LDAP
+federation behind it, `REALM_NAME=testnet-native SKIP_LDAP_FEDERATION=1`, passed the
+same bed tests 2026-11-21):
+
+- A confidential client for X3 (`x3-services`): client authentication on, direct
+  access grants on, service account on, the `email` client scope among its default
+  scopes (so the id token carries the address).
+- Its service account holds the `realm-management` role `manage-users` and nothing
+  wider (it covers user search/read/update/delete, group-by-path and group
+  membership; measured on Keycloak 26.4.7).
+- The oper group, if `keycloak_oper_group` is set (bed `/x3-opers`).
+- The level attribute declared in the realm's user profile with view/edit for
+  `admin` only (bed `x3_opserv_level`), so a user's own account API write is refused
+  (`error-user-attribute-read-only`).
+- Self-registration (`registrationAllowed`) and password reset
+  (`resetPasswordAllowed`) on, and the account console reachable, because X3's replies
+  send users there. The bed realm has `verifyEmail` off; a user with a pending
+  VERIFY_EMAIL required action is told "That account is not fully set up".
 
 ### SASL Configuration
 
@@ -738,21 +818,21 @@ For SCRAM support with email verification:
 
 ### Example x3.conf Section
 
+The bed's Keycloak-mode keys (`"services"` / `"nickserv"`; `ldap_enable` must be `0`):
+
 ```
-"nickserv" {
-    "keycloak_enable" = "1";
-    "keycloak_url" = "https://keycloak.example.com";
-    "keycloak_realm" = "irc";
-    "keycloak_client_id" = "x3-services";
-    "keycloak_client_secret" = "secret-here";
-
-    "sasl_enable" = "1";
-    "sasl_timeout" = "30";
-
-    "email_enabled" = "1";
-    "email_verify" = "1";
-    "email_verify_timeout" = "86400";
-};
+"keycloak_enable" "1";
+"keycloak_url" "http://keycloak:8080";
+"keycloak_realm" "testnet";
+"keycloak_client_id" "x3-services";
+"keycloak_client_secret" "<the client secret>";
+"keycloak_account_url" "http://localhost:8080/realms/testnet/account";
+"keycloak_autocreate" "1";
+"keycloak_writeback" "1";
+"keycloak_oper_group" "/x3-opers";
+"keycloak_field_oslevel" "x3_opserv_level";
+// keycloak_register_url, keycloak_oper_group_level (99), keycloak_timeout (2500),
+// keycloak_max_pending (64) and sasl_announce (1) at their defaults
 ```
 
 ### ChanServ Keycloak Group Sync
@@ -916,6 +996,11 @@ X3 no longer consumes Keycloak events; the `keycloak_webhook_*` options are gone
 
 When Keycloak is enabled, X3 stores and retrieves data from Keycloak user attributes.
 
+> This section (and the X3 LMDB / configure rows below it, except `--with-keycloak`)
+> describes the earlier X3 Keycloak branch. X3's `feature/keycloak-backend` stores
+> nothing in Keycloak but the OpServ level attribute and the oper group; see
+> [Keycloak Login Backend](#keycloak-login-backend-x3-featurekeycloak-backend).
+
 ### User Attributes
 
 | Attribute Prefix | Purpose |
@@ -962,7 +1047,7 @@ readmarker.$nick = "1703334500.654321"
 
 | Option | Description |
 |--------|-------------|
-| `--with-keycloak` | Enable Keycloak integration (requires libcurl) |
+| `--with-keycloak` | Build the vendored Keycloak client (`src/kc/`); automatic when libcurl, jansson and libcrypto are found, this flag makes a missing one an error; `--without-keycloak` leaves it out (`feature/keycloak-backend`) |
 | `--with-mdbx` | Enable libmdbx persistence (requires libmdbx) |
 | `--with-ssl` | Enable SSL/TLS support |
 | `--with-ldap` | Enable LDAP support |
@@ -1321,6 +1406,7 @@ In networks with multiple servers between client and X3, each intermediate serve
 | `X3_KEYCLOAK_REALM` | Realm name |
 | `X3_KEYCLOAK_CLIENT_ID` | Client ID |
 | `X3_KEYCLOAK_CLIENT_SECRET` | Client secret |
+| `X3_KEYCLOAK_ACCOUNT_URL`, `X3_KEYCLOAK_REGISTER_URL`, `X3_KEYCLOAK_AUTOCREATE`, `X3_KEYCLOAK_WRITEBACK`, `X3_KEYCLOAK_OPER_GROUP`, `X3_KEYCLOAK_OPER_GROUP_LEVEL`, `X3_KEYCLOAK_FIELD_OSLEVEL`, `X3_KEYCLOAK_TIMEOUT`, `X3_KEYCLOAK_MAX_PENDING`, `X3_SASL_ANNOUNCE` | The other keys of the [Keycloak login backend](#keycloak-login-backend-x3-featurekeycloak-backend) table. Only for a conf the entrypoint generates (first line `// GENERATED BY dockerentrypoint.sh`); the bed's live `/x3/data/x3.conf` is hand-edited and unmarked, so these are ignored there until it is regenerated (`X3_CONF_REGENERATE=1`). |
 
 ---
 

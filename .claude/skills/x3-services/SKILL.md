@@ -81,12 +81,27 @@ docker logs x3 | grep -i cookie   # find the cookie X3 emitted
 PRIVMSG AuthServ :COOKIE <account> <cookie>
 ```
 
+## Keycloak mode (x3 `feature/keycloak-backend`, bed since 2026-11-21)
+
+The bed's X3 runs with `keycloak_enable 1` (realm `testnet`, client `x3-services`; keys and realm requirements: `FEATURE_FLAGS_CONFIG.md` "Keycloak Login Backend"). Logins only: AUTH, login-on-connect and SASL PLAIN through X3 are a password grant against Keycloak, answered in the background within `keycloak_timeout` (2500 ms); the x3.db password hash is never consulted, and SASL EXTERNAL (cert) never reaches Keycloak. `ldap_enable` must be 0.
+
+- **Writes go by stored id.** A handle is bound to its Keycloak user by `kc_id` (22-char compact UUID, shown by `ACCOUNTINFO` as `Keycloak ID:`). Every Keycloak write (delete, oper group, level attribute) uses that id, never the name. **An unbound handle is X3-local**: nothing done to it touches Keycloak; opers get "Account X is not bound to a Keycloak user; only X3 was changed."
+- **Off, answering with an address** (`keycloak_register_url`, else `keycloak_account_url`): `REGISTER`, `OREGISTER` -> "Accounts are registered on the web: <url>  Then log in here with AUTH."; `PASS`, `SET/OSET PASSWORD`, `SET/OSET EMAIL <value>`, `SEARCH ... SET` of those -> "Passwords and email addresses are changed on the web: <url>"; `RESETPASS`, `AUTHCOOKIE`, `COOKIE` -> "A lost password is reset on the web: <url>". Passwords given to them are masked in the logs.
+- **Refused:** a user's own `UNREGISTER` ("Accounts are removed by network staff, not with this command."), `CHECKPASS` ("Passwords are checked by the account server; X3 keeps none to compare."), `RENAME` ("Accounts cannot be renamed while X3 uses Keycloak.").
+- **Oper unregister** (`OUNREGISTER`, `MERGE`, `SEARCH UNREGISTER`, expiry), with `keycloak_writeback 1`: handle removed, then the Keycloak user deleted by id. Kept when another handle holds the same id ("shares its Keycloak user with ...; the Keycloak user was kept."). Outage: "... did not confirm deleting its Keycloak user; check for it there." Deletes past `keycloak_max_pending` queue behind queued look-ups. `REBIND` warns "Keycloak id X is also bound to account Y" but binds.
+- **OpServ levels** (`ACCESS *acct N`, `OSET *acct LEVEL N`) of a bound handle with writeback + `keycloak_oper_group`/`keycloak_field_oslevel`: "Updating the account server for X..." then "OpServ level of X is now N." once Keycloak confirmed; X3's level is unchanged until then (outage: unchanged). Promotion writes the attribute then adds the group (above `keycloak_oper_group_level` 99); demotion removes the group first; 0 removes the attribute. Other replies: `..._IN_PROGRESS` (one change per account and per Keycloak user), "still being finished", "did not confirm ... may be partly made there", "refused ... check ... (REBIND)", "removed or rebound while ...". Audited like any level change.
+- **Login replies:** "That account is disabled.", "That account is not fully set up: ...", "A login for this connection is already in progress.", "There was a problem contacting the account server..." (outage/timeout, not counted as a failed password), "The account server is busy...". A Keycloak id different from the stored one is refused (`keycloak_id_reset 0`).
+- **Auto-create** (`keycloak_autocreate 1`): the first password login of a name only Keycloak knows creates the handle (no hash stored); a fork server's stamp for an unknown name triggers a look-up first. A stamp with no id and a non-zero timestamp (X3's own old stamp) never creates.
+- **Switch order (LDAP -> Keycloak):** stop X3; back up x3.db + x3.conf; `tools/bind-keycloak-ids.py --db <copy> --conf x3.conf` (report), then `--out x3.db.new`; install it; set the `keycloak_*` keys and `ldap_enable 0`; start; then the one-time `BIND`s below. Bed history and restore steps: x3 worktree `.superpowers/sdd/2026-11-20-x3-keycloak-backend-plan/task-5b-report.md`.
+- `RESETPASS`, `AUTHCOOKIE`, `COOKIE`, `SET EMAIL` exist in Keycloak mode whatever `email_enabled` says (outside it they check `email_enabled` when run). On the bed (AuthServ has saved bindings) the first three need `BIND AuthServ <CMD> *nickserv.<cmd>` once -- see the trap below; `x3-keycloak-accounts.test.ts` does it in setup.
+- Bed tests: `tests/src/services/x3-keycloak-{login,nonblocking,autocreate,accounts,oslevel}.test.ts`, `x3-sasl-announce.test.ts`; run with `X3_KEYCLOAK_MODE=1` (else they skip), `KEYCLOAK_REALM` selects the realm (default `testnet`). Handles with a hash are made by an oper `MERGEDB` (`loadX3Handle`), since `OREGISTER` is off.
+
 ## Test-helper alignment
 
 For test code, `tests/src/helpers/x3-client.ts` exports two factories:
 
 - `createX3Client()` — regular non-privileged client (covers AuthServ/ChanServ flows for normal users).
-- `createOperClient()` — pre-authenticated as `X3_ADMIN` with olevel 1000, for tests that exercise OpServ.
+- `createOperClient()` — pre-authenticated as `X3_ADMIN` with olevel 1000, for tests that exercise OpServ. `X3_ADMIN_HUB_SASL=1` logs the admin in by SASL PLAIN on the hub (the fork's own Keycloak login, stamped to X3 with the id) instead of AuthServ AUTH, and drops the hub's hold (`MODE -b`): for runs against a realm the admin has no user in (`KEYCLOAK_REALM=testnet-native`).
 
 See the `test-writing` skill for full helper patterns, retries, and tag handling.
 
