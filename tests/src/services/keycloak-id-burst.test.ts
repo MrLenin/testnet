@@ -1,64 +1,46 @@
 /**
- * During a burst, a different Keycloak id under a bound name resets the
- * account like it does outside one: the name was recreated in Keycloak, so
- * the handle starts over, bound to the new id, and nobody is disconnected
- * (Rubin's rule, 2026-09-24: "if its there but different, delete+recreate
- * data in x3.db").  The same run shows the id surviving a hop (the client
- * sits on nefarious2, X3 links to nefarious) and a relink re-sending the id.
+ * During a burst, a different Keycloak id under a bound name is decided as
+ * it is outside one: the name was recreated in Keycloak, and by default
+ * (keycloak_id_reset 0) X3 refuses the bind and reports it, keeping the
+ * stored id and the data; nobody is disconnected.  The same run shows the id
+ * surviving a hop (the client sits on nefarious2, X3 links behind the hub)
+ * and X3's relink re-sending it.
+ *
+ * Keycloak mode (x3 feature/keycloak-backend, the bed since 2026-11-21):
+ * the first login of the name on a fork server stamps X3 with the account
+ * and its id; X3 has no handle yet, looks the stamp up in Keycloak and
+ * creates the handle bound to that id -- a moment after the hub's login,
+ * so the binding is polled for (it was read at once before).
  *
  * The recreated user gets a different password, so its login misses the
  * ircd's positive SASL cache and reaches Keycloak; no webhook delivery is
- * involved.
+ * involved.  keycloak_id_reset 1 (the account reset) is not covered: the
+ * bed runs with it off; the file skips under KC_ID_RESET=1.
  *
- * DISRUPTIVE: stops and starts the x3 container.  GATED behind KC_ID_BIND=1:
- * needs nefarious from fix/wire-keycloak-id and x3 from
- * feature/keycloak-identity.
+ * DISRUPTIVE: stops and starts the x3 container.  GATED behind KC_ID_BIND=1
+ * and X3_KEYCLOAK_MODE=1.  Cleanup: the X3 handle (REBIND *, OUNREGISTER
+ * FORCE) and the Keycloak user.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync } from 'node:child_process';
 import { run, flushX3Saxdb } from '../helpers/bed-control';
-import { createRawSocketClient, createClientOnServer, SECONDARY_SERVER, RawSocketClient } from '../helpers/ircv3-client.js';
+import { createRawSocketClient, createClientOnServer, SECONDARY_SERVER, PRIMARY_SERVER, RawSocketClient } from '../helpers/ircv3-client.js';
+import { waitForCondition } from '../helpers/index.js';
 import { authenticateSaslPlain } from '../helpers/sasl';
-import { NICKSERV_NICK } from '../helpers/x3-client';
-import { getKeycloakAdminToken } from '../helpers/keycloak-sync';
+import { createOperClient, NICKSERV_NICK, OPSERV_NICK } from '../helpers/x3-client';
+import { createIrcOper } from '../helpers/s2s-wire';
+import { nickPresent } from '../helpers/webhook-post';
+import {
+  KC_MODE, kcAdmin, compactKcId, ensureRebindBound, removeX3Handle, waitForX3Log, x3LogsSince,
+} from '../helpers/x3-keycloak';
 
-const GATED = process.env.KC_ID_BIND !== '1';
 const RESET = process.env.KC_ID_RESET === '1';
-const KC = process.env.KEYCLOAK_URL || 'http://localhost:8080';
-const REALM = 'testnet';
+const GATED = process.env.KC_ID_BIND !== '1' || !KC_MODE || RESET;
 
 // 'test*' is swept by src/scripts/cleanup-tests.ts.
 const tag = Math.random().toString(36).slice(2, 7);
 const NAME = `testbst${tag}`;
 const PASSWORD = 'Burst!2026';
 const PASSWORD_AFTER = 'Burst!2026-again';
-
-let token = '';
-
-async function kc(p: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`${KC}/admin/realms/${REALM}${p}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
-  });
-}
-
-async function kcCreate(password: string): Promise<string> {
-  const res = await kc('/users', {
-    method: 'POST',
-    body: JSON.stringify({
-      username: NAME, enabled: true, emailVerified: true, email: `${NAME}@example.com`,
-      credentials: [{ type: 'password', value: password, temporary: false }],
-    }),
-  });
-  if (!res.ok && res.status !== 409) throw new Error(`create: ${res.status} ${await res.text()}`);
-  return (await (await kc(`/users?username=${NAME}&exact=true`)).json())[0].id;
-}
-
-async function kcDelete(): Promise<string> {
-  const id = (await (await kc(`/users?username=${NAME}&exact=true`)).json())[0]?.id;
-  if (id) await kc(`/users/${id}`, { method: 'DELETE' });
-  return id ?? '';
-}
 
 /** Log in by SASL PLAIN and finish registration on the given client. */
 async function loginOn(c: RawSocketClient, nick: string, password: string): Promise<void> {
@@ -79,72 +61,95 @@ async function boundAccount(c: RawSocketClient): Promise<string> {
   return /Account Information for \x02?([^\x02\s]+)/.exec(line)?.[1] ?? '';
 }
 
-function x3Logs(since: string): string {
-  const r = spawnSync('docker', ['logs', '--since', since, 'x3'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  return (r.stdout ?? '') + (r.stderr ?? '');
-}
-
-/** Start x3 and wait until it has finished bursting with the ircd. */
-async function startX3AndWaitForLink(): Promise<void> {
-  run('docker', ['start', 'x3']);
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline) {
-    if (/End of burst|W: DH EB|W: DH Z/.test(x3Logs('120s'))) return;
-    await new Promise((res) => setTimeout(res, 3000));
+/** Close a client and KILL its held bouncer ghost, so nothing of the old owner stays on the network. */
+async function closeAndReap(c: RawSocketClient, nick: string): Promise<void> {
+  try { c.send('QUIT'); } catch { /* */ }
+  c.close();
+  const op = await createIrcOper(PRIMARY_SERVER);
+  try {
+    await waitForCondition(async () => {
+      op.send(`KILL ${nick} :test cleanup`);
+      return !(await nickPresent(op, nick));
+    }, { timeoutMs: 15_000, pollIntervalMs: 500, description: `${nick} gone after KILL` });
+  } finally {
+    op.send('QUIT');
+    op.close();
   }
-  throw new Error('x3 did not relink within 90s');
 }
 
-describe('a different Keycloak id during a burst', () => {
+/** Start x3 and wait until it has finished bursting with its uplink. */
+async function startX3AndWaitForLink(): Promise<void> {
+  const since = new Date().toISOString();
+  run('docker', ['start', 'x3']);
+  await waitForX3Log(/End of burst|W: DH EB|W: DH Z/, since, 90_000);
+}
+
+describe('a different Keycloak id during a burst (Keycloak mode)', () => {
+  let idBefore = '';
+  let idAfter = '';
+
   beforeAll(async () => {
     if (GATED) return;
-    token = await getKeycloakAdminToken();
-    await kcCreate(PASSWORD);
+    idBefore = await kcAdmin.createUser({ username: NAME, password: PASSWORD, email: `${NAME}@example.com` });
   }, 60_000);
 
   afterAll(async () => {
     if (GATED) return;
     try { run('docker', ['start', 'x3']); } catch { /* already running */ }
-    await kcDelete();
-  });
+    try {
+      const op = await createOperClient();
+      try {
+        const god = (await op.serviceCmd(OPSERV_NICK, 'GOD ON')).join('\n');
+        expect(god, 'GOD ON').toMatch(/Security override has been enabled|already have security override enabled/);
+        await ensureRebindBound(op);
+        await removeX3Handle(op, NAME);
+      } finally {
+        op.close();
+      }
+    } finally {
+      const u = await kcAdmin.findUser(NAME);
+      if (u) await kcAdmin.deleteUser(u.id);
+    }
+  }, 180_000);
 
-  it.skipIf(GATED)('is handled without a disconnect, and the id crosses the hop and the relink', async () => {
+  it.skipIf(GATED)('is refused without a disconnect, and the id crosses the hop and the relink', async () => {
     // Bind the handle to the current user's id, and get it on disk.
     const owner = await createRawSocketClient();
+    await loginOn(owner, `bst${tag}a`, PASSWORD);
     try {
-      await loginOn(owner, `bst${tag}a`, PASSWORD);
-      expect(await boundAccount(owner)).toBe(NAME);
+      await waitForCondition(async () => (await boundAccount(owner)) === NAME, {
+        timeoutMs: 15_000, pollIntervalMs: 500,
+        description: 'X3 auto-created the handle after its Keycloak look-up and bound the owner',
+      });
     } finally {
-      owner.close();
+      await closeAndReap(owner, `bst${tag}a`);
     }
     await flushX3Saxdb(NAME);
 
     // A new user with the same name, while X3 is away.
-    await kcDelete();
-    await kcCreate(PASSWORD_AFTER);
+    await kcAdmin.deleteUser(idBefore);
+    idAfter = await kcAdmin.createUser({ username: NAME, password: PASSWORD_AFTER, email: `${NAME}@example.com` });
+    expect(idAfter, 'a recreated user has a new id').not.toBe(idBefore);
     run('docker', ['stop', 'x3']);
 
-    const c = await createClientOnServer(SECONDARY_SERVER);   // nefarious2: one hop from X3
+    const c = await createClientOnServer(SECONDARY_SERVER);   // nefarious2: one hop from X3's uplink
     try {
       await loginOn(c, `bst${tag}b`, PASSWORD_AFTER);
 
       // X3 comes back and receives the client in the burst with the new id.
+      const since = new Date().toISOString();
       await startX3AndWaitForLink();
-      await new Promise((res) => setTimeout(res, 5000));
-
-      if (RESET)
-        expect(x3Logs('180s'), 'X3 reset the account when the burst carried a different id')
-          .toMatch(new RegExp(`account ${NAME} with a different Keycloak id during a burst \\(.*\\): account data reset`));
-      else
-        expect(x3Logs('180s'), 'X3 refused the bind from the burst and reported it')
-          .toMatch(new RegExp(`account ${NAME} with a different Keycloak id during a burst \\(.*\\): bind refused`));
+      await waitForX3Log(new RegExp(`account ${NAME} with a different Keycloak id during a burst `
+        + `\\(${compactKcId(idAfter)}, stored ${compactKcId(idBefore)}\\): bind refused`), since, 30_000);
+      expect(x3LogsSince(since), 'and did not reset the account')
+        .not.toMatch(new RegExp(`account ${NAME} with a different Keycloak id .*: account data reset`));
 
       c.clearRawBuffer();
       c.send('PING :still-here');
       await c.waitForLine(/PONG/, 8000);                       // not disconnected
-      expect(await boundAccount(c), RESET ? 'X3 bound the user to the fresh handle' : 'X3 refused the bind').toBe(RESET ? NAME : '');
+      expect(await boundAccount(c), 'X3 refused the bind').toBe('');
     } finally {
-      c.close();
+      await closeAndReap(c, `bst${tag}b`);
     }
-  }, 240_000);
+  }, 300_000);
 });

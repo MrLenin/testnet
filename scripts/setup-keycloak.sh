@@ -7,11 +7,22 @@ set -e
 KEYCLOAK_URL="${KEYCLOAK_URL:-http://localhost:8080}"
 ADMIN_USER="${KEYCLOAK_ADMIN:-admin}"
 ADMIN_PASS="${KEYCLOAK_ADMIN_PASSWORD:-admin}"
-REALM_NAME="testnet"
+# REALM_NAME: the realm this run creates or updates (default `testnet`, the
+# bed's realm).  A run with another name creates or updates only that realm;
+# the one thing it touches outside it is master's admin-cli token lifespan
+# below (re-set to the same 900 s on every run).
+# SKIP_LDAP_FEDERATION=1: leave the `openldap` user-storage provider out
+# (a realm whose users live in Keycloak alone, as after LDAP retires).  It
+# never removes a provider an earlier run made.
+REALM_NAME="${REALM_NAME:-testnet}"
+SKIP_LDAP_FEDERATION="${SKIP_LDAP_FEDERATION:-0}"
 
 echo "=== Keycloak IRC Testnet Setup ==="
 echo "Keycloak URL: $KEYCLOAK_URL"
 echo "Realm: $REALM_NAME"
+if [ "$SKIP_LDAP_FEDERATION" = "1" ]; then
+  echo "LDAP federation: skipped (SKIP_LDAP_FEDERATION=1)"
+fi
 
 # Function to get/refresh admin token
 get_admin_token() {
@@ -740,6 +751,16 @@ fi
 # =============================================================================
 # LDAP User Federation (READ_ONLY — LDAP is authoritative)
 # =============================================================================
+if [ "$SKIP_LDAP_FEDERATION" = "1" ]; then
+echo ""
+echo "=== Skipping LDAP User Federation (SKIP_LDAP_FEDERATION=1) ==="
+TOKEN=$(get_admin_token)
+if curl -s -H "Authorization: Bearer $TOKEN" \
+    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/components?name=openldap&type=org.keycloak.storage.UserStorageProvider" \
+    | grep -q '"id":"'; then
+  echo "  WARNING: realm '$REALM_NAME' already has an 'openldap' provider (left as it is)"
+fi
+else
 echo ""
 echo "=== Configuring LDAP User Federation ==="
 
@@ -834,6 +855,7 @@ if [ -n "$LDAP_COMP_ID" ]; then
 else
   echo "  WARNING: Could not find LDAP federation component ID for sync"
 fi
+fi  # SKIP_LDAP_FEDERATION
 
 # Create/recreate test user with IRC-friendly settings
 echo ""
@@ -939,19 +961,23 @@ echo "  Admin events enabled with representations"
 echo ""
 echo "=== Setup Complete ==="
 echo ""
-echo "Keycloak Configuration for X3 (add to x3.conf in nickserv section):"
+echo "Keycloak Configuration for X3 (add to x3.conf in nickserv section;"
+echo "keycloak_enable and ldap_enable may not both be on):"
 echo ""
 echo '        "keycloak_enable" "1";'
-echo '        "keycloak_uri" "http://keycloak:8080";'
-echo '        "keycloak_realm" "testnet";'
+echo '        "keycloak_url" "http://keycloak:8080";'
+echo '        "keycloak_realm" "'"$REALM_NAME"'";'
 echo '        "keycloak_client_id" "x3-services";'
 echo '        "keycloak_client_secret" "x3-services-secret";'
+echo '        "keycloak_account_url" "http://localhost:8080/realms/'"$REALM_NAME"'/account";'
+echo '        "keycloak_register_url" "";   // empty: REGISTER answers with keycloak_account_url'
 echo '        "keycloak_autocreate" "1";'
-echo '        "keycloak_oper_group" "x3-opers";'
+echo '        "keycloak_writeback" "1";'
+echo '        "keycloak_oper_group" "/x3-opers";'
 echo '        "keycloak_oper_group_level" "99";'
-echo '        "keycloak_attr_oslevel" "x3_opserv_level";'
-echo '        "keycloak_attr_fingerprints" "x509_fingerprints";'
-echo '        "keycloak_email_policy" "0";'
+echo '        "keycloak_field_oslevel" "x3_opserv_level";'
+echo '        "keycloak_timeout" "2500";'
+echo '        "keycloak_max_pending" "64";'
 echo ""
 echo "Keycloak URL (from host): http://localhost:8080"
 echo "Keycloak URL (from containers): http://keycloak:8080"

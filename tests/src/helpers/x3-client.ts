@@ -37,7 +37,7 @@ export const OPSERV_NICK = process.env.X3_OPSERV_NICK || 'O3';
 export const NICKSERV_NICK = process.env.X3_NICKSERV_NICK || 'AuthServ';
 
 
-import { RawSocketClient, createRawSocketClient, PRIMARY_SERVER, IRCMessage, isFromService } from './ircv3-client.js';
+import { RawSocketClient, createRawSocketClient, PRIMARY_SERVER, IRCMessage, isFromService, type ServerConfig } from './ircv3-client.js';
 import { uniqueId, retryAsync, waitForCondition } from './cap-bundles.js';
 import { checkoutPoolAccount, checkinPoolAccount, isPoolInitialized, wipePoolAccountMetadata, type PoolAccount } from './account-pool.js';
 import { authenticateSaslPlain } from './sasl.js';
@@ -902,11 +902,12 @@ export class X3Client extends RawSocketClient {
 }
 
 /**
- * Create an X3-aware client.
+ * Create an X3-aware client, on the primary unless `server` names another
+ * (x3-keycloak.ts's slotX3Client() passes the legacy slot).
  */
-export async function createX3Client(nick?: string): Promise<X3Client> {
+export async function createX3Client(nick?: string, server: ServerConfig = PRIMARY_SERVER): Promise<X3Client> {
   const client = new X3Client();
-  await client.connect(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
+  await client.connect(server.host, server.port);
 
   await client.capLs();
   client.capEnd();
@@ -1089,10 +1090,24 @@ export async function createOperClient(nick?: string): Promise<X3Client> {
   const client = new X3Client();
   await client.connect(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
 
+  // X3_ADMIN_HUB_SASL=1: log the admin in with SASL PLAIN on the hub (the
+  // fork server's own Keycloak login, stamped to X3 with the Keycloak id)
+  // instead of AuthServ AUTH.  For a run where X3 asks a Keycloak realm the
+  // admin has no user in (KEYCLOAK_REALM=testnet-native): X3 binds the stamp
+  // to the admin's handle by its stored id, without asking its own realm.
+  const hubSasl = process.env.X3_ADMIN_HUB_SASL === '1';
+  const operNick = nick || `oper${uniqueId().slice(0, 5)}`;
   await client.capLs();
+  if (hubSasl) {
+    await client.capReq(['sasl']);
+    const r = await authenticateSaslPlain(client, X3_ADMIN.account, X3_ADMIN.password, 15000);
+    if (!r.success) console.warn(`createOperClient: hub SASL failed - ${r.error}`);
+  }
   client.capEnd();
-  client.register(nick || `oper${uniqueId().slice(0, 5)}`);
+  client.register(operNick);
   await client.waitForLine(/001/);
+  // (The hub would hold the admin's session when this client closes.)
+  if (hubSasl) client.send(`MODE ${operNick} -b`);
 
   // Wait for connection to fully settle - server sends welcome messages after 001
   // 1000ms needed because server sends NOTICE about PM history, MODE +x for hidden
@@ -1109,7 +1124,9 @@ export async function createOperClient(nick?: string): Promise<X3Client> {
 
   // Auth with X3 admin account - use auth() method for consistent handling
   // X3+Keycloak can be slow (~8-10s), so allow up to 15s
-  const authResult = await client.auth(X3_ADMIN.account, X3_ADMIN.password, 15000);
+  const authResult = hubSasl
+    ? { success: true, lines: [] as string[], error: undefined as string | undefined }
+    : await client.auth(X3_ADMIN.account, X3_ADMIN.password, 15000);
   if (!authResult.success) {
     console.warn(`createOperClient: Auth failed - ${authResult.error || 'no response'}`);
     if (authResult.lines.length > 0) {
@@ -1135,7 +1152,7 @@ export async function createOperClient(nick?: string): Promise<X3Client> {
       console.warn(`createOperClient: myAccess returned ${lastLevel}, expected ${expectedLevel} (attempt ${attempt + 1})`);
     }
   }
-  if (!verified) {
+  if (!verified && !hubSasl) {
     // Try one more time with fresh auth
     console.warn(`createOperClient: Retrying auth after failed verification (got ${lastLevel})`);
     client.clearRawBuffer();
