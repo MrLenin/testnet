@@ -287,9 +287,9 @@ value (the older `limit=…,pm=…` form no longer exists); see the ISUPPORT tok
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_METADATA_MAX_KEYS` | 20 | Per-target key limit enforced on SET |
-| `FEAT_METADATA_MAX_VALUE_BYTES` | 300 | Per-value size limit (bounded by the 512-byte IRC line) |
-| `FEAT_METADATA_MAX_SUBS` | 50 | Per-client subscription limit (SUB) |
+| `FEAT_METADATA_MAX_KEYS` | 20 | Per-target limit on a target's own keys, enforced on SET at the server where the write is made. Mode-synced keys (`umode.*`, `chathistory.nostorage`, `chathistory.pm`), IRCv3 registry keys (user: avatar bot color display-name homepage pronouns status; channel: avatar display-name) and `draft/persistence/` keys do not count. A peer's row is applied whatever this says (a ceiling of 4x, never under 80, only stops a runaway peer). `draft/metadata-2`'s `max-keys` advertises this plus the 14 exempt keys a client may set on itself (34 by default) |
+| `FEAT_METADATA_MAX_VALUE_BYTES` | 300 | Per-value size limit (bounded by the 512-byte IRC line), enforced at the writing server; a peer's row is applied up to 1023 bytes, our value buffer (`METADATA_VALUE_LEN`; our buffer size, not a spec limit). Advertised as `max-value-bytes` |
+| `FEAT_METADATA_MAX_SUBS` | 50 | Per-client subscription limit (SUB). Advertised as `max-subs` (the CAP value follows these three settings at runtime) |
 | `FEAT_METADATA_RATE_LIMIT` | 10 | Per-client METADATA command rate limit |
 | `FEAT_METADATA_BURST` | TRUE | Send metadata during netburst to IRCv3-aware tree/legacy peers (CRDT peers receive the doc via CR F instead) |
 | `FEAT_METADATA_DB` | "metadata" | RocksDB directory path for the metadata CF |

@@ -382,7 +382,7 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     expect(leafLog.includes(key), 'the leaf never parsed a line naming this key').toBe(false);
   });
 
-  it('8: an over-limit value from a legitimate sender is not applied, but is relayed (Task 5, W4 plan 1.8)', async () => {
+  it('8: a value over this server\'s limit from a legitimate sender is applied and relayed (the limit is the writing server\'s)', async () => {
     const fake = await fakeLink('v');
     const key = `w4o8${uniqueId().slice(0, 6)}`;
     const nick = `fzu8${uniqueId().slice(0, 6)}`;
@@ -396,17 +396,20 @@ describe('MD !sessid and MD ? pull (W4 Task 4)', () => {
     fake.send(`${fake.numeric} MD !${sessid} ${key} * :${big}`);
     await fake.roundTrip();
 
+    // The limits are the writing server's (owner, 2026-11-24; metadata
+    // audit item 3): a peer's row over this server's own
+    // METADATA_MAX_VALUE_BYTES is applied -- refusing it would leave the
+    // hub apart from the rest of the network for good.  Only a value that
+    // cannot be a row (not UTF-8, over 1023 bytes) or a key past the
+    // ceiling is refused, and still relayed.
     const obs = track(await plainClient());
-    expect(await mdGet(obs, nick, key)).toBeNull();
+    expect(await mdGet(obs, nick, key)).toBe(big);
 
-    // Task 5 (W4 plan 1.8) changed the rule from "dropped, not relayed"
-    // to "relayed, not applied" for every MD form, this one (!sessid)
-    // included: the hub's other IRCv3-aware server link (nefarious2,
-    // kept up and linked for this file's bed) must still see the line
-    // on its own wire, even though the hub itself never applied it.
+    // Relayed to the hub's other IRCv3-aware server link (nefarious2,
+    // kept up and linked for this file's bed).
     await sleep(500); // let nefarious2's own parse log catch up
     const leafLog = dockerLogsSince('nefarious2', since);
-    expect(leafLog.includes(key), 'nefarious2 still receives the now-relayed line').toBe(true);
+    expect(leafLog.includes(key), 'nefarious2 receives the relayed line').toBe(true);
   });
 
   /* W4 push-1 fix-wave N3: the stamped "=account" row's chunk reassembly
