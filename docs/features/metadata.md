@@ -33,6 +33,22 @@ Metadata provides key-value storage for users and channels, enabling features li
 | `FEAT_METADATA_DB` | "metadata" | LMDB database path |
 | `FEAT_METADATA_CACHE_TTL` | 14400 | Cache expiry (seconds) |
 | `FEAT_METADATA_PURGE_FREQUENCY` | 3600 | Purge interval (seconds) |
+| `FEAT_METADATA_MAX_KEYS` | 20 | Keys a logged-in account may have |
+| `FEAT_METADATA_MAX_KEYS_CHANNEL` | -1 | Keys a channel may have; -1 follows `METADATA_MAX_KEYS` |
+| `FEAT_METADATA_MAX_KEYS_UNAUTH` | -1 | Keys a user who is not logged in may have; -1 follows `METADATA_MAX_KEYS` |
+| `FEAT_METADATA_MAX_SUBS` | 50 | Subscriptions of a logged-in client |
+| `FEAT_METADATA_MAX_SUBS_UNAUTH` | -1 | Subscriptions of a connection not logged in; -1 follows `METADATA_MAX_SUBS` |
+
+### Key and subscription limits
+
+The key limit depends on who holds the keys. A logged-in user, a connection whose SASL has succeeded but which is still registering, and an account written with no client online get `METADATA_MAX_KEYS`. Any other user gets `METADATA_MAX_KEYS_UNAUTH`; a channel gets `METADATA_MAX_KEYS_CHANNEL`. A value of -1 in either of those follows `METADATA_MAX_KEYS`, so raising `METADATA_MAX_KEYS` alone raises all three: set the other two with it. `METADATA_MAX_SUBS_UNAUTH` follows `METADATA_MAX_SUBS` the same way.
+
+The IRCv3 registry keys (user: avatar, bot, color, display-name, homepage, pronouns, status; channel: avatar, display-name), the keys synced with modes and `draft/persistence/` keys count against no cap. An unauthenticated cap of 0 therefore leaves exactly those usable. A row arriving from another server is applied whatever the cap says, up to four times the holder's cap (never under 80), which only stops a runaway peer.
+
+`METADATA_MAX_SUBS` should be at least the account cap plus the keys a client follows for others. The `draft/metadata-2` capability value advertises the logged-in figures. The settings are per server; fork servers of one network should carry the same values.
+
+Do not raise `METADATA_MAX_KEYS` to hundreds of keys until every fork server runs the server-to-server metadata catch-up that pages and fingerprints an account's rows: the catch-up of earlier builds carries only the newest 128 rows of an account.
+
 
 ## Client Commands
 
