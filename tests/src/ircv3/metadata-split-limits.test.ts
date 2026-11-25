@@ -16,15 +16,17 @@
  *    max-keys = METADATA_MAX_KEYS plus the 14 keys outside it (7 registry,
  *    7 mode-synced), max-subs = METADATA_MAX_SUBS.
  *
- * Settings are per server.  Every case here writes, subscribes and asks
- * CAP LS on the hub only, so only the hub's settings are changed (oper SET,
+ * Settings are per server.  Only the hub's settings are changed (oper SET,
  * read back with GET); afterAll RESETs each one, whatever the cases did.
+ * The leaf (nefarious2) stays at its defaults: the two-server cases write
+ * on one server and read on the other while the two servers' caps differ.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import {
-  createClientOnServer, RawSocketClient, PRIMARY_SERVER,
+  createClientOnServer, RawSocketClient, PRIMARY_SERVER, SECONDARY_SERVER,
   uniqueId, uniqueNick, uniqueChannel, IRC_OPER, getKeycloakAdminToken,
-  authenticateSaslPlain,
+  authenticateSaslPlain, type ServerConfig,
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 
@@ -153,9 +155,11 @@ function hubSettings() {
 /* Clients                                                             */
 /* ------------------------------------------------------------------ */
 
-/** An unauthenticated, metadata-aware client on the hub. */
-async function metaClient(prefix: string): Promise<{ c: RawSocketClient; nick: string }> {
-  const c = track(await createClientOnServer(PRIMARY_SERVER));
+/** An unauthenticated, metadata-aware client (on the hub unless @a server
+ * says otherwise). */
+async function metaClient(prefix: string, server: ServerConfig = PRIMARY_SERVER):
+    Promise<{ c: RawSocketClient; nick: string }> {
+  const c = track(await createClientOnServer(server));
   await c.capLs();
   await c.capReq(CAPS);
   c.capEnd();
@@ -223,6 +227,28 @@ async function createChannel(c: RawSocketClient): Promise<string> {
   return chan;
 }
 
+/** The keys of @a keys that @a c's server holds for @a target (761), asked
+ * until all are there or @a ms passes. */
+async function heldKeys(c: RawSocketClient, target: string, keys: string[], ms: number): Promise<string[]> {
+  const deadline = Date.now() + ms;
+  let held: string[] = [];
+  while (Date.now() < deadline) {
+    held = [];
+    for (const k of keys) {
+      c.send(`METADATA ${target} GET ${k}`);
+      const r = await c.waitForParsedLine(
+        m => (m.command === '761' || m.command === '766') &&
+             m.params[1]?.toLowerCase() === target.toLowerCase() && m.params[2] === k,
+        5000);
+      if (r.command === '761') held.push(k);
+      await sleep(150);   /* the rate limit */
+    }
+    if (held.length === keys.length) return held;
+    await sleep(500);
+  }
+  return held;
+}
+
 /** The registration metadata batch for @a nick: its rows, key -> value
  * (draft/persistence/* left out: the server's). */
 function burstKeys(c: RawSocketClient, nick: string): Record<string, string> | null {
@@ -237,6 +263,18 @@ function burstKeys(c: RawSocketClient, nick: string): Record<string, string> | n
     if (m && !m[1].startsWith('draft/persistence/')) out[m[1]] = m[3];
   }
   return out;
+}
+
+/** The lines of the leaf's log (its container's stdout) since @a since that
+ * say a row from a peer exceeded the leaf's METADATA limits. */
+function leafLimitLog(since: string): string[] {
+  try {
+    return execFileSync('sh', ['-c',
+      `docker logs --since '${since}' nefarious2 2>&1 | grep -F "exceeds this server's METADATA limits"`],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
+  } catch {
+    return [];   // grep found nothing
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -316,6 +354,132 @@ describe('metadata split limits: unauthenticated cap 0', () => {
     expect(await setKey(c, '*', 'avatar', 'x')).toMatch(/ 761 /);
     expect(await setKey(c, '*', 'example/k', 'x')).toMatch(/FAIL METADATA LIMIT_REACHED example\/k /);
   }, 30000);
+});
+
+describe('metadata split limits: between two servers with different caps', () => {
+  // The hub's unauthenticated and channel caps are lowered; the leaf keeps
+  // its defaults (20 each).  A row from another server applies past this
+  // server's own cap, up to the ceiling of its target's holder (4 x the
+  // holder's cap, never under 80): the leaf's keys still reach the hub.
+  const s = hubSettings();
+  const KEYS = ['xk1', 'xk2', 'xk3'];
+
+  beforeAll(async () => {
+    await s.set('METADATA_MAX_KEYS_UNAUTH', 0);
+    await s.set('METADATA_MAX_KEYS_CHANNEL', 1);
+  }, 60000);
+
+  afterAll(async () => { await s.restore(); }, 60000);
+
+  it('control: the hub holds its own unauthenticated user to 0 keys and its own channel to 1', async () => {
+    const { c } = await metaClient('mslx');
+    expect(await setKey(c, '*', 'xk1', 'v')).toMatch(/FAIL METADATA LIMIT_REACHED xk1 /);
+    const chan = await createChannel(c);
+    await fillThenRefused(c, chan, 'xc', 1);
+  }, 30000);
+
+  it('a leaf unauthenticated user\'s keys, past the hub\'s cap of 0, are readable on the hub', async () => {
+    const { c, nick } = await metaClient('msly', SECONDARY_SERVER);
+    for (const k of KEYS) expect(await setKey(c, '*', k, `v-${k}`), `leaf ${k}`).toMatch(/ 761 /);
+    const { c: viewer } = await metaClient('mslv');
+    expect(await heldKeys(viewer, nick, KEYS, 10000)).toEqual(KEYS);
+  }, 60000);
+
+  it('a leaf channel\'s keys, past the hub\'s cap of 1, are readable on the hub', async () => {
+    const { c } = await metaClient('mslw', SECONDARY_SERVER);
+    const chan = await createChannel(c);
+    for (const k of KEYS) expect(await setKey(c, chan, k, `v-${k}`), `leaf ${chan} ${k}`).toMatch(/ 761 /);
+    const { c: viewer } = await metaClient('mslv');
+    expect(await heldKeys(viewer, chan, KEYS, 10000)).toEqual(KEYS);
+  }, 60000);
+});
+
+describe('metadata split limits: a row refused at the receiver\'s ceiling', () => {
+  // The hub's channel cap is raised to 100; the leaf's stays 20, so its
+  // ceiling for a channel is 4 x 20 = 80.  A hub channel's 90 keys reach
+  // the leaf, which applies 80 and refuses the rest; its log names the
+  // holder's setting.  Ten ops set the keys at once, each under its own
+  // fake lag.
+  const s = hubSettings();
+  const OPS = 10;
+  const PER = 9;
+
+  beforeAll(async () => {
+    await s.set('METADATA_MAX_KEYS_CHANNEL', 100);
+  }, 60000);
+
+  afterAll(async () => { await s.restore(); }, 60000);
+
+  it('the leaf\'s log gives the ceiling as 4 x METADATA_MAX_KEYS_CHANNEL', async () => {
+    const since = new Date(Date.now() - 2000).toISOString();
+    const ops: RawSocketClient[] = [];
+    const nicks: string[] = [];
+    for (let i = 0; i < OPS; i++) {
+      const { c, nick } = await metaClient('mslr');
+      ops.push(c);
+      nicks.push(nick);
+    }
+    const chan = await createChannel(ops[0]);
+    for (const c of ops.slice(1)) {
+      c.send(`JOIN ${chan}`);
+      await c.waitForNumeric('366', 10000);
+    }
+    for (let i = 1; i < OPS; i += 6) {
+      const batch = nicks.slice(i, i + 6);
+      ops[0].send(`MODE ${chan} +${'o'.repeat(batch.length)} ${batch.join(' ')}`);
+      await ops[0].waitForParsedLine(
+        m => m.command === 'MODE' && m.params[0]?.toLowerCase() === chan.toLowerCase() &&
+             m.params.includes(batch[batch.length - 1]), 10000);
+    }
+    await Promise.all(ops.map(async (c, i) => {
+      for (let j = 1; j <= PER; j++)
+        expect(await setKey(c, chan, `r${i}k${j}`, 'v'), `hub ${chan} r${i}k${j}`).toMatch(/ 761 /);
+    }));
+
+    let lines: string[] = [];
+    for (let t = 0; t < 20 && lines.length === 0; t++) {
+      // The target as on the wire: the stamped channel form, %<channel>.
+      lines = leafLimitLog(since).filter(l => l.includes(` %${chan}/`));
+      if (lines.length === 0) await sleep(1000);
+    }
+    expect(lines.length, 'the leaf refused the rows past its ceiling').toBeGreaterThan(0);
+    for (const l of lines)
+      expect(l).toContain('(key count at the ceiling 80 (4 x METADATA_MAX_KEYS_CHANNEL 20, never under 80))');
+  }, 180000);
+});
+
+describe('metadata split limits: login after registration', () => {
+  const s = hubSettings();
+
+  beforeAll(async () => {
+    await s.set('METADATA_MAX_KEYS_UNAUTH', 1);
+    await s.set('METADATA_MAX_KEYS', 5);
+  }, 60000);
+
+  afterAll(async () => { await s.restore(); }, 60000);
+
+  it('an unauthenticated user at its cap of 1 logs in by SASL, then holds the account\'s 5', async () => {
+    const acct = `testmsl${uniqueId()}`.slice(0, 15);
+    await kcCreateUser(acct, PASSWORD);
+    const c = track(await createClientOnServer(PRIMARY_SERVER));
+    await c.capLs();
+    const r = await c.capReq([...CAPS, 'sasl']);
+    expect(r.nak, 'CAP REQ').toEqual([]);
+    c.capEnd();
+    c.register(uniqueNick('msln'));
+    await c.waitForNumeric('001', 15000);
+    await c.waitForNumeric(['376', '422'], 15000);
+    await sleep(300);
+    await fillThenRefused(c, '*', 'k', 1);
+
+    const res = await authenticateSaslPlain(c, acct, PASSWORD);
+    expect(res.success, `SASL PLAIN after registration ${acct}: ${res.error ?? res.numeric}`).toBe(true);
+    await sleep(500);
+    await bouncerDisableHold(c);
+    // Its keys are now the account's rows (none: a fresh account), its cap
+    // the account's.
+    await fillThenRefused(c, '*', 'a', 5);
+  }, 90000);
 });
 
 describe('metadata split limits: before registration', () => {
@@ -416,6 +580,49 @@ describe('metadata split limits: subscriptions', () => {
       m => m.command === 'FAIL' || (m.command === '770' && m.params[m.params.length - 1] === 'd'));
     expect(r.fails).toEqual([]);
     expect(r.ok).toEqual(['a', 'b', 'c', 'd']);
+  }, 60000);
+
+  it('at the limit, a key already held is confirmed again: SUB a e -> 770 a; TOO_MANY_SUBS e', async () => {
+    const { c } = await accountClient('mslh');
+    const full = await sub(c, ['a', 'b', 'c', 'd'],
+      m => m.command === 'FAIL' || (m.command === '770' && m.params[m.params.length - 1] === 'd'));
+    expect(full.fails).toEqual([]);
+    expect(full.ok).toEqual(['a', 'b', 'c', 'd']);
+    const again = await sub(c, ['a', 'e'],
+      m => m.command === 'FAIL' || (m.command === '770' && m.params[m.params.length - 1] === 'e'));
+    expect(again.ok).toEqual(['a']);
+    expect(again.fails).toHaveLength(1);
+    expect(again.fails[0]).toMatch(/FAIL METADATA TOO_MANY_SUBS e /);
+  }, 60000);
+
+  it('before registration: unauthenticated SUB a b c -> 770 a, b; TOO_MANY_SUBS c; after SASL, SUB c d -> 770 c, d', async () => {
+    const acct = `testmsl${uniqueId()}`.slice(0, 15);
+    await kcCreateUser(acct, PASSWORD);
+    const c = track(await createClientOnServer(PRIMARY_SERVER));
+    await c.capLs();
+    const cr = await c.capReq([...CAPS, 'sasl']);
+    expect(cr.nak, 'CAP REQ').toEqual([]);
+
+    const before = await sub(c, ['a', 'b', 'c'],
+      m => m.command === 'FAIL' || (m.command === '770' && m.params[m.params.length - 1] === 'c'));
+    expect(before.ok).toEqual(['a', 'b']);
+    expect(before.fails).toHaveLength(1);
+    expect(before.fails[0]).toMatch(/FAIL METADATA TOO_MANY_SUBS c /);
+
+    const res = await authenticateSaslPlain(c, acct, PASSWORD);
+    expect(res.success, `SASL PLAIN ${acct}: ${res.error ?? res.numeric}`).toBe(true);
+    await c.waitForLine(/ 903 /, 10000).catch(() => '');   // the helper returns at the 900
+    const after = await sub(c, ['c', 'd'],
+      m => m.command === 'FAIL' || (m.command === '770' && m.params[m.params.length - 1] === 'd'));
+    expect(after.fails).toEqual([]);
+    expect(after.ok).toEqual(['c', 'd']);
+
+    c.capEnd();
+    c.register(uniqueNick('mslq'));
+    await c.waitForNumeric('001', 20000);
+    await c.waitForNumeric(['376', '422'], 15000);
+    await sleep(400);
+    await bouncerDisableHold(c);
   }, 60000);
 });
 
