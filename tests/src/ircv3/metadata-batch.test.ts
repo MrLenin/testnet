@@ -41,13 +41,15 @@ describe('evilnet.github.io/metadata-batch capability', () => {
     oper.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await oper.waitForNumeric('381', 20000);
     watcher = (await registered('mbw', ['cap-notify'])).c;
-  }, 60000);
+    await resetAll();   // a defaulted start, whatever an earlier run left
+  }, 90000);
 
   afterAll(async () => {
     try {
       oper.send('RESET METADATA_BATCH_MAX_LINES');
       oper.send('RESET METADATA_BATCH_MAX_BYTES');
-      await sleep(500);
+      oper.send('RESET CAP_evilnet_metadata_batch');
+      await operSync();
     } catch { /* gone */ }
     for (const c of clients) {
       try { c.send('QUIT'); } catch { /* gone */ }
@@ -94,4 +96,75 @@ describe('evilnet.github.io/metadata-batch capability', () => {
     expect(reset.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768`);
     expect((await registered('mbls4')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768');
   }, 90000);
+
+  /** Every setting back to its default, and a moment for the notices. */
+  async function resetAll(): Promise<void> {
+    oper.send('RESET METADATA_BATCH_MAX_LINES');
+    oper.send('RESET METADATA_BATCH_MAX_BYTES');
+    oper.send('RESET CAP_evilnet_metadata_batch');
+    await operSync();
+  }
+
+  /** An oper is fake-lagged per command: the PONG says what it sent before is done. */
+  async function operSync(): Promise<void> {
+    const token = `sync${uniqueId().slice(0, 6)}`;
+    oper.send(`PING :${token}`);
+    await oper.waitForLine(new RegExp(`PONG .*${token}`), 30000);
+    await sleep(500);
+  }
+
+  const isNew = (m: { command: string; params: string[] }): boolean =>
+    m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].startsWith(CAP);
+  const isDel = (m: { command: string; params: string[] }): boolean =>
+    m.command === 'CAP' && m.params[1] === 'DEL' && m.params[2].includes(CAP);
+  const isAny = (m: { command: string; params: string[] }): boolean =>
+    m.command === 'CAP' && (m.params[1] === 'NEW' || m.params[1] === 'DEL') &&
+    (m.params[2] ?? '').includes(CAP);
+
+  /** No CAP NEW/DEL of the capability reaches @a c within @a ms. */
+  async function expectSilent(c: RawSocketClient, ms: number): Promise<void> {
+    let got: string | null = null;
+    try {
+      got = (await c.waitForParsedLine(isAny, ms)).raw;
+    } catch { /* nothing came: what is wanted */ }
+    expect(got, 'a CAP line for the capability while withdrawn').toBeNull();
+  }
+
+  it('a change while withdrawn is silent', async () => {
+    await resetAll();
+    const w = (await registered('mbq', ['cap-notify'])).c;
+    oper.send('SET METADATA_BATCH_MAX_LINES 0');
+    expect((await w.waitForParsedLine(isDel, 10000)).params[2]).toBe(CAP);
+    await sleep(500);
+
+    oper.send('SET METADATA_BATCH_MAX_BYTES 20000');
+    oper.send('SET METADATA_BATCH_MAX_LINES 0');
+    await operSync();
+    await expectSilent(w, 2000);
+
+    oper.send('SET METADATA_BATCH_MAX_LINES 40');
+    const back = await w.waitForParsedLine(isNew, 10000);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=40,max-bytes=20000`);
+    await expectSilent(w, 1500);   // exactly one NEW
+    await resetAll();
+  }, 60000);
+
+  it("the capability's own switch announces once, and is silent while off", async () => {
+    await resetAll();
+    const w = (await registered('mbs', ['cap-notify'])).c;
+    oper.send('SET CAP_evilnet_metadata_batch FALSE');
+    expect((await w.waitForParsedLine(isDel, 10000)).params[2]).toBe(CAP);
+    await sleep(500);
+
+    oper.send('SET METADATA_BATCH_MAX_BYTES 20000');
+    oper.send('SET METADATA_BATCH_MAX_LINES 30');
+    await operSync();
+    await expectSilent(w, 2000);
+
+    oper.send('SET CAP_evilnet_metadata_batch TRUE');
+    const back = await w.waitForParsedLine(isNew, 10000);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=30,max-bytes=20000`);
+    await expectSilent(w, 1500);
+    await resetAll();
+  }, 60000);
 });
