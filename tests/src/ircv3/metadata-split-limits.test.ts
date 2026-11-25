@@ -139,10 +139,11 @@ function hubSettings() {
     async restore(): Promise<void> {
       if (touched.size === 0) return;
       const o = await hubOper();   // the setup oper may be gone
-      for (const name of touched) {
-        o.send(`RESET ${name}`);
+      // Every RESET goes out before any is checked: a failed check must
+      // not leave a later setting changed on the shared bed.
+      for (const name of touched) o.send(`RESET ${name}`);
+      for (const name of touched)
         expect(await getFeature(o, name), `restore: RESET ${name}`).toBe(DEFAULTS[name]);
-      }
       o.send('QUIT');
     },
   };
@@ -394,6 +395,12 @@ describe('metadata split limits: subscriptions', () => {
     };
   }
 
+  it('capability value: max-subs is the logged-in figure (4), not METADATA_MAX_SUBS_UNAUTH (2)', async () => {
+    const c = track(await createClientOnServer(PRIMARY_SERVER));
+    const caps = await c.capLs();
+    expect(caps.get('draft/metadata-2') ?? '').toMatch(/(^|,)max-subs=4(,|$)/);
+  }, 15000);
+
   it('unauthenticated: SUB a b c -> 770 a, b; TOO_MANY_SUBS c', async () => {
     const { c } = await metaClient('msls');
     const r = await sub(c, ['a', 'b', 'c'],
@@ -410,4 +417,59 @@ describe('metadata split limits: subscriptions', () => {
     expect(r.fails).toEqual([]);
     expect(r.ok).toEqual(['a', 'b', 'c', 'd']);
   }, 60000);
+});
+
+describe('metadata split limits: a private key reaches only its owner', () => {
+  /** A client of @a acct, logged in by SASL PLAIN, metadata-aware, on the hub. */
+  async function saslClient(acct: string, prefix: string): Promise<{ c: RawSocketClient; nick: string }> {
+    const c = track(await createClientOnServer(PRIMARY_SERVER));
+    await c.capLs();
+    const r = await c.capReq([...CAPS, 'sasl']);
+    expect(r.nak, 'CAP REQ').toEqual([]);
+    const res = await authenticateSaslPlain(c, acct, PASSWORD);
+    expect(res.success, `SASL PLAIN ${acct}: ${res.error ?? res.numeric}`).toBe(true);
+    c.capEnd();
+    const nick = uniqueNick(prefix);
+    c.register(nick);
+    await c.waitForNumeric('001', 20000);
+    await c.waitForNumeric(['376', '422'], 15000);
+    await sleep(400);
+    await bouncerDisableHold(c);
+    return { c, nick };
+  }
+
+  const told = (c: RawSocketClient, key: string, from = 0): string[] =>
+    c.allLines.slice(from).filter(l => new RegExp(` METADATA \\S+ ${esc(key)} `).test(l));
+
+  it('the owner\'s other connection is told; a subscribed user sharing a channel is not', async () => {
+    const acct = `testmsl${uniqueId()}`.slice(0, 15);
+    await kcCreateUser(acct, PASSWORD);
+    const one = await saslClient(acct, 'mslo');
+    const two = await saslClient(acct, 'mslp');
+    const { c: third } = await metaClient('mslt');
+
+    const chan = uniqueChannel('mslp');
+    for (const c of [one.c, third]) {
+      c.send(`JOIN ${chan}`);
+      await c.waitForNumeric('366', 10000);
+    }
+    for (const c of [one.c, two.c, third]) {
+      c.send('METADATA * SUB p/k p/pub');
+      await c.waitForParsedLine(m => m.command === '770' && m.params[m.params.length - 1] === 'p/pub', 10000);
+    }
+    await sleep(300);
+
+    const mark = third.allLines.length;
+    one.c.send('METADATA * SET p/k private :secret');
+    await one.c.waitForParsedLine(m => m.command === '761' && m.params[2] === 'p/k', 10000);
+    const heard = await two.c.waitForParsedLine(
+      m => m.command === 'METADATA' && m.params[1] === 'p/k', 10000);
+    expect(heard.raw).toMatch(/ METADATA \S+ p\/k private :secret$/);
+    await sleep(2000);
+    expect(told(third, 'p/k', mark), 'the third user, subscribed and in the channel').toEqual([]);
+
+    // Control: the same third user does hear a public key of the same owner.
+    one.c.send('METADATA * SET p/pub :open');
+    await third.waitForParsedLine(m => m.command === 'METADATA' && m.params[1] === 'p/pub', 10000);
+  }, 90000);
 });
