@@ -19,6 +19,13 @@
  * account (REGISTER before registration ends, so no row of it exists
  * anywhere) connects in it; the fake P10 leaf (helpers/fake-server.ts,
  * linked IRCv3-aware) then reads the hub's burst.
+ *
+ * With a store open, the burst carries a logged-in user's rows only for the
+ * keys outside the key cap (metadata settings store design, section 4):
+ * registry keys (`avatar`), mode-synced keys and `draft/persistence/` rows,
+ * which other servers need at once.  The keys that count toward the cap
+ * (`example/k1`) are left to the end-of-burst pull, which is fingerprinted
+ * and paged.
  */
 import { describe, it, expect, afterAll } from 'vitest';
 import {
@@ -121,4 +128,53 @@ describe('link burst: account metadata as stored', () => {
     expect(rows.filter(l => /umode\./i.test(l)), rows.join('\n')).toEqual([]);
     expect(rows.filter(l => / 0\.0\.0 /.test(l)), rows.join('\n')).toEqual([]);
   });
+});
+
+describe('link burst: only the keys outside the cap', () => {
+  let fake: FakeServer | null = null;
+  let client: RawSocketClient | null = null;
+
+  afterAll(async () => {
+    await fake?.squit();
+    try { client?.send('QUIT'); } catch { /* gone */ }
+    client?.close();
+  });
+
+  it('a registry key and a draft/persistence/ row ride the burst; a key that counts toward the cap does not', async () => {
+    const acct = `ubc${uniqueId()}`.slice(0, 15);
+    const c = await createClientOnServer(PRIMARY_SERVER);
+    client = c;
+    await c.capLs();
+    await c.capReq(['draft/account-registration', 'batch', 'draft/metadata-2']);
+    c.send(`REGISTER ${acct} * ${PASSWORD}`);
+    await c.waitForParsedLine(m => m.command === 'REGISTER' && m.params[0] === 'SUCCESS', 15000);
+    created.push(acct);
+    c.capEnd();
+    c.register(uniqueNick('ubc'));
+    await c.waitForNumeric('001', 15000);
+    // BOUNCER SET HOLD off stores draft/persistence/hold for the account.
+    expect(await bouncerDisableHold(c), 'the draft/persistence/hold row is written').toBe(true);
+
+    for (const [key, value] of [['avatar', 'https://example.invalid/b.png'], ['example/k1', 'counted']]) {
+      c.clearRawBuffer();
+      c.send(`METADATA * SET ${key} :${value}`);
+      const r = await c.waitForParsedLine(
+        m => (m.command === '761' && m.params[2] === key) || m.command === 'FAIL', 5000);
+      expect(r.command, r.raw).toBe('761');
+    }
+    await sleep(300);
+
+    fake = await linkFakeServer({ flags: 'v' });
+    // The burst is everything up to the hub's EB.
+    const eb = await fake.waitFor(l => / EB$/.test(l) || / EB /.test(l), 15000, 0);
+    const burst = fake.lines.slice(0, fake.lines.indexOf(eb));
+    const lower = acct.toLowerCase();
+    const rows = burst.filter(l => l.toLowerCase().includes(` md =${lower} `));
+    const keyOf = (l: string): string => l.split(' MD =')[1].split(' ')[2];
+    const keys = rows.map(keyOf);
+
+    expect(keys, rows.join('\n')).toContain('avatar');
+    expect(keys, rows.join('\n')).toContain('draft/persistence/hold');
+    expect(keys, rows.join('\n')).not.toContain('example/k1');
+  }, 60000);
 });
