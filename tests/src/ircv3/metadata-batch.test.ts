@@ -47,7 +47,13 @@
  * lines; a setter subscribed to its own keys gets one untagged METADATA
  * notification per changed key besides the answer; a batch applied on the
  * hub is read from the leaf; a mode-synced key's MODE comes inside the
- * answering batch.
+ * answering batch; a batch pipelined before registration (capabilities
+ * acknowledged, before CAP END) is refused whole with one FAIL BATCH
+ * METADATA_BATCH_INVALID and none of its keys set, while an untagged SET
+ * before registration still is; a batch on the client's own nick follows
+ * the connection across a nick change (an oper's line naming its old nick
+ * does not reach the client that took that nick; the answer names the
+ * nick now).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
@@ -627,6 +633,102 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(modes.map(m => m.params[1]), 'MODE lines').toEqual(['+i']);
     expect(modes[0].tags.batch, 'the MODE is inside the answering batch').toBe(a.id);
     expect(a.inner.filter(m => m.command === '761').map(shape)).toEqual(['761 umode.invisible']);
+  }, 60000);
+
+  /* ---------------------------------------------------------------- */
+  /* Before registration; a self target across a nick change          */
+  /* ---------------------------------------------------------------- */
+
+  it('before registration: a pipelined batch is refused whole with one FAIL BATCH METADATA_BATCH_INVALID; none of its keys is set; an untagged SET before registration still is', async () => {
+    const acct = await freshAccount();
+    const c = await createClientOnServer(PRIMARY_SERVER);
+    mine.push(c);
+    await c.capLs(302);
+    const r = await c.capReq(BATCH_CAPS);
+    expect(r.nak, 'CAP REQ').toEqual([]);
+    const res = await authenticateSaslPlain(c, acct, PASSWORD);
+    expect(res.success, `SASL PLAIN ${acct}: ${res.error ?? res.numeric}`).toBe(true);
+    const ref = `p${uniqueId().slice(0, 6)}`;
+    const keys = ['mb.pre1', 'mb.pre2', 'mb.pre3'];
+    const mark = c.allParsedLines.length;
+    // All before CAP END, with the capabilities acknowledged.
+    c.send('METADATA * SET mb.pre0 :plain');
+    c.send(`BATCH +${ref} ${CAP} *`);
+    for (const k of keys) c.send(`@batch=${ref} METADATA * SET ${k} :v`);
+    c.send(`BATCH -${ref}`);
+    c.capEnd();
+    c.register(uniqueNick('mbpr'));
+    await c.waitForNumeric('001', 20000);
+    await c.waitForNumeric(['376', '422'], 15000);
+    await sleep(400);
+    await bouncerDisableHold(c);
+    await sync(c);
+    const since = c.allParsedLines.slice(mark);
+    const fails = since.filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH');
+    console.log(`[metadata-batch] before registration: ${since.filter(m => m.command === 'FAIL' || m.command === '761' || m.command === 'BATCH').map(m => m.raw).join(' | ')}`);
+    expect(fails.map(m => m.params.slice(0, 2)), 'FAIL BATCH lines').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+    // (the sign-on's own-metadata batch, type metadata, is not one)
+    expect(since.filter(m => m.command === 'BATCH' && m.params[1] === CAP).map(m => m.raw), 'no answering batch').toEqual([]);
+    for (const k of keys) expect(await mdGet(c, k), k).toBeNull();
+    expect(await mdGet(c, 'mb.pre0'), 'the untagged SET before registration').toBe('plain');
+  }, 60000);
+
+  it('a nick change cannot redirect a batch on the own nick: an oper renames, another client takes the old nick, the key lands on the oper', async () => {
+    const op = await accountClient(await freshAccount(), 'mbno');
+    op.c.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+    await op.c.waitForNumeric('381', 20000);
+    const oldNick = op.nick;
+    const newNick = uniqueNick('mbnn');
+    const ref = `n${uniqueId().slice(0, 6)}`;
+    const mark = op.c.allParsedLines.length;
+    op.c.send(`BATCH +${ref} ${CAP} ${oldNick}`);
+    op.c.send(`@batch=${ref} METADATA ${oldNick} SET mb.self :mine`);
+    op.c.send(`NICK ${newNick}`);   // untagged, while the batch is open
+    await op.c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    // Someone else takes the old nick before the close.
+    const other = await createClientOnServer(PRIMARY_SERVER);
+    mine.push(other);
+    await other.capLs();
+    await other.capReq(['batch', 'draft/metadata-2']);
+    other.capEnd();
+    other.register(oldNick);
+    const welcome = await other.waitForNumeric('001', 15000);
+    expect(welcome.params[0].toLowerCase(), 'the other client holds the old nick').toBe(oldNick.toLowerCase());
+    await other.waitForNumeric(['376', '422'], 15000);
+    op.c.send(`BATCH -${ref}`);
+    const open = await op.c.waitForParsedLine(
+      m => m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+') && m.params[1] === CAP, 10000);
+    const id = open.params[0].slice(1);
+    await op.c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${id}`, 10000);
+    const inner = op.c.allParsedLines.slice(mark).filter(m => m.tags.batch === id && m.command !== 'BATCH');
+    console.log(`[metadata-batch] oper nick change: ${[open, ...inner].map(m => m.raw).join(' | ')}`);
+    expect(inner.map(shape)).toEqual(['761 mb.self']);
+    expect(inner[0].params[1].toLowerCase(), 'the reply names the oper').toBe(newNick.toLowerCase());
+    expect(open.params[2].toLowerCase(), "the answer's target: the oper's nick now").toBe(newNick.toLowerCase());
+    expect(await mdGet(op.c, 'mb.self'), "the oper's own key").toBe('mine');
+    expect(await mdGet(other, 'mb.self'), "the new holder of the old nick: untouched").toBeNull();
+  }, 60000);
+
+  it('a nick change during a batch on the own nick: the key lands on the sender under its new nick', async () => {
+    const { c, nick } = await accountClient(await freshAccount(), 'mbnp');
+    const newNick = uniqueNick('mbnq');
+    const ref = `q${uniqueId().slice(0, 6)}`;
+    const mark = c.allParsedLines.length;
+    c.send(`BATCH +${ref} ${CAP} ${nick}`);
+    c.send(`@batch=${ref} METADATA ${nick} SET mb.self2 :mine`);
+    c.send(`NICK ${newNick}`);
+    await c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    c.send(`BATCH -${ref}`);
+    const open = await c.waitForParsedLine(
+      m => m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+') && m.params[1] === CAP, 10000);
+    const id = open.params[0].slice(1);
+    await c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${id}`, 10000);
+    const inner = c.allParsedLines.slice(mark).filter(m => m.tags.batch === id && m.command !== 'BATCH');
+    console.log(`[metadata-batch] nick change: ${[open, ...inner].map(m => m.raw).join(' | ')}`);
+    expect(inner.map(shape)).toEqual(['761 mb.self2']);
+    expect(inner[0].params[1].toLowerCase()).toBe(newNick.toLowerCase());
+    expect(open.params[2].toLowerCase(), "the answer's target: the nick now").toBe(newNick.toLowerCase());
+    expect(await mdGet(c, 'mb.self2')).toBe('mine');
   }, 60000);
 
   /* ---------------------------------------------------------------- */
