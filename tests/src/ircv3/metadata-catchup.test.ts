@@ -32,6 +32,18 @@
  *    asks with that row's fingerprint -> the hub answers with the deletion
  *    marker, still reports the key absent, and after the relink the leaf has
  *    it absent too;
+ *  - a server that never saw a key: with the leaf split, a NEW key is set and
+ *    deleted on the hub -> after the relink the leaf's sweep of the hub takes
+ *    rows, the deletion marker among them (the leaf's DEBUG parse log shows
+ *    it), and the key is not set on the leaf; then a fake server linked to
+ *    the hub sends the key's old live row -> not set on the hub or the leaf,
+ *    and the leaf never receives that row.  The bed's fake server can link
+ *    only to the hub (the leaf has no Connect block for it), so the stale
+ *    row is sent to the hub, not to the leaf: this proves the marker reached
+ *    a server that never held the key (only a fingerprint that counts
+ *    markers makes the two sides differ there) and that the hub neither
+ *    takes nor relays the stale row; it does not prove that the leaf itself
+ *    refuses that row when it arrives on a link of its own;
  *  - three servers: only with the multi profile up (skipped, with the
  *    reason logged, otherwise).
  *
@@ -566,6 +578,57 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     await sleep(3000);
     expect(await getKey(observer, writerNick, STALE_KEY), 'still absent on the leaf').toBe(NOT_SET);
     expect(await getKey(hubObserver, writerNick, STALE_KEY), 'still absent on the hub').toBe(NOT_SET);
+  }, 300000);
+
+  it('a server that never saw a key keeps it deleted, after the relink and against a stale live row', async (ctx) => {
+    if (!available) { ctx.skip(); return; }
+    const key = `cu/new${uniqueId().slice(0, 6)}`;
+    const got: { live: { stamp: string; value: string | null } | null; since: string } = { live: null, since: '' };
+
+    // Split: the key is set and deleted on the hub, the leaf never holds it.
+    await heldSplit(hubOper, async () => {
+      expect(await setKeyPaced(writer, key, 'never-v')).toMatch(/ 761 /);
+      const f = await linkFakeServer({ flags: 'v' });
+      try {
+        got.live = storedRow(await pullAccountRows(f, acct), acct, key);
+      } finally {
+        await f.squit();
+      }
+      await setKeyPaced(writer, key, null);
+      expect(await getKey(hubObserver, writerNick, key), 'deleted on the hub').toBe(NOT_SET);
+    }, () => { got.since = new Date(Date.now() - 1000).toISOString(); });
+    expect(got.live?.value, 'the live row as the hub stored it before the delete').toBe('never-v');
+    const liveStamp = got.live!.stamp;
+
+    // The leaf's sweep of the hub took rows, the deletion marker among them.
+    const sweep = await waitSweepLine('nefarious2', HUB_NAME, got.since, 30000);
+    console.log(`[catchup] never saw the key: leaf sweep: ${sweep}`);
+    expect(sweep, 'the leaf logged its sweep of the hub').not.toBeNull();
+    const rows = Number(sweep!.match(/, (\d+) rows\)/)?.[1] ?? NaN);
+    expect(rows, 'the leaf took at least one row from the hub').toBeGreaterThanOrEqual(1);
+    const marker = dockerLogsSince('nefarious2', got.since)
+      .match(new RegExp(`MD =${reEscape(acct)} (\\d+)\\.\\S+ ${reEscape(key)} D(\\s|$)`, 'i'));
+    console.log(`[catchup] never saw the key: marker on the leaf: ${marker ? marker[0] : 'NONE'} (live stamp ${liveStamp})`);
+    expect(marker, 'the leaf received the deletion marker').not.toBeNull();
+    expect(Number(marker![1]), 'the marker is newer than the live row').toBeGreaterThanOrEqual(Number(liveStamp.split('.')[0]));
+    expect(marker![0], 'the marker is not the live row').not.toContain(` ${liveStamp} `);
+    expect(await getKey(observer, writerNick, key), 'not set on the leaf').toBe(NOT_SET);
+
+    // The old live row, from a fake server linked to the hub.
+    const since2 = new Date(Date.now() - 1000).toISOString();
+    const fake = await linkFakeServer({ flags: 'v' });
+    try {
+      fake.send(`${fake.numeric} MD =${acct} ${liveStamp} ${key} * :never-v`);
+      await fake.roundTrip();
+      await sleep(3000);
+      expect(await getKey(hubObserver, writerNick, key), 'still not set on the hub').toBe(NOT_SET);
+      expect(await getKey(observer, writerNick, key), 'still not set on the leaf').toBe(NOT_SET);
+    } finally {
+      await fake.squit();
+    }
+    const relayed = new RegExp(`MD =${reEscape(acct)} ${reEscape(liveStamp)} ${reEscape(key)} `, 'i')
+      .test(dockerLogsSince('nefarious2', since2));
+    expect(relayed, 'the hub did not pass the stale row to the leaf').toBe(false);
   }, 300000);
 
   it('three servers: a key deleted while server 3 was split stays deleted on all three', async (ctx) => {
