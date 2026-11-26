@@ -18,16 +18,51 @@
  * METADATA), inside one answering batch of the same type whose parameter is
  * the client's target. Each case logs in a fresh Keycloak account, so its
  * keys start empty; the accounts are deleted in afterAll.
+ *
+ * Failures and cost ("Errors", "Server implementation considerations",
+ * "Security considerations"): a batch fails as a whole -- FAIL BATCH
+ * METADATA_BATCH_MAX_LINES / _MAX_BYTES / _INVALID_TARGET / _INVALID /
+ * _COOLDOWN, or the client-batch framework's TIMEOUT and RATE_LIMIT_EXCEEDED
+ * -- with nothing applied, no answering batch, and every later line tagged
+ * with its reference ignored. An applied batch starts the metadata batch's
+ * own cooldown (not multiline's, nor multiline's this one); a failed one
+ * starts none. Its own lines escape per-line fake lag; nothing else does.
+ * The fake-lag cases run on port 6675 (class RequireSASL, the default fake
+ * lag: 2 s + bytes/120 per line, a 10 s window, POSTREG_GRACE credit); the
+ * rest on the default port, whose class has no fake lag. The settings these
+ * cases change (BATCH_RATE_LIMIT, CLIENT_BATCH_TIMEOUT, the batch limits)
+ * are put back in afterAll. The rate-limit case waits out a minute and the
+ * timeout case waits for the server's periodic check: the file takes
+ * several minutes.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
-  createClientOnServer, RawSocketClient, PRIMARY_SERVER, uniqueId, uniqueNick,
-  uniqueChannel, IRC_OPER, getKeycloakAdminToken, authenticateSaslPlain,
+  createClientOnServer, createRawSocketClient, RawSocketClient, PRIMARY_SERVER, uniqueId,
+  uniqueNick, uniqueChannel, IRC_OPER, getKeycloakAdminToken, authenticateSaslPlain,
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 
 const CAP = 'evilnet.github.io/metadata-batch';
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
+
+/** An oper is fake-lagged per command: the PONG says what it sent before is done. */
+async function operSyncOf(oper: RawSocketClient): Promise<void> {
+  const token = `sync${uniqueId().slice(0, 6)}`;
+  oper.send(`PING :${token}`);
+  await oper.waitForLine(new RegExp(`PONG .*${token}`), 30000);
+  await sleep(500);
+}
+
+/** Every setting this file changes back to its default, and a moment for
+ * the notices. */
+async function resetSettings(oper: RawSocketClient): Promise<void> {
+  oper.send('RESET METADATA_BATCH_MAX_LINES');
+  oper.send('RESET METADATA_BATCH_MAX_BYTES');
+  oper.send('RESET CAP_evilnet_metadata_batch');
+  oper.send('RESET BATCH_RATE_LIMIT');
+  oper.send('RESET CLIENT_BATCH_TIMEOUT');
+  await operSyncOf(oper);
+}
 
 const clients: RawSocketClient[] = [];
 
@@ -59,10 +94,7 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
   afterAll(async () => {
     try {
-      oper.send('RESET METADATA_BATCH_MAX_LINES');
-      oper.send('RESET METADATA_BATCH_MAX_BYTES');
-      oper.send('RESET CAP_evilnet_metadata_batch');
-      await operSync();
+      await resetAll();
     } catch { /* gone */ }
     for (const c of clients) {
       try { c.send('QUIT'); } catch { /* gone */ }
@@ -112,18 +144,11 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
   /** Every setting back to its default, and a moment for the notices. */
   async function resetAll(): Promise<void> {
-    oper.send('RESET METADATA_BATCH_MAX_LINES');
-    oper.send('RESET METADATA_BATCH_MAX_BYTES');
-    oper.send('RESET CAP_evilnet_metadata_batch');
-    await operSync();
+    await resetSettings(oper);
   }
 
-  /** An oper is fake-lagged per command: the PONG says what it sent before is done. */
   async function operSync(): Promise<void> {
-    const token = `sync${uniqueId().slice(0, 6)}`;
-    oper.send(`PING :${token}`);
-    await oper.waitForLine(new RegExp(`PONG .*${token}`), 30000);
-    await sleep(500);
+    await operSyncOf(oper);
   }
 
   const isNew = (m: { command: string; params: string[] }): boolean =>
@@ -237,12 +262,17 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
   });
 
   /** A connection of @a acct on the hub, logged in by SASL PLAIN, with batch,
-   * draft/metadata-2, labeled-response and the capability. */
-  async function accountClient(acct: string, prefix: string): Promise<{ c: RawSocketClient; nick: string }> {
-    const c = await createClientOnServer(PRIMARY_SERVER);
+   * draft/metadata-2, labeled-response and the capability (and @a opts.caps).
+   * @a opts.port another port of the hub (6675: a class with fake lag);
+   * @a opts.capVersion the CAP LS version (301: no cap-notify). */
+  async function accountClient(acct: string, prefix: string,
+                               opts: { port?: number; capVersion?: number; caps?: string[] } = {}): Promise<{ c: RawSocketClient; nick: string }> {
+    const c = opts.port
+      ? await createRawSocketClient(PRIMARY_SERVER.host, opts.port)
+      : await createClientOnServer(PRIMARY_SERVER);
     mine.push(c);
-    await c.capLs();
-    const r = await c.capReq(BATCH_CAPS);
+    await c.capLs(opts.capVersion ?? 302);
+    const r = await c.capReq([...BATCH_CAPS, ...(opts.caps ?? [])]);
     expect(r.nak, 'CAP REQ').toEqual([]);
     const res = await authenticateSaslPlain(c, acct, PASSWORD);
     expect(res.success, `SASL PLAIN ${acct}: ${res.error ?? res.numeric}`).toBe(true);
@@ -421,4 +451,357 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(t1.tags.batch, "no batch tag on another connection's notification").toBeUndefined();
     expect(t2.tags.batch).toBeUndefined();
   }, 60000);
+
+  /* ---------------------------------------------------------------- */
+  /* Failures as a whole, the cooldown, the timeout and flood cost     */
+  /* ---------------------------------------------------------------- */
+
+  describe('failures and flood accounting', () => {
+    /** The hub's port whose class has the default fake lag (RequireSASL). */
+    const LAG_PORT = 6675;
+    let oper: RawSocketClient;
+
+    beforeAll(async () => {
+      oper = await createClientOnServer(PRIMARY_SERVER);
+      mine.push(oper);
+      await oper.capLs();
+      oper.capEnd();
+      oper.register(`mbfo${uniqueId().slice(0, 6)}`);
+      await oper.waitForNumeric('001', 15000);
+      oper.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+      await oper.waitForNumeric('381', 20000);
+      await resetSettings(oper);
+    }, 60000);
+
+    afterAll(async () => {
+      try { await resetSettings(oper); } catch { /* gone */ }
+    });
+
+    async function setting(name: string, value: string): Promise<void> {
+      oper.send(`SET ${name} ${value}`);
+      await operSyncOf(oper);
+    }
+
+    async function reset(name: string): Promise<void> {
+      oper.send(`RESET ${name}`);
+      await operSyncOf(oper);
+    }
+
+    const isFailBatch = (m: Msg): boolean => m.command === 'FAIL' && m.params[0] === 'BATCH';
+    const newRef = (): string => `f${uniqueId().slice(0, 6)}`;
+
+    /** BATCH +<ref> on @a target, then each of @a lines (whole commands)
+     * tagged with the reference; BATCH - is not sent. */
+    function openWith(c: RawSocketClient, target: string, lines: string[]): string {
+      const ref = newRef();
+      c.send(`BATCH +${ref} ${CAP} ${target}`);
+      for (const l of lines) c.send(`@batch=${ref} ${l}`);
+      return ref;
+    }
+
+    /** The BATCH lines and FAIL BATCH replies @a c got from @a mark on. */
+    const batchLinesSince = (c: RawSocketClient, mark: number): string[] =>
+      c.allParsedLines.slice(mark).filter(m => m.command === 'BATCH' || isFailBatch(m)).map(m => m.raw);
+
+    /** BATCH -<ref> of a failed batch: nothing at all comes back for it.
+     * A client with draft/multiline in use (@a multiline) gets what
+     * multiline answers the end of a batch that is not open, FAIL BATCH
+     * NO_ACTIVE_BATCH, and nothing else. */
+    async function closeAnswersNothing(c: RawSocketClient, ref: string, multiline = false): Promise<void> {
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH -${ref}`);
+      await sync(c);
+      const got = c.allParsedLines.slice(mark)
+        .filter(m => m.command === 'BATCH' || isFailBatch(m))
+        .filter(m => !(multiline && isFailBatch(m) && m.params[1] === 'NO_ACTIVE_BATCH'))
+        .map(m => m.raw);
+      expect(got, `BATCH -${ref} after the failure`).toEqual([]);
+    }
+
+    /** A draft/multiline batch of @a texts to @a nick (the client itself). */
+    function sendMultiline(c: RawSocketClient, nick: string, texts: string[]): string {
+      const ref = `m${uniqueId().slice(0, 6)}`;
+      c.send(`BATCH +${ref} draft/multiline ${nick}`);
+      for (const t of texts) c.send(`@batch=${ref} PRIVMSG ${nick} :${t}`);
+      c.send(`BATCH -${ref}`);
+      return ref;
+    }
+
+    it('too many lines: FAIL BATCH METADATA_BATCH_MAX_LINES 3; nothing set; BATCH - answers nothing more', async () => {
+      await setting('METADATA_BATCH_MAX_LINES', '3');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbfl');
+        const keys = ['mb.l1', 'mb.l2', 'mb.l3', 'mb.l4'];
+        const ref = openWith(c, '*', keys.map(k => `METADATA * SET ${k} :v`));
+        const f = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f.params.slice(0, 3)).toEqual(['BATCH', 'METADATA_BATCH_MAX_LINES', '3']);
+        await closeAnswersNothing(c, ref);
+        for (const k of keys) expect(await mdGet(c, k), k).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 60000);
+
+    it('too many bytes: FAIL BATCH METADATA_BATCH_MAX_BYTES 200; nothing set', async () => {
+      await setting('METADATA_BATCH_MAX_BYTES', '200');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbfb');
+        // 71 bytes a line ("METADATA * SET mb.bN " and 50 bytes of value): the third passes 200.
+        const keys = ['mb.b1', 'mb.b2', 'mb.b3', 'mb.b4'];
+        const ref = openWith(c, '*', keys.map(k => `METADATA * SET ${k} :${'x'.repeat(50)}`));
+        const f = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f.params.slice(0, 3)).toEqual(['BATCH', 'METADATA_BATCH_MAX_BYTES', '200']);
+        await closeAnswersNothing(c, ref);
+        for (const k of keys) expect(await mdGet(c, k), k).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_BYTES');
+      }
+    }, 60000);
+
+    it('another target: a SET for a channel in a batch on * fails it with METADATA_BATCH_INVALID_TARGET * <channel>', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbft');
+      const chan = uniqueChannel('mbt');
+      const ref = openWith(c, '*', ['METADATA * SET mb.t1 :1', `METADATA ${chan} SET mb.t2 :2`]);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 4)).toEqual(['BATCH', 'METADATA_BATCH_INVALID_TARGET', '*', chan]);
+      await closeAnswersNothing(c, ref);
+      expect(await mdGet(c, 'mb.t1')).toBeNull();
+    }, 60000);
+
+    it('SUB in a channel batch fails it with METADATA_BATCH_INVALID_TARGET', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfs');
+      const chan = uniqueChannel('mbs');
+      c.send(`JOIN ${chan}`);
+      await c.waitForNumeric('366', 10000);
+      const ref = openWith(c, chan, [`METADATA ${chan} SET mb.s1 :1`, `METADATA ${chan} SUB mb.s2`]);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 4)).toEqual(['BATCH', 'METADATA_BATCH_INVALID_TARGET', chan, chan]);
+      await closeAnswersNothing(c, ref);
+    }, 60000);
+
+    it('a foreign line: METADATA * CLEAR fails it with METADATA_BATCH_INVALID; nothing applied, later lines ignored, no cooldown', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbff');
+      const ref = openWith(c, '*', ['METADATA * SET mb.f1 :1', 'METADATA * CLEAR', 'METADATA * SET mb.f2 :2']);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+      expect(f.params.length, 'no context: FAIL BATCH METADATA_BATCH_INVALID :<description>').toBe(3);
+      await closeAnswersNothing(c, ref);
+      expect(await mdGet(c, 'mb.f1'), 'a line before the failure').toBeNull();
+      expect(await mdGet(c, 'mb.f2'), 'a line after the failure, ignored').toBeNull();
+      // A failed batch starts no cooldown: the next one opens at once.
+      const a = await runBatch(c, '*', ['SET mb.f3 :3']);
+      expect(a.inner.map(shape)).toEqual(['761 mb.f3']);
+    }, 60000);
+
+    it('a non-METADATA line fails it with METADATA_BATCH_INVALID; no message reaches the channel', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfp');
+      const w = await accountClient(await freshAccount(), 'mbfw');
+      const chan = uniqueChannel('mbp');
+      c.send(`JOIN ${chan}`);
+      await c.waitForNumeric('366', 10000);
+      w.c.send(`JOIN ${chan}`);
+      await w.c.waitForNumeric('366', 10000);
+      const ref = openWith(c, '*', ['METADATA * SET mb.p1 :1', `PRIVMSG ${chan} :mbp-in-batch`]);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+      // The dead reference: later lines with it are ignored, a PRIVMSG and a METADATA alike.
+      c.send(`@batch=${ref} PRIVMSG ${chan} :mbp-after`);
+      c.send(`@batch=${ref} METADATA * SET mb.p2 :2`);
+      await closeAnswersNothing(c, ref);
+      await sync(w.c);
+      expect(w.c.allParsedLines.filter(m => m.command === 'PRIVMSG' && /^mbp-/.test(m.params[1] ?? ''))
+        .map(m => m.raw), 'messages that reached the channel').toEqual([]);
+      expect(await mdGet(c, 'mb.p1')).toBeNull();
+      expect(await mdGet(c, 'mb.p2')).toBeNull();
+    }, 60000);
+
+    it('a target that is not *, the own nick or a valid channel name fails the open with METADATA_BATCH_INVALID', async () => {
+      const { c, nick } = await accountClient(await freshAccount(), 'mbfi');
+      for (const target of [`not${nick}`, `#${'a'.repeat(250)}`, 'bad,target']) {
+        const ref = newRef();
+        c.send(`BATCH +${ref} ${CAP} ${target}`);
+        const f = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f.params.slice(0, 2), target).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+        c.send(`@batch=${ref} METADATA * SET mb.i :x`);   // ignored: the refused batch is dead
+        await closeAnswersNothing(c, ref);
+      }
+      expect(await mdGet(c, 'mb.i')).toBeNull();
+      // The own nick is a target: answered with it.
+      const a = await runBatch(c, nick, ['SET mb.i2 :2']);
+      expect(a.open.params.slice(1)).toEqual([CAP, nick]);
+      expect(a.inner.map(shape)).toEqual(['761 mb.i2']);
+    }, 60000);
+
+    it('cooldown: an applied batch refuses the next for n s (METADATA_BATCH_COOLDOWN n); a multiline batch is accepted meanwhile', async () => {
+      const { c, nick } = await accountClient(await freshAccount(), 'mbfc', { caps: ['draft/multiline'] });
+      await runBatch(c, '*', ['SET mb.c1 :1']);
+      const ref = newRef();
+      c.send(`BATCH +${ref} ${CAP} *`);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+      const n = Number(f.params[2]);
+      expect(Number.isInteger(n) && n >= 1, `seconds: ${f.params[2]}`).toBe(true);
+      c.send(`@batch=${ref} METADATA * SET mb.c2 :x`);   // ignored: the refused batch is dead
+      await closeAnswersNothing(c, ref, true);
+      // A multiline batch at that moment: the metadata cooldown is not multiline's.
+      const mark = c.allParsedLines.length;
+      sendMultiline(c, nick, ['mbc-hello']);
+      await c.waitForParsedLine(m => m.command === 'PRIVMSG' && m.params[1] === 'mbc-hello', 10000);
+      await sync(c);
+      expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw)).toEqual([]);
+      expect(await mdGet(c, 'mb.c2')).toBeNull();
+      // After n seconds a metadata batch is accepted.
+      await sleep(n * 1000 + 1100);
+      const a = await runBatch(c, '*', ['SET mb.c3 :3']);
+      expect(a.inner.map(shape)).toEqual(['761 mb.c3']);
+    }, 60000);
+
+    it('cooldown, the other way: during a multiline cooldown a metadata batch is accepted, and the multiline cooldown still runs', async () => {
+      const { c, nick } = await accountClient(await freshAccount(), 'mbfm', { caps: ['draft/multiline'] });
+      // 20 lines of 200 bytes: a multiline cooldown of about 16 s.
+      sendMultiline(c, nick, Array.from({ length: 20 }, (_, i) => `mbm${i}-${'x'.repeat(200)}`));
+      await c.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('mbm19-'), 10000);
+      const a = await runBatch(c, '*', ['SET mb.m1 :1']);
+      expect(a.inner.map(shape)).toEqual(['761 mb.m1']);
+      c.send(`BATCH +m${uniqueId().slice(0, 6)} draft/multiline ${nick}`);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params[1]).toBe('MULTILINE_COOLDOWN');
+    }, 60000);
+
+    it('left open: FAIL BATCH TIMEOUT <ref> after the batch timeout; nothing set', async () => {
+      await setting('CLIENT_BATCH_TIMEOUT', '3');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbfo');
+        const ref = openWith(c, '*', ['METADATA * SET mb.o1 :1', 'METADATA * SET mb.o2 :2']);
+        // The timeout is noticed at the server's next periodic client check.
+        const f = await c.waitForParsedLine(isFailBatch, 150000);
+        expect(f.params.slice(0, 3)).toEqual(['BATCH', 'TIMEOUT', ref]);
+        await closeAnswersNothing(c, ref);
+        expect(await mdGet(c, 'mb.o1')).toBeNull();
+        expect(await mdGet(c, 'mb.o2')).toBeNull();
+      } finally {
+        await reset('CLIENT_BATCH_TIMEOUT');
+      }
+    }, 200000);
+
+    it("replaced: opening s2 discards s1; closing s2 applies only s2's line", async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfr');
+      const s1 = openWith(c, '*', ['METADATA * SET mb.r1 :1']);
+      const a = await runBatch(c, '*', ['SET mb.r2 :2']);
+      expect(a.inner.map(shape)).toEqual(['761 mb.r2']);
+      await closeAnswersNothing(c, s1);
+      expect(await mdGet(c, 'mb.r1')).toBeNull();
+      expect(await mdGet(c, 'mb.r2')).toBe('2');
+    }, 60000);
+
+    it('failing batches are bounded: with BATCH_RATE_LIMIT 3 the fourth open in the minute is refused; the failures start no cooldown', async () => {
+      await setting('BATCH_RATE_LIMIT', '3');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbfn');
+        const t0 = Date.now();
+        for (let i = 0; i < 3; i++) {
+          const r = openWith(c, '*', ['METADATA * CLEAR']);
+          const f = await c.waitForParsedLine(isFailBatch, 10000);
+          expect(f.params.slice(0, 2), `batch ${i + 1}`).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+          await closeAnswersNothing(c, r);
+        }
+        const r4 = openWith(c, '*', ['METADATA * SET mb.n1 :x']);
+        const f4 = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f4.params.slice(0, 3)).toEqual(['BATCH', 'RATE_LIMIT_EXCEEDED', r4]);
+        await closeAnswersNothing(c, r4);
+        expect(await mdGet(c, 'mb.n1'), "the refused batch's line, ignored").toBeNull();
+        // A minute after the first open: a batch opens at once.
+        await sleep(Math.max(0, t0 + 61500 - Date.now()));
+        const mark = c.allParsedLines.length;
+        const a = await runBatch(c, '*', ['SET mb.n2 :2']);
+        expect(a.inner.map(shape)).toEqual(['761 mb.n2']);
+        expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw)).toEqual([]);
+      } finally {
+        await reset('BATCH_RATE_LIMIT');
+      }
+    }, 120000);
+
+    it('lines after a failure are ordinary: ignored, and held back by fake lag like any 20 commands', async () => {
+      const acct = await freshAccount();
+      const { c } = await accountClient(acct, 'mbfa', { port: LAG_PORT });
+      const other = await accountClient(acct, 'mbfb');   // the same account, without fake lag
+      const ref = openWith(c, '*', ['METADATA * CLEAR']);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+      const keys = Array.from({ length: 20 }, (_, i) => `mb.a${i}`);
+      for (const k of keys) c.send(`@batch=${ref} METADATA * SET ${k} :x`);
+      const token = `mbl${uniqueId().slice(0, 6)}`;
+      c.send(`PING :${token}`);
+      let early: string | null = null;
+      try { early = await c.waitForLine(new RegExp(`PONG .*${token}`), 3000); } catch { /* held back */ }
+      expect(early, 'PONG within 3 s: the 20 ignored lines were not charged').toBeNull();
+      await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+      for (const k of [keys[0], keys[10], keys[19]]) expect(await mdGet(other.c, k), k).toBeNull();
+    }, 150000);
+
+    it('flood: on a fake-lagged class a batch of 100 SETs is answered within 5 s of its close; five in a row within 60 s', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfd', { port: LAG_PORT });
+      const lines = Array.from({ length: 100 }, (_, i) => `SET mb.d${i % 10} :v${i}`);
+      // max-bytes counts "METADATA <params>" without the trailing parameter's ':'.
+      const bytes = lines.reduce((n, l) => n + `METADATA * ${l}`.replace(' :', ' ').length, 0);
+      const cooldown = 2 + Math.floor(bytes / 1024);
+      const start = Date.now();
+      for (let i = 0; i < 5; i++) {
+        let closed = 0;
+        const a = await runBatch(c, '*', lines, { beforeClose: async () => { closed = Date.now(); } });
+        expect(Date.now() - closed, `batch ${i + 1}: answered within 5 s of its close`).toBeLessThanOrEqual(5000);
+        expect(a.inner.filter(m => m.command === '761').length, `batch ${i + 1}`).toBe(100);
+        if (i < 4) await sleep(cooldown * 1000 + 1100);
+      }
+      expect(Date.now() - start, 'five batches').toBeLessThanOrEqual(60000);
+    }, 120000);
+
+    it('flood: 20 untagged METADATA SETs sent while a batch is open are held back as with none open', async () => {
+      /** Send 20 untagged SETs at once; count those answered within 2 s. */
+      async function answeredAtOnce(c: RawSocketClient): Promise<number> {
+        const mark = c.allParsedLines.length;
+        for (let i = 0; i < 20; i++) c.send(`METADATA * SET mb.u${i % 5} :u${i}`);
+        await sleep(2000);
+        return c.allParsedLines.slice(mark)
+          .filter(m => m.command === '761' || (m.command === 'FAIL' && m.params[0] === 'METADATA')).length;
+      }
+      const open = await accountClient(await freshAccount(), 'mbfu', { port: LAG_PORT });
+      open.c.send(`BATCH +${newRef()} ${CAP} *`);
+      const during = await answeredAtOnce(open.c);
+      const none = await accountClient(await freshAccount(), 'mbfv', { port: LAG_PORT });
+      const without = await answeredAtOnce(none.c);
+      expect(during, 'answered at once while a batch is open').toBeLessThan(20);
+      expect(during, `while open (${during}) vs with none open (${without})`).toBeLessThanOrEqual(without + 1);
+    }, 90000);
+
+    it('a labeled batch with a refused key: the FAIL METADATA carries the batch tag and no label; one answering batch', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfk');
+      const mark = c.allParsedLines.length;
+      const a = await runBatch(c, '*', ['SET mb.k1 :1', 'SET $bad :x'], { label: 'lbk' });
+      expect(a.open.tags.label).toBe('lbk');
+      expect(a.inner.map(shape)).toEqual(['761 mb.k1', 'FAIL METADATA KEY_INVALID']);
+      const fail = a.inner[1];
+      expect(fail.tags.batch).toBe(a.id);
+      expect(fail.tags.label).toBeUndefined();
+      await sync(c);
+      const opens = c.allParsedLines.slice(mark).filter(m => m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+'));
+      expect(opens.length, 'answering batches').toBe(1);
+    }, 60000);
+
+    it('an open while the capability is withdrawn (held from before, no cap-notify) is answered FAIL BATCH UNKNOWN_TYPE', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfx', { capVersion: 301 });
+      await setting('METADATA_BATCH_MAX_LINES', '0');
+      try {
+        const ref = newRef();
+        c.send(`BATCH +${ref} ${CAP} *`);
+        const f = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f.params.slice(0, 3)).toEqual(['BATCH', 'UNKNOWN_TYPE', CAP]);
+        c.send(`@batch=${ref} METADATA * SET mb.x :x`);   // ignored: the refused batch is dead
+        await closeAnswersNothing(c, ref);
+        expect(await mdGet(c, 'mb.x')).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 60000);
+  });
 });
