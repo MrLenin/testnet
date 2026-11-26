@@ -69,21 +69,30 @@ A client that keeps hundreds of keys (a web client's settings: about 500 per acc
 
 #### Send queue for an account at the key cap
 
-The server writes these answers in one burst; what the client has not taken yet sits in its send queue, and a client whose send queue passes its class's `sendq` is dropped (`Max sendQ exceeded`). A class must cover:
+The server writes each of these answers in one pass. What the client's connection does not take at once (a client socket's own buffer is small, `SO_SNDBUF` 2048) waits in the client's send queue — once a write would block, the rest of that pass does — and a client whose send queue passes its class's `sendq` is dropped (`Max sendQ exceeded`). The size that is safe for every client is the whole burst:
 
-- **sign-on**: the account's keys × (about 80 bytes + the value length) — the own-metadata batch sent before the end of the MOTD (and the same again for `METADATA * LIST`). 500 keys of 280 bytes ≈ 180 000 bytes.
-- **a full batch's answer**: `METADATA_BATCH_MAX_BYTES` + about 80 bytes a line — about 41 000 bytes at the defaults.
+- **sign-on**: the own-metadata batch before the end of the MOTD (and the same again for `METADATA * LIST`). A line is about 30 bytes + server name + nick + key + value — about 70 + key + value with a 28-character server name and a 10-character nick — so 500 keys of 8 + 280 bytes ≈ 179 000 bytes. Add the rest of the sign-on: about 4 000 bytes on the test bed, more with a long MOTD or more ISUPPORT lines.
+- **a batch's answer**: a `SET` is answered by a `761` of about 26 bytes + server name + 2 × nick + key + value, about 60 bytes more than the `SET` counted toward `max-bytes` (28-character server name, 10-character nicks; about 100 with 30-character nicks). A full `SET` batch's answer ≈ `METADATA_BATCH_MAX_BYTES` + 60 × `METADATA_BATCH_MAX_LINES`: about 39 000 bytes at the defaults, 43 000 with 30-character nicks. A `SUB`/`UNSUB` line names up to 13 keys and is answered one `770`/`771` per key (about 60 bytes + the key each), and each invalid key gets its own `FAIL METADATA KEY_INVALID`, so a `SUB` batch's answer grows with the keys it names, not its bytes: 100 lines of 13 eight-byte keys count 13 100 bytes and are answered with 1 300 lines, about 87 000 bytes.
 
-Measured on the test bed (class `sendq` 160000; the server's client sockets have a 2048-byte `SO_SNDBUF`, so what the client's connection has not taken waits in the send queue), an account holding 500 keys of 280 bytes (`tests/src/ircv3/metadata-large-answers.test.ts`):
+**Measured on one host** — the test bed, client and server on the same machine; class `Users`, `sendq` 160 000; an account with 500 keys of 280 bytes (`tests/src/ircv3/metadata-large-answers.test.ts`, bed commit `0aa0db53`):
 
-| What | Bytes on the wire | Normal-pace reader on the same host | Reader that reads nothing (4096-byte receive buffer) |
-|---|---|---|---|
-| Sign-on, 001..376 | 181 602 (own-metadata batch 177 701, 500 `METADATA` lines) | all 500 keys, stays connected | dropped during the burst, `Max sendQ exceeded` (it left the network at the server's next sweep of dead clients, 7 to 21 s later in three runs); got 3562 bytes (4 of the keys), never the 376 |
-| `METADATA * LIST` | 180 196 (500 × `761`) | all 500, stays connected | — |
-| A full batch's answer (100 `SET`s of 280 bytes) | 36 121 (100 × `761` in one batch) | whole, stays connected | — |
+| What | Bytes on the wire |
+|---|---|
+| Sign-on, 001..376 | 181 606 (own-metadata batch 177 701, 500 `METADATA` lines) |
+| `METADATA * LIST` | 180 196 (500 × `761`) |
+| A full batch's answer (100 `SET`s of 280 bytes) | 36 121 (100 × `761` in one batch) |
 
-The same-host reader survives bursts larger than its `sendq` only because its connection drains as fast as the server writes. A client on a real network takes no more of a burst while the server writes it than its TCP window allows in that moment, so do not count on that: give the class of clients that keep many keys a `sendq` of at least keys × (80 + value bytes) + about 4000 (185 000 or more for 500 keys of 280 bytes), and at least `METADATA_BATCH_MAX_BYTES` + 80 × `METADATA_BATCH_MAX_LINES` (about 41 000 at the defaults; `DEFAULTMAXSENDQLENGTH`, 40 000, does not cover it). The bed's classes all set 160 000; a 40 000-byte class was not measured.
+| Client at sign-on | Receive buffer (asked → effective) | Received | 376? | Outcome |
+|---|---|---|---|---|
+| Node, reads at once | default (autotuned) | all 181 606 | yes | stays connected; also gets LIST and a full batch's answer whole |
+| Python, reads at once | 8192 → 16384 | 180 887 (all) | yes | stays connected |
+| Python, reads at once | 32768 → 65536 | 180 887 (all) | yes | stays connected |
+| Python, reads at once | 65536 → 131072 | 180 887 (all) | yes | stays connected |
+| Python, pauses 500 ms once 001 arrived | 4096 → 8192 | 5 751 | no | dropped, `Max sendQ exceeded` |
+| Python, pauses 500 ms once 001 arrived | 65536 → 131072 | 7 507 | no | dropped, `Max sendQ exceeded` |
+| Python, reads nothing for 20 s | 4096 → 8192 | 3 562 – 5 371 | no | dropped, `Max sendQ exceeded` (leaves the network at the server's next sweep of dead clients, 7–21 s later) |
 
+The clients that read at once kept up on one host because their acknowledgements come back while the burst is being written, so the server's small socket buffer keeps emptying; the receive buffer's size made no difference. A pause during the burst — what a client whose acknowledgements take that long sees — got the client dropped whatever its receive buffer: a large one did not take the burst. **Not measured:** a class with a smaller `sendq` (none on the bed has less than 160 000; `DEFAULTMAXSENDQLENGTH` is 40 000) and a client across a real network. The paused client stands in for the latter: across a link with any appreciable round trip, nearly all of a burst waits in the send queue, so give the class of clients that keep many keys a `sendq` that holds their whole sign-on (185 000 or more for 500 keys of 280 bytes) and a full batch's answer.
 
 ## Client Commands
 
