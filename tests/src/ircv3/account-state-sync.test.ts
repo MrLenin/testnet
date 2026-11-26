@@ -45,6 +45,7 @@ import { bouncerDisableHold } from '../helpers/bouncer.js';
 import { leafAddress } from '../helpers/webhook-post.js';
 import { acrossLeafSplit } from '../helpers/bed-control.js';
 import { linkFakeServer } from '../helpers/fake-server.js';
+import { pullAccountRows, storedValue } from '../helpers/md-pull.js';
 import { SLOT, LEAF_NAME, ensureLinked } from '../helpers/s2s-wire.js';
 import { execFileSync } from 'node:child_process';
 
@@ -211,22 +212,7 @@ async function waitForPurgeWindow(): Promise<void> {
 async function hubStoredValue(account: string, key: string): Promise<string | null> {
   const fake = await linkFakeServer({ flags: 'v' });
   try {
-    const seq = Math.floor(Math.random() * 1e6);
-    const from = fake.mark();
-    fake.send(`${fake.numeric} MD ? ${seq} R ${account}`);
-    await fake.waitFor((l) => new RegExp(` MD \\. ${seq}(\\s|$)`).test(l), 10000, from);
-    const esc = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const row = new RegExp(`MD =${esc(account)} \\S+ ${esc(key)} (\\S+)(?: :(.*))?$`, 'i');
-    let acc = '';
-    let value: string | null = null;
-    for (const line of fake.lines.slice(from)) {
-      const m = line.match(row);
-      if (!m) continue;
-      if (m[1] === 'D') { acc = ''; value = null; continue; }
-      acc += m[2] ?? '';
-      if (!m[1].endsWith('+')) { value = acc; acc = ''; }
-    }
-    return value;
+    return storedValue(await pullAccountRows(fake, account), account, key);
   } finally {
     await fake.squit();
   }
