@@ -38,6 +38,9 @@ Metadata provides key-value storage for users and channels, enabling features li
 | `FEAT_METADATA_MAX_KEYS_UNAUTH` | -1 | Keys a user who is not logged in may have; -1 follows `METADATA_MAX_KEYS` |
 | `FEAT_METADATA_MAX_SUBS` | 50 | Subscriptions of a logged-in client |
 | `FEAT_METADATA_MAX_SUBS_UNAUTH` | -1 | Subscriptions of a connection not logged in; -1 follows `METADATA_MAX_SUBS` |
+| `FEAT_CAP_evilnet_metadata_batch` | TRUE | Enable the `evilnet.github.io/metadata-batch` capability (see Metadata batches) |
+| `FEAT_METADATA_BATCH_MAX_LINES` | 100 | Lines one metadata batch may hold (`max-lines`); 0 withdraws the capability |
+| `FEAT_METADATA_BATCH_MAX_BYTES` | 32768 | Bytes one metadata batch may hold (`max-bytes`); 0 fails every batch that holds a line |
 
 ### Key and subscription limits
 
@@ -48,6 +51,38 @@ Some keys count against no cap. For a user they are the IRCv3 registry keys (ava
 `METADATA_MAX_SUBS` should be at least the account cap plus the keys a client follows for others. The `draft/metadata-2` capability value advertises the logged-in figures. The settings are per server; fork servers of one network should carry the same values. Nothing is trimmed when a cap is lowered or a user moves to a lower one by logging out: the keys and subscriptions already held stay, the caps gate only new SETs and SUBs, and a row from another server that would take its target past the receiving server's ceiling is refused there and logged.
 
 Do not raise `METADATA_MAX_KEYS` to hundreds of keys until every fork server runs the server-to-server metadata catch-up that pages and fingerprints an account's rows: the catch-up of earlier builds carries only the newest 128 rows of an account.
+
+
+### Metadata batches (`evilnet.github.io/metadata-batch`)
+
+A client that keeps hundreds of keys (a web client's settings: about 500 per account) writes and subscribes to them in batches: `BATCH +<ref> evilnet.github.io/metadata-batch <target>` (`*`, its own nick or a channel), `METADATA <target> SET|SUB|UNSUB …` lines tagged `@batch=<ref>`, then `BATCH -<ref>`. The server holds the lines, applies them at the close in the order sent (each exactly as if sent alone, none refused by `METADATA_RATE_LIMIT`) and answers inside one batch of the same type. The client-facing specification is [`docs/specs/metadata-batch.md`](../specs/metadata-batch.md).
+
+| Setting | Default | |
+|---|---|---|
+| `CAP_evilnet_metadata_batch` | TRUE | Announces the capability, value `max-lines=<n>,max-bytes=<n>`. Usable only with `batch` and `draft/metadata-2` (`CAP_draft_metadata_2`, FALSE by default) |
+| `METADATA_BATCH_MAX_LINES` | 100 | Lines one batch may hold (`max-lines`). 0 withdraws the capability (CAP DEL; an opening is answered `FAIL BATCH UNKNOWN_TYPE`) |
+| `METADATA_BATCH_MAX_BYTES` | 32768 | Bytes one batch may hold (`max-bytes`): per line 8 for `METADATA` plus 1 + the length of each parameter (the trailing `:`, tags and CR LF not counted). 0 fails every batch that holds a line |
+
+**Cost.** The batch's lines and its `BATCH -` are not fake-lagged one by one; its `BATCH +` is charged as any command. An applied batch adds a flat **2 seconds** of fake lag, counts once against `METADATA_RATE_LIMIT`, and starts the metadata batch's own cooldown of **2 + bytes/1024 seconds** (integer division; 34 s for a full 32768-byte batch): an opening during it is refused with `FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>`. The cooldown holds back metadata batches only — not other commands, not multiline batches (whose own cooldown does not hold back a metadata batch). A batch that **fails as a whole or is abandoned** adds neither the charge nor a cooldown, so a corrected batch can be sent at once; what bounds those is `BATCH_RATE_LIMIT` (default 10), the client batches of either type a connection may open per minute, each opening counted whatever becomes of it — at most `BATCH_RATE_LIMIT` × `METADATA_BATCH_MAX_BYTES` read and thrown away a minute.
+
+**Errors** (`FAIL BATCH <code>`; the batch is discarded whole, nothing applied, no answering batch, nothing sent for its `BATCH -`; later `METADATA`, `PRIVMSG` and `NOTICE` lines tagged with its reference are ignored, other commands run as ordinary ones): `METADATA_BATCH_MAX_LINES <limit>`, `METADATA_BATCH_MAX_BYTES <limit>`, `METADATA_BATCH_INVALID_TARGET <batch-target> <target>` (a `SET` for another target; `SUB`/`UNSUB` in a channel batch), `METADATA_BATCH_COOLDOWN <seconds>`, `METADATA_BATCH_INVALID` (a target that is not `*`, the own nick or a valid channel name; a tagged line that is not `METADATA SET|SUB|UNSUB`, which is then not run; a line too long to read while the batch is open), and as for multiline `RATE_LIMIT_EXCEEDED <ref>`, `TIMEOUT <ref>` (open past `CLIENT_BATCH_TIMEOUT`, 30 s; noticed at the next periodic client check, up to `PINGFREQUENCY` later) and `UNKNOWN_TYPE` (capability withdrawn). One client batch per connection: opening another (metadata or multiline) discards the open one, as does dropping the capability, `batch` or the metadata capability.
+
+#### Send queue for an account at the key cap
+
+The server writes these answers in one burst; what the client has not taken yet sits in its send queue, and a client whose send queue passes its class's `sendq` is dropped (`Max sendQ exceeded`). A class must cover:
+
+- **sign-on**: the account's keys × (about 80 bytes + the value length) — the own-metadata batch sent before the end of the MOTD (and the same again for `METADATA * LIST`). 500 keys of 280 bytes ≈ 180 000 bytes.
+- **a full batch's answer**: `METADATA_BATCH_MAX_BYTES` + about 80 bytes a line — about 41 000 bytes at the defaults.
+
+Measured on the test bed (class `sendq` 160000; the server's client sockets have a 2048-byte `SO_SNDBUF`, so what the client's connection has not taken waits in the send queue), an account holding 500 keys of 280 bytes (`tests/src/ircv3/metadata-large-answers.test.ts`):
+
+| What | Bytes on the wire | Normal-pace reader on the same host | Reader that reads nothing (4096-byte receive buffer) |
+|---|---|---|---|
+| Sign-on, 001..376 | 181 602 (own-metadata batch 177 701, 500 `METADATA` lines) | all 500 keys, stays connected | dropped during the burst, `Max sendQ exceeded` (it left the network at the server's next sweep of dead clients, 7 to 21 s later in three runs); got 3562 bytes (4 of the keys), never the 376 |
+| `METADATA * LIST` | 180 196 (500 × `761`) | all 500, stays connected | — |
+| A full batch's answer (100 `SET`s of 280 bytes) | 36 121 (100 × `761` in one batch) | whole, stays connected | — |
+
+The same-host reader survives bursts larger than its `sendq` only because its connection drains as fast as the server writes. A client on a real network takes no more of a burst while the server writes it than its TCP window allows in that moment, so do not count on that: give the class of clients that keep many keys a `sendq` of at least keys × (80 + value bytes) + about 4000 (185 000 or more for 500 keys of 280 bytes), and at least `METADATA_BATCH_MAX_BYTES` + 80 × `METADATA_BATCH_MAX_LINES` (about 41 000 at the defaults; `DEFAULTMAXSENDQLENGTH`, 40 000, does not cover it). The bed's classes all set 160 000; a 40 000-byte class was not measured.
 
 
 ## Client Commands

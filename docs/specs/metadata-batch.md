@@ -1,0 +1,581 @@
+---
+title: Metadata Batches
+layout: spec
+work-in-progress: true
+copyrights:
+  -
+    name: "AfterNET Development"
+    period: "2026"
+extends:
+  - metadata
+---
+
+## Notes for implementing this vendored specification
+
+This is a vendored specification. It is not an IRCv3 Working Group document and
+has not been submitted to it.
+
+Every name this specification defines carries the `evilnet.github.io/` vendor
+prefix: the `evilnet.github.io/metadata-batch` capability and the
+`evilnet.github.io/metadata-batch` batch type. Software implementing it MUST
+NOT use an unprefixed or `draft/`-prefixed form of either name.
+
+This specification extends the work-in-progress [metadata][] specification. It
+is written to hold for both `draft/metadata-2` and the `draft/metadata-3`
+revision proposed in [ircv3-specifications#613][metadata-3]: wherever the two
+differ (reply codes, how notifications and rate limits are sent, whether
+subscribing triggers a synchronization), this document defers to whichever
+metadata capability the client and server negotiated, and says so. "The
+metadata capability" below means that negotiated capability.
+
+This is a work-in-progress specification and may change in incompatible ways.
+
+
+## Introduction
+
+This specification adds a batch type that clients use to send many `METADATA`
+changes, or many subscription requests, as one unit.
+
+## Motivation
+
+The [metadata][] specification changes one key per command. That suits a
+client that sets an avatar or a status. It does not suit a client that keeps
+several hundred keys, such as one that stores its user's preferences on the
+server so that they follow the user to every device and survive a reinstall.
+Such a client has to write its whole set once, subscribe to all of it on every
+connection, and do both without being held back by flood protection that was
+tuned for one command at a time.
+
+One key per preference is deliberate. Keys are independent, so two devices
+that change different preferences at the same moment both succeed. A single
+large value holding every preference would be replaced whole by whichever
+device wrote last.
+
+A metadata batch keeps one key per command and lets the server treat the group
+as one request.
+
+## Architecture
+
+### Dependencies
+
+This specification depends on the [`batch`][] capability and on a metadata
+capability of the [metadata][] specification (`draft/metadata-2` or
+`draft/metadata-3`). Both MUST be negotiated to use metadata batches. The order of capability negotiation is not
+significant and MUST NOT be enforced.
+
+This specification also uses the [client batch][], [message tags][] and
+[standard replies][] frameworks.
+
+### Capabilities
+
+This specification adds the `evilnet.github.io/metadata-batch` capability.
+
+Clients requesting this capability indicate that they are capable of sending
+the batch type described below and of handling the batch the server sends in
+answer.
+
+The capability MUST be advertised by servers with a REQUIRED value: a comma
+(`,`) (0x2C) separated list of tokens. Each token consists of a key with an
+optional value attached. If there is a value attached, the value is separated
+from the key by an equals sign (`=`) (0x3D). That is,
+`<key>[=<value>][,<key2>[=<value2>][,<keyN>[=<valueN>]]]`. Keys specified in
+this document MUST only occur at most once.
+
+Clients MUST ignore every token with a key that they don't understand.
+
+The following capability keys are defined:
+
+* `max-lines` - the maximum number of `METADATA` commands allowed in one
+  metadata batch. *REQUIRED*
+* `max-bytes` - the maximum total byte length of the commands in one metadata
+  batch, as defined below. *REQUIRED*
+
+Each command in the batch contributes to `max-bytes` the length in bytes of
+its command name, plus, for each of its parameters, one byte for the space
+before it and the length of the parameter itself. The colon (`:`) (0x3A) that
+introduces a trailing parameter is not counted, and neither are the command's
+tags, its source if any, additional spaces, or the trailing CR LF. For
+example, `METADATA * SET example.org/theme :dark` contributes 37 bytes.
+
+Servers MAY change these values at any time and announce the change with
+`CAP NEW`, as for any capability value. Servers MAY also stop offering the
+capability, and announce that with `CAP DEL`. A client that opens a metadata
+batch while the capability is not offered (for example a client that did not
+negotiate [`cap-notify`][cap-notify] and so was not told) is answered as for
+any batch type the server does not support, with `FAIL BATCH UNKNOWN_TYPE`.
+
+### Batch types
+
+This specification adds the `evilnet.github.io/metadata-batch` batch type. It
+is sent by clients to carry `METADATA` commands and by servers to carry the
+answers.
+
+In addition to the base batch parameters (reference tag and type), a metadata
+batch has one additional parameter, the target.
+
+#### Sent by clients
+
+The target is a target the [metadata][] specification accepts in a `METADATA`
+command that changes keys: `*`, the client's own nickname, or a channel name.
+`*` and the client's own nickname name the same target. A server refuses a
+batch with any other target as it is opened (see Errors).
+
+A metadata batch MUST contain only `METADATA` commands, and each of them MUST
+be one of the following:
+
+* `METADATA <target> SET <key> ...`, in any form the server accepts outside a
+  batch
+* `METADATA <target> SUB <key1> [<key2> ...]`
+* `METADATA <target> UNSUB <key1> [<key2> ...]`
+
+In each, `<target>` MUST name the batch's target. `SUB` and `UNSUB` commands
+MUST only be sent in a batch whose target is the client itself. The three kinds MAY be mixed in one batch. A batch MAY be empty.
+
+Clients MUST NOT open a metadata batch before connection registration has
+completed.
+
+Once a metadata batch has ended, or the server has failed it (see Errors),
+clients MUST NOT send any further command tagged with its reference.
+
+When receiving a metadata batch, servers MUST collect its commands and wait
+until the full batch has been received before processing any of them. Once the
+batch has ended, the server processes the commands in the order they were
+sent.
+
+Each command is processed as the same command would be if it had been sent
+alone, outside a batch, at that moment. It is subject to the same checks and
+has the same effect, including the notifications the metadata capability sends
+to other clients. The one exception is synchronization after `SUB`, described
+below.
+A command that fails does not prevent the commands after it from being
+processed, and does not undo the commands before it.
+
+A metadata batch is not a transaction. Other clients, and other servers on the
+network, can observe the batch partly applied.
+
+The server MUST treat the batch as one request for the purpose of rate
+limiting: it MUST NOT answer an individual command of an accepted batch with
+the metadata capability's rate-limit reply (`FAIL METADATA RATE_LIMITED` in
+`draft/metadata-2`, `775 ERR_METADATARATELIMIT` in `draft/metadata-3`). A server
+that will not take the batch now refuses it as a whole; see Errors.
+
+#### Sent by servers
+
+After processing a metadata batch, the server MUST answer with one batch of
+type `evilnet.github.io/metadata-batch` whose parameter is the target the
+client gave.
+
+The answering batch contains, for each command of the client's batch and in
+the same order, the replies that command would have received if it had been
+sent alone. Replies to different commands MUST NOT be interleaved. A `SUB` or
+`UNSUB` command naming several keys is answered as it would be alone, which
+under `draft/metadata-2` can be one `770` or `771` reply per key.
+
+Servers MAY send the following inside this batch type, and nothing else:
+
+* `761 RPL_KEYVALUE`
+* `766 RPL_KEYNOTSET`
+* `770 RPL_METADATASUBOK`
+* `771 RPL_METADATAUNSUBOK`
+* `774 RPL_METADATASYNCLATER` / `774 ERR_METADATASYNCLATER`
+* `FAIL METADATA`, `WARN METADATA` and `NOTE METADATA` standard replies
+* a nested `metadata` batch, as described under synchronization below
+
+A standard reply inside the answering batch is the reply to one `METADATA`
+command of the client's batch and keeps the class (`FAIL`, `WARN` or `NOTE`)
+the metadata capability gives it for that command. It does not mean the batch
+failed.
+
+The answer to an empty batch is an empty batch.
+
+#### Synchronization after subscribing
+
+Where the metadata capability requires the server to synchronize after a
+`SUB` command (in `draft/metadata-3`, a `metadata` batch with `*ALL` as its
+parameter holding the current values of the newly subscribed keys, or a `774`
+reply with `*ALL` as its target), the server MUST NOT do so once per `SUB`
+command of a metadata batch. It MUST do so at most once for the whole batch,
+covering every key the batch newly subscribed, after the reply to the batch's
+last command and inside the answering batch: either one nested `metadata`
+batch or one `774` reply.
+
+Where the metadata capability makes that synchronization optional, it remains
+optional here.
+
+Servers MUST NOT use this batch type for any other purpose.
+
+### Errors
+
+Servers MUST use `FAIL` messages from the [standard replies][] framework to
+notify clients of errors with a metadata batch as a whole. The command is
+`BATCH` and the following codes are defined:
+
+* `METADATA_BATCH_MAX_LINES <limit>`: `max-lines` limit exceeded
+* `METADATA_BATCH_MAX_BYTES <limit>`: `max-bytes` limit exceeded
+* `METADATA_BATCH_INVALID_TARGET <batch-target> <provided-target>`: a `SET`
+  whose target does not name the batch's target, or a `SUB` or `UNSUB` in a
+  batch whose target is not the client itself
+* `METADATA_BATCH_COOLDOWN <seconds>`: the client opened a metadata batch
+  sooner after the last metadata batch the server processed for it than the
+  server allows. `<seconds>` is a positive integer, the minimum time the
+  client should wait before opening another
+* `METADATA_BATCH_INVALID`: any other error, including an opening `BATCH`
+  whose target is not `*`, the client's own nickname or a valid channel name,
+  a command in the batch that is not one of those listed above, and a line
+  received while the batch is open that was too long for the server to read
+  whole
+
+A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
+uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (the
+capability is not offered), `RATE_LIMIT_EXCEEDED <reference>` (the client has
+opened more batches in a period than the server allows) and
+`TIMEOUT <reference>` (the batch was not ended in time). A server that looks
+for abandoned batches periodically can send `TIMEOUT` some time after the
+batch's time ran out.
+
+When a server sends any of these, or any other `FAIL BATCH` reply for the
+batch, it MUST discard the whole batch. None of its commands is processed, no
+answering batch is sent, and the server sends nothing in reply to the
+`BATCH -` command that ends it (an `ACK` if that command carried a label, as
+for any labeled command that has no other response). The server MUST ignore every `METADATA` command tagged
+with that batch's reference, whether it arrived before the failure or after
+it. The same holds after a batch has ended and been processed: a `METADATA`
+command tagged with its reference is ignored.
+
+A server is not required to drop other commands tagged with the reference of
+a batch that failed or ended. It MAY process them as the ordinary commands
+they are, without the tag's meaning; clients MUST NOT send them (see Sent by
+clients).
+
+These replies concern the batch as a whole, which is what `FAIL` means in the
+[standard replies][] framework: the `BATCH` could not be carried out at all. A
+command that is well formed but is refused for its own reasons (an invalid
+key, a key limit reached, missing permission, too many subscriptions) is
+reported inside the answering batch and does not fail the batch.
+
+## Interaction with other specifications
+
+### Message tags ([spec][message tags])
+
+Clients MUST NOT send tags other than `batch` on the commands within a
+metadata batch.
+
+### Labeled response ([spec][labeled response])
+
+A client that wants a labeled response sends the `label` tag on the opening
+`BATCH` command of its metadata batch. The server MUST include that label on
+the opening `BATCH` command of its answering batch, or on the `FAIL BATCH`
+reply if the batch fails. The server MUST NOT include the label on the replies
+inside the answering batch. A label sent on the closing `BATCH -` command is
+not the batch's label: the server does not include it on the answering batch
+or on any reply inside it.
+
+### Metadata ([spec][metadata])
+
+Nothing in this specification changes the limits the metadata capability
+advertises (`max-keys`, `max-subs`, `max-value-bytes`, `max-key-bytes`), the
+rules for valid keys and values, or who may set a key on a target. A metadata batch is
+another way to send commands that specification already defines.
+
+Clients that have not negotiated `evilnet.github.io/metadata-batch` are
+unaffected. They receive the same notifications for a change made in a batch
+as for a change made by a single command.
+
+## Client implementation considerations
+
+This section is non-normative.
+
+A batch is bounded by `max-lines` and `max-bytes`. A client with more to send
+than one batch allows sends several batches, one after another, and waits for
+each answer before opening the next. A server that answers
+`METADATA_BATCH_COOLDOWN` is telling the client how long to wait; the commands
+of the refused batch were not processed and need to be sent again, in a new
+batch.
+
+A `SUB` command names several keys, so a client can subscribe to several
+hundred keys in a few dozen lines. The [metadata][] specification advises no
+more than 12 keys per `SUB` or `UNSUB` command unless the server is known to
+accept more. A client that keeps its preferences in metadata can subscribe to
+all of them in one batch right after registration.
+
+Servers send a client its own metadata during connection registration, as the
+[metadata][] specification requires, so a client does not need to list its own
+keys after connecting. For the same reason, a client whose batch subscribed
+only to its own private keys already holds their values, and has nothing to
+fetch when the server answers the batch's subscriptions with a `774` reply for
+`*ALL`. A client that keeps hundreds of keys receives all of them at once
+during registration; it should read its connection promptly while it
+registers.
+
+Because a batch is not a transaction, a client must read the answering batch
+to learn which keys were stored. A client should write only the keys that
+changed, not its whole set, both to stay within the limits and so that another
+device's concurrent change to a different key is left alone.
+
+When the capability is not available, the same commands sent one at a time
+have the same effect, more slowly.
+
+## Server implementation considerations
+
+This section is non-normative.
+
+The purpose of the batch is to let a well-behaved client send a group of
+changes without waiting out per-command flood protection. A workable model is
+the one servers use for [multiline][] batches: the commands inside the batch
+are not charged individually, the batch as a whole is charged about as much as
+one ordinary command, and a separate cooldown, sized by the bytes of the batch,
+limits only how soon the next metadata batch may be opened. Other commands are
+not delayed by that cooldown.
+
+A batch that fails as a whole, or is abandoned, has done none of the work the
+cooldown is there to price: nothing was stored, nothing was relayed to other
+servers, and no client was notified. It need not start a cooldown or add the
+per-batch charge, so that a client that made a mistake can correct the batch
+and send it again at once. That does not make it free, and a server should
+make sure a failing batch cannot be used to send input at no cost:
+
+* The opening `BATCH` command is an ordinary command and is charged as one,
+  whatever becomes of the batch.
+* The number of batches a client may open in a period should be limited
+  whether or not they succeed. That bounds what a client can make the server
+  read and throw away to that number times `max-bytes`.
+* Commands that arrive tagged with the reference of a batch that has failed
+  or ended are ordinary commands as far as flood protection goes, and are
+  charged as usual; the `METADATA` ones among them are ignored (see Errors).
+* Only commands that belong to the open batch escape the per-command charge.
+  Anything else a client sends while a batch is open is charged as usual.
+
+A server that keeps one record of failed references for all its client batch
+types may ignore other commands tagged with a failed reference too, such as
+`PRIVMSG` and `NOTICE`; this specification requires it only of `METADATA`.
+
+Consider the size of what a full batch causes the server to send. The
+answering batch holds at least one reply per command, each repeating the key
+and the value. Every other connection that is subscribed to the changed keys
+and allowed to see them receives a `METADATA` message per key. Configure
+`max-lines`, `max-bytes` and the send queue length together, so that a client
+reading at a normal pace is not disconnected by the answer to a batch it was
+allowed to send. The same holds for what the batch makes possible: an account
+whose client keeps hundreds of keys is sent all of them during registration,
+and in answer to a request to list them, in one burst each.
+
+Keep in mind that a client may send an entire batch at once.
+
+The [metadata][] specification's own advice applies to the answering batch as
+it does to a `metadata` batch: a server with a traditional send queue should
+make sure it does not disconnect a client over a large batch, for example by
+producing the batch at the pace the client reads it.
+
+A batch left open holds its commands in memory until it ends. Servers should
+discard a batch that is not ended within a reasonable time. A server may allow
+one open client batch per connection, of whatever type: when the client opens
+another, the open metadata batch is discarded: nothing of it is processed and
+no answering batch is sent. A batch is discarded the same way when the client stops
+using this capability, the metadata capability or `batch` while it is open. A
+discarded batch did not fail, so the rule in Errors does not apply to it: a
+command tagged with its reference that arrives later may be processed as an
+ordinary command.
+
+## Security considerations
+
+A metadata batch does not relax any check. Each command passes the same
+validation, permission and limit checks as it would alone, so a batch gives a
+client no access it did not already have. In particular the limits on keys and
+subscriptions for a connection that is not logged in to an account apply
+unchanged.
+
+The batch does relax flood protection, on purpose and within stated bounds.
+The bounds are `max-lines`, `max-bytes`, the cooldown between batches that
+were carried out, and a limit on how many batches may be opened in a period,
+which is what bounds batches that fail.
+Without a cooldown, a client could use consecutive batches to write far faster
+than the server intends to allow, and each write may be relayed to other
+servers and to subscribed clients.
+
+A full batch produces a large answer in one burst. An attacker who can make a
+victim's own client send large batches cannot gain from this, but a server
+whose send queue is small compared with a full batch's answer can disconnect
+its own well-behaved clients. See the server implementation considerations.
+
+## Alternatives
+
+**A large value sent over several lines**, in the manner of [multiline][],
+would let a client store all its preferences as one document. Values would
+then be replaced whole, so two devices changing different preferences would
+overwrite each other, and every server-side limit on value size would have to
+be raised. This specification keeps values small and independent.
+
+**A file upload**, where the network offers one, stores a document of any size
+but offers neither per-key merging nor notification of other connected
+devices.
+
+**Raising per-command rate limits** for `METADATA` would help writes but would
+apply to every client at all times, and would not group the answers.
+
+## Examples
+
+This section is non-normative. Replies are shown as a `draft/metadata-2`
+server sends them, except where an example says otherwise. The server in
+these examples answers a `SUB` or `UNSUB` command with one reply per key.
+
+Capability advertisement
+
+    Server: CAP * LS :batch draft/metadata-2=before-connect,max-subs=550,max-keys=507,max-value-bytes=300 evilnet.github.io/metadata-batch=max-lines=100,max-bytes=32768
+
+---
+
+Writing several keys, one of them refused
+
+    Client: BATCH +s1 evilnet.github.io/metadata-batch *
+    Client: @batch=s1 METADATA * SET example.org/theme :dark
+    Client: @batch=s1 METADATA * SET example.org/font-size :14
+    Client: @batch=s1 METADATA * SET $bad :x
+    Client: @batch=s1 METADATA * SET example.org/old-setting
+    Client: BATCH -s1
+
+    Server: :irc.example.com BATCH +Zq3 evilnet.github.io/metadata-batch *
+    Server: @batch=Zq3 :irc.example.com 761 nick nick example.org/theme * :dark
+    Server: @batch=Zq3 :irc.example.com 761 nick nick example.org/font-size * :14
+    Server: @batch=Zq3 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
+    Server: @batch=Zq3 :irc.example.com 766 nick nick example.org/old-setting :key not set
+    Server: :irc.example.com BATCH -Zq3
+
+The two valid keys were stored and the old key was removed. The invalid key did
+not stop the commands after it.
+
+---
+
+Subscribing after registration
+
+    Client: BATCH +c1 evilnet.github.io/metadata-batch *
+    Client: @batch=c1 METADATA * SUB example.org/theme example.org/font-size example.org/layout
+    Client: @batch=c1 METADATA * SUB example.org/sounds example.org/notify
+    Client: BATCH -c1
+
+    Server: :irc.example.com BATCH +k8P evilnet.github.io/metadata-batch *
+    Server: @batch=k8P :irc.example.com 770 nick example.org/theme
+    Server: @batch=k8P :irc.example.com 770 nick example.org/font-size
+    Server: @batch=k8P :irc.example.com 770 nick example.org/layout
+    Server: @batch=k8P :irc.example.com 770 nick example.org/sounds
+    Server: @batch=k8P :irc.example.com 770 nick example.org/notify
+    Server: :irc.example.com BATCH -k8P
+
+---
+
+Subscribing on a `draft/metadata-3` server, which must synchronize after `SUB`
+
+    Client: BATCH +c2 evilnet.github.io/metadata-batch *
+    Client: @batch=c2 METADATA * SUB example.org/theme example.org/font-size
+    Client: @batch=c2 METADATA * SUB example.org/sounds
+    Client: BATCH -c2
+
+    Server: :irc.example.com BATCH +h2R evilnet.github.io/metadata-batch *
+    Server: @batch=h2R :irc.example.com 770 nick example.org/theme
+    Server: @batch=h2R :irc.example.com 770 nick example.org/font-size
+    Server: @batch=h2R :irc.example.com 770 nick example.org/sounds
+    Server: @batch=h2R :irc.example.com 774 nick *ALL 0 :Try again later
+    Server: :irc.example.com BATCH -h2R
+
+One synchronization reply for the whole batch, after the last `770`. The
+server could instead have sent one nested `metadata` batch with `*ALL` there.
+
+---
+
+A labeled batch
+
+    Client: @label=abc BATCH +s2 evilnet.github.io/metadata-batch *
+    Client: @batch=s2 METADATA * SET example.org/theme :light
+    Client: BATCH -s2
+
+    Server: @label=abc :irc.example.com BATCH +m4T evilnet.github.io/metadata-batch *
+    Server: @batch=m4T :irc.example.com 761 nick nick example.org/theme * :light
+    Server: :irc.example.com BATCH -m4T
+
+---
+
+Setting keys on a channel
+
+    Client: BATCH +s3 evilnet.github.io/metadata-batch #channel
+    Client: @batch=s3 METADATA #channel SET display-name :The Channel
+    Client: @batch=s3 METADATA #channel SET avatar :https://example.org/c.png
+    Client: BATCH -s3
+
+    Server: :irc.example.com BATCH +b7N evilnet.github.io/metadata-batch #channel
+    Server: @batch=b7N :irc.example.com 761 nick #channel display-name * :The Channel
+    Server: @batch=b7N :irc.example.com 761 nick #channel avatar * :https://example.org/c.png
+    Server: :irc.example.com BATCH -b7N
+
+---
+
+A command for another target
+
+    Client: BATCH +s4 evilnet.github.io/metadata-batch #foo
+    Client: @batch=s4 METADATA #bar SET display-name :Bar
+    Client: BATCH -s4
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID_TARGET #foo #bar :Invalid metadata batch target
+
+The server sends nothing in reply to `BATCH -s4`: the batch had already
+failed.
+
+---
+
+A target that cannot hold a batch
+
+    Client: BATCH +s8 evilnet.github.io/metadata-batch othernick
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
+
+---
+
+`max-lines` exceeded
+
+    Server: CAP * LS :evilnet.github.io/metadata-batch=max-lines=100,max-bytes=32768
+
+    Client: BATCH +s5 evilnet.github.io/metadata-batch *
+    Client: @batch=s5 METADATA * SET example.org/k000 :v
+    ... 100 more lines ...
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_MAX_LINES 100 :Metadata batch max-lines exceeded
+
+---
+
+A batch opened too soon after the last
+
+    Client: BATCH +s6 evilnet.github.io/metadata-batch *
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_COOLDOWN 6 :Metadata batch cooldown active; retry after the listed seconds
+
+---
+
+A command that does not belong in the batch
+
+    Client: BATCH +s7 evilnet.github.io/metadata-batch *
+    Client: @batch=s7 METADATA * SET example.org/theme :dark
+    Client: @batch=s7 METADATA * CLEAR
+    Client: BATCH -s7
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
+
+Nothing was stored: the batch failed as a whole.
+
+---
+
+A batch left open
+
+    Client: BATCH +s9 evilnet.github.io/metadata-batch *
+    Client: @batch=s9 METADATA * SET example.org/theme :dark
+
+    Server: :irc.example.com FAIL BATCH TIMEOUT s9 :Batch timed out
+
+Nothing was stored.
+
+[`batch`]: https://ircv3.net/specs/extensions/batch
+[cap-notify]: https://ircv3.net/specs/extensions/capability-negotiation#cap-notify
+[client batch]: https://ircv3.net/specs/extensions/client-batch
+[message tags]: https://ircv3.net/specs/extensions/message-tags
+[standard replies]: https://ircv3.net/specs/extensions/standard-replies
+[labeled response]: https://ircv3.net/specs/extensions/labeled-response
+[metadata]: https://ircv3.net/specs/extensions/metadata
+[metadata-3]: https://github.com/ircv3/ircv3-specifications/pull/613
+[multiline]: https://ircv3.net/specs/extensions/multiline
