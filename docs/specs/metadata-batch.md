@@ -139,6 +139,10 @@ After sending a metadata batch's closing `BATCH -` command, or after
 receiving a `FAIL BATCH` reply for it, clients MUST NOT send any further
 command tagged with its reference.
 
+Clients MUST NOT open another client batch, of this or any other type, on a
+connection while a metadata batch they opened on it has neither been ended
+with `BATCH -` nor failed.
+
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
 batch has ended, the server processes the commands in the order they were
@@ -147,8 +151,8 @@ sent.
 Each command is processed as the same command would be if it had been sent
 alone, outside a batch, at that moment. It is subject to the same checks and
 has the same effect, including the notifications the metadata capability sends
-to other clients. The one exception is synchronization after `SUB`, described
-below.
+to subscribed clients, the client itself among them. The one exception is
+synchronization after `SUB`, described below.
 A command that fails does not prevent the commands after it from being
 processed, and does not undo the commands before it.
 
@@ -182,6 +186,12 @@ Servers MAY send the following inside this batch type, and nothing else:
 * `774 RPL_METADATASYNCLATER` / `774 ERR_METADATASYNCLATER`
 * `FAIL METADATA`, `WARN METADATA` and `NOTE METADATA` standard replies
 * a nested `metadata` batch, as described under synchronization below
+* a line other than a reply or a notification of the metadata capability
+  that the server sends the client as a direct consequence of one of the
+  batch's commands (for example a `MODE` for a key the server keeps in step
+  with a user mode)
+
+Clients process a line of the last kind as they would outside a batch.
 
 A standard reply inside the answering batch is the reply to one `METADATA`
 command of the client's batch and keeps the class (`FAIL`, `WARN` or `NOTE`)
@@ -222,10 +232,10 @@ notify clients of errors with a metadata batch as a whole. The command is
   server allows. `<seconds>` is a positive integer, the minimum time the
   client should wait before opening another
 * `METADATA_BATCH_INVALID`: any other error, including an opening `BATCH`
-  whose target is not `*`, the client's own nickname or a valid channel name,
-  a command in the batch that is not one of those listed above, and a line
-  received while the batch is open that was too long for the server to read
-  whole
+  that has no target or whose target is not `*`, the client's own nickname or
+  a valid channel name, a command in the batch that is not one of those listed
+  above, and a line received while the batch is open that was too long for the
+  server to read whole
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
 uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (the
@@ -243,9 +253,11 @@ command).
 
 The server MUST ignore every `METADATA` command tagged with that batch's
 reference that arrives before the batch's closing `BATCH -` command, whether
-it arrived before the failure or after it. After that, and after a batch has
-ended and been processed, the server SHOULD ignore a `METADATA` command tagged
-with its reference; clients MUST NOT send one (see Sent by clients).
+it arrived before the failure or after it, unless the client has opened
+another client batch in between (which Sent by clients forbids). After the
+closing `BATCH -`, and after a batch has ended and been processed, the server
+SHOULD ignore a `METADATA` command tagged with its reference; clients MUST
+NOT send one (see Sent by clients).
 
 A server is not required to drop other commands tagged with the reference of
 a batch that failed or ended. It MAY process them as the ordinary commands
@@ -296,11 +308,19 @@ as for a change made by a single command.
 This section is non-normative.
 
 A batch is bounded by `max-lines` and `max-bytes`. A client with more to send
-than one batch allows sends several batches, one after another, and waits for
-each answer before opening the next. A server that answers
-`METADATA_BATCH_COOLDOWN` is telling the client how long to wait; the commands
-of the refused batch were not processed and need to be sent again, in a new
-batch.
+than one batch allows sends several batches, one after another. After a batch
+has been processed the server may refuse the next for a time the client
+cannot know in advance (`METADATA_BATCH_COOLDOWN <seconds>`), and it may
+refuse any batch when too many were opened in a period. The commands of a
+refused batch were not processed and need to be sent again in a new batch.
+Commands the client had already sent behind the refused `BATCH +` are
+ordinary commands as far as flood protection goes: on a server that delays
+or disconnects clients that send too fast, a whole batch sent behind a
+refused `BATCH +` can hold the connection back for minutes or end it. A
+client that has had a batch processed on the connection should therefore
+send the next `BATCH +` alone and send the batch's commands only once it
+knows the open was not refused, for example when a `PING` sent after the
+`BATCH +` is answered with no `FAIL BATCH` before it.
 
 A `SUB` command names several keys, so a client can subscribe to several
 hundred keys in a few dozen lines. The [metadata][] specification advises no
@@ -321,6 +341,11 @@ Because a batch is not a transaction, a client must read the answering batch
 to learn which keys were stored. A client should write only the keys that
 changed, not its whole set, both to stay within the limits and so that another
 device's concurrent change to a different key is left alone.
+
+A client that is subscribed to keys it changes in a batch also receives the
+metadata capability's notification for each changed key, as it would for a
+single command. Those lines are not part of the answering batch, carry no
+`batch` tag, and can arrive between its lines.
 
 When the capability is not available, the same commands sent one at a time
 have the same effect, more slowly.
@@ -348,7 +373,11 @@ make sure a failing batch cannot be used to send input at no cost:
   whatever becomes of the batch.
 * The number of batches a client may open in a period should be limited
   whether or not they succeed. That bounds what a client can make the server
-  read and throw away to that number times `max-bytes`.
+  read and throw away to that number of batches, each holding at most
+  `max-bytes` as counted here plus the one command that fails it. The tags
+  of the held commands are not counted in `max-bytes` and come on top. A
+  server that sets no such limit leaves only the charge on each opening
+  `BATCH` command to bound it.
 * Commands that arrive tagged with the reference of a batch that has failed
   or ended are ordinary commands as far as flood protection goes, and are
   charged as usual; the `METADATA` ones among them are ignored as Errors
@@ -360,28 +389,35 @@ A server that keeps one record of failed or ended references for all its
 client batch types may ignore other commands tagged with such a reference too,
 such as `PRIVMSG` and `NOTICE`; this specification asks it only of
 `METADATA`. Such a server may also keep only the most recent such reference
-of a connection, forgetting it when the client opens another batch: a client
-that follows Sent by clients cannot tell.
+of a connection and forget it when the client opens another client batch. A
+client can see the difference in one case: it opens another batch before it
+has read the `FAIL BATCH` for the previous one and goes on sending commands
+tagged with the previous reference, which the server then processes as
+ordinary commands. Sent by clients forbids opening a batch while another is
+open for this reason.
 
 Consider the size of what a full batch causes the server to send. The
 answering batch holds at least one reply per command, each repeating the key
 and the value; a `SUB` or `UNSUB` command naming several keys can be answered
 with one reply per key, so the answer to such a batch grows with the number
-of keys it names rather than with its bytes. Every other connection that is
+of keys it names rather than with its bytes. Every connection that is
 subscribed to the changed keys and allowed to see them receives a `METADATA`
-message per key. Configure `max-lines`, `max-bytes` and the send queue length
-together, so that a client reading at a normal pace is not disconnected by
-the answer to a batch it was allowed to send. The same holds for what the
+message per key, the client's own included when it is subscribed. Configure
+`max-lines`, `max-bytes` and the send queue length together, so that a client
+reading at a normal pace is not disconnected by the answer to a batch it was
+allowed to send. The same holds for what the
 batch makes possible: an account whose client keeps hundreds of keys is sent
 all of them during registration, and in answer to a request to list them, in
 one burst each.
 
 A server that writes such a burst in one pass keeps in its send queue
-whatever the client's connection does not take at once. How promptly the
-client reads matters only as far as its acknowledgements can come back while
-the burst is being written: across a link with any appreciable round-trip
-time, nearly all of the burst waits in the send queue. A send queue that holds
-the whole burst is therefore the size that is safe for every client.
+whatever the connection does not accept during that pass. How much that is
+depends on the size of the socket's send buffer and on how much the client's
+side takes while the server is still writing, which a server cannot count
+on. With a small socket send buffer, expect nearly all of the burst to wait
+in the send queue. A send queue that holds the whole burst is the only size
+that is safe for every client; a server that cannot afford that should
+produce the burst at the pace the client reads it.
 
 Keep in mind that a client may send an entire batch at once.
 
@@ -393,13 +429,18 @@ producing the batch at the pace the client reads it.
 A batch left open holds its commands in memory until it ends. Servers should
 discard a batch that is not ended within a reasonable time. A server may
 limit a connection to one open client batch, of any type. When the client
-opens another, the open metadata batch is then discarded; nothing of it is
-processed and no answering batch is sent. A batch is discarded the same way
-when the client stops using this capability, the metadata capability or
-`batch` while it is open. A
-discarded batch did not fail, so the rule in Errors does not apply to it: a
-command tagged with its reference that arrives later may be processed as an
-ordinary command.
+opens another all the same (Sent by clients forbids it), the open metadata
+batch is then discarded; nothing of it is processed and no answering batch is
+sent. A batch is discarded the same way when the client stops using this
+capability, the metadata capability or `batch` while it is open. A discarded
+batch did not fail, so the rule in Errors does not apply to it: a command
+tagged with its reference that arrives later may be processed as an ordinary
+command. The same holds for its closing `BATCH -`: the server no longer knows
+the reference and sends no answering batch. It answers the command as it
+answers a `BATCH -` that names no open client batch, for which this
+specification defines no reply; a server that implements other client batch
+types may send the error it uses for them. Such a reply does not mean the
+batch failed in the sense of Errors.
 
 ## Security considerations
 
