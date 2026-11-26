@@ -147,7 +147,10 @@ A self target (`*` or the client's own nickname) names the client's
 connection, whatever its nickname becomes. If the client's nickname changes
 while the batch is open, the batch's commands still apply to the client, those
 that name the nickname the batch was opened on included, and never to whoever
-holds that nickname when the batch is processed.
+holds that nickname when the batch is processed. A command naming a nickname
+the client no longer holds, other than the one the batch was opened on, does
+not name the batch's target; in a batch opened on `*`, that includes every
+former nickname of the client.
 
 A metadata batch MUST contain only `METADATA` commands, and each of them MUST
 be one of the following:
@@ -172,13 +175,15 @@ Clients MUST NOT open another client batch, of this or any other type, on a
 connection while a metadata batch they opened on it has neither been ended
 with `BATCH -` nor failed.
 
-While a metadata batch is open a client MAY send commands without its
-`batch` tag; the server processes them as usual and they do not affect the
-batch. This is less strict than the [client batch][] framework, which says
-that once a client has opened a batch it MUST NOT send any messages that are
-not part of the batch until it is closed: a client has to be able to answer a
-`PING` while it sends a batch, and servers can treat commands sent during a
-[multiline][] batch the same way.
+While a metadata batch is open a client MAY send other commands without its
+`batch` tag, other than opening another client batch; the server processes
+them as usual and, except as Server implementation considerations describes
+for capability changes, they do not affect the batch. This is less strict
+than the [client batch][] framework, which says that once a client has opened
+a batch it MUST NOT send any messages that are not part of the batch until it
+is closed: a client has to be able to answer a `PING` while it sends a batch,
+and servers can treat commands sent during a [multiline][] batch the same
+way.
 
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
@@ -226,7 +231,7 @@ names the connection, and the nickname it was opened on may by then be
 someone else's.
 
 The server answers metadata batches in the order they were closed; at most one
-is open at a time.
+metadata batch of a connection is open at a time.
 
 The answering batch contains, for each command of the client's batch and in
 the same order, the replies that command would have received if it had been
@@ -426,9 +431,8 @@ device's concurrent change to a different key is left alone.
 
 A client that is subscribed to keys it changes in a batch can also receive the
 metadata capability's notification for a changed key, as it would for a
-single command (`draft/metadata-3` sends none for a change a client made to
-itself). Such a notification is not part of the answering batch, carries no
-`batch` tag, and can arrive before, between or after its lines.
+single command. Such a notification is not part of the answering batch,
+carries no `batch` tag, and can arrive before, between or after its lines.
 
 When the capability is not available, the same commands sent one at a time
 have the same effect, more slowly.
@@ -490,9 +494,9 @@ per key (under `draft/metadata-2`, a `METADATA` message), the client's own
 included when it is subscribed and the metadata capability notifies it.
 Configure `max-lines`, `max-bytes` and the send queue length together, so that
 a client reading at a normal pace is not disconnected by the answer to a batch
-it was allowed to send. The same holds for what the batch makes possible: an account whose client keeps hundreds of keys is sent
-all of them during registration, and in answer to a request to list them, in
-one burst each.
+it was allowed to send. The same holds for what the batch makes possible: an
+account whose client keeps hundreds of keys is sent all of them during
+registration, and in answer to a request to list them, in one burst each.
 
 A server that writes such a burst in one pass keeps in its send queue
 whatever the connection does not accept during that pass. How much that is
