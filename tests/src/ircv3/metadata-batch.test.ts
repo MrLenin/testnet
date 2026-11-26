@@ -839,5 +839,44 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         await reset('METADATA_BATCH_MAX_LINES');
       }
     }, 60000);
+
+    /** Everything @a c got from @a mark on that is a FAIL BATCH, as raw lines,
+     * after a PING/PONG sync and 2 s more. */
+    async function failBatchesSince(c: RawSocketClient, mark: number): Promise<string[]> {
+      await sync(c);
+      await sleep(2000);
+      return c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw);
+    }
+
+    it('with draft/multiline in use, a pipelined open refused UNKNOWN_TYPE (capability withdrawn) gets one FAIL BATCH, none for its BATCH -', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfy', { capVersion: 301, caps: ['draft/multiline'] });
+      await setting('METADATA_BATCH_MAX_LINES', '0');
+      try {
+        const ref = newRef();
+        const mark = c.allParsedLines.length;
+        c.send(`BATCH +${ref} ${CAP} *`);
+        c.send(`@batch=${ref} METADATA * SET mb.y :y`);
+        c.send(`BATCH -${ref}`);
+        const fails = await failBatchesSince(c, mark);
+        expect(fails.length, `FAIL BATCH lines: ${JSON.stringify(fails)}`).toBe(1);
+        expect(fails[0]).toMatch(new RegExp(` FAIL BATCH UNKNOWN_TYPE ${CAP.replace(/\./g, '\\.')} `));
+        expect(await mdGet(c, 'mb.y')).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 60000);
+
+    it('with draft/multiline in use, a pipelined open refused INVALID_REFTAG gets one FAIL BATCH, none for its BATCH -', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfq', { caps: ['draft/multiline'] });
+      const ref = `bad.${uniqueId().slice(0, 4)}`;   // '.' is not a reference tag character
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${ref} ${CAP} *`);
+      c.send(`@batch=${ref} METADATA * SET mb.r :r`);
+      c.send(`BATCH -${ref}`);
+      const fails = await failBatchesSince(c, mark);
+      expect(fails.length, `FAIL BATCH lines: ${JSON.stringify(fails)}`).toBe(1);
+      expect(fails[0]).toContain(` FAIL BATCH INVALID_REFTAG ${ref} `);
+      expect(await mdGet(c, 'mb.r')).toBeNull();
+    }, 60000);
   });
 });

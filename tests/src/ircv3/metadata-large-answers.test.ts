@@ -17,11 +17,18 @@
  *  - a client reading at a normal pace signs on holding those 500 keys: it
  *    gets 001..376 with all 500 keys in its own-metadata batch, lists them
  *    with METADATA * LIST, and stays connected;
+ *  - a client that reads continuously through a small receive window
+ *    (SO_RCVBUF 8192, 32768, 65536 asked, set before connect()): reading at
+ *    once it kept up at every size; pausing 500 ms once 001 arrived (4096
+ *    and 65536 asked) it was dropped ("Max sendQ exceeded");
  *  - a client that stops reading (a 4096-byte receive buffer, nothing read
  *    for 20 s after CAP END) while the same sign-on burst is sent: observed,
  *    and pinned, the server drops it during the burst ("Max sendQ
  *    exceeded"); it leaves the network at the server's next sweep of dead
  *    clients, which the case waits for.
+ *
+ * Every case after the first needs the 500 keys the first one stores: run
+ * the file whole (each checks, and fails with that message otherwise).
  *
  * The clients connect to the hub's container address (HUB_CONTAINER_IP,
  * default 172.29.0.2), port 6667, not through the host's localhost port
@@ -74,6 +81,17 @@ const value = (i: number): string =>
  * within METADATA_BATCH_MAX_BYTES (32768); the cooldown after each is
  * 2 + 30400/1024 = 31 s. */
 const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
+
+/** The continuous-reader cases: the receive buffer asked for (the kernel
+ * doubles it), how long after CAP END the client starts reading (0: at
+ * once), and what was observed, pinned. */
+const READ_CASES: Array<{ size: number; delay: number; pinned: 'kept' | 'dropped' }> = [
+  { size: 8192, delay: 0, pinned: 'kept' },
+  { size: 32768, delay: 0, pinned: 'kept' },
+  { size: 65536, delay: 0, pinned: 'kept' },
+  { size: 4096, delay: 500, pinned: 'dropped' },
+  { size: 65536, delay: 500, pinned: 'dropped' },
+];
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 type Msg = Awaited<ReturnType<RawSocketClient['waitForParsedLine']>>;
@@ -154,6 +172,118 @@ sys.stdin.read()
 s.close()
 `;
 
+/** A client that reads continuously, as fast as it can, through a receive
+ * buffer of the size given (SO_RCVBUF set before connect(), so the TCP
+ * window stays that small; the kernel doubles the figure, and the
+ * effective size is reported).  SASL PLAIN, CAP END, then read until the
+ * end of the MOTD, EOF, or 30 s -- with argv[7] > 0, pausing that many ms
+ * once 001 has arrived (the sign-on burst is being written then); prints a
+ * JSON summary. */
+const READER_PY = String.raw`
+import base64, json, socket, sys, time
+host, port, rcvbuf, nick, account, password = sys.argv[1:7]
+delay = int(sys.argv[7]) if len(sys.argv) > 7 else 0
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, int(rcvbuf))
+effective = s.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+s.connect((host, int(port)))
+s.settimeout(30)
+buf = b""
+def send(line):
+    s.sendall((line + "\r\n").encode())
+def until(pred):
+    global buf
+    while True:
+        while b"\r\n" in buf:
+            raw, buf = buf.split(b"\r\n", 1)
+            line = raw.decode(errors="replace")
+            if line.startswith("PING"):
+                send("PONG" + line[4:])
+                continue
+            if pred(line):
+                return line
+        data = s.recv(65536)
+        if not data:
+            raise SystemExit("closed before CAP END")
+        buf += data
+send("CAP REQ :batch draft/metadata-2 sasl")
+send("NICK " + nick)
+send("USER " + nick + " 0 * :metadata reader")
+ack = until(lambda l: " CAP " in l and (" ACK " in l or " NAK " in l))
+if " NAK " in ack:
+    raise SystemExit("CAP NAK: " + ack)
+send("AUTHENTICATE PLAIN")
+until(lambda l: l.startswith("AUTHENTICATE"))
+send("AUTHENTICATE " + base64.b64encode((account + "\0" + account + "\0" + password).encode()).decode())
+res = until(lambda l: " 903 " in l or " 904 " in l)
+if " 904 " in res:
+    raise SystemExit("SASL failed: " + res)
+send("CAP END")
+data = buf
+eof = False
+err = None
+paused = False
+end = time.time() + 30
+try:
+    while time.time() < end:
+        d = s.recv(65536)
+        if not d:
+            eof = True
+            break
+        data += d
+        if delay and not paused and b" 001 " in data:
+            # The burst is being written now: stop reading for a while,
+            # as a client whose acknowledgements take that long would.
+            paused = True
+            time.sleep(delay / 1000.0)
+        tail = data[-4096:]
+        if b" 376 " in tail or b" 422 " in tail:
+            if data.endswith(b"\r\n"):
+                break
+except socket.timeout:
+    pass
+except OSError as e:
+    err = str(e)
+lines = [l.decode(errors="replace") for l in data.split(b"\r\n") if l]
+connected = False
+if not eof and err is None:
+    try:
+        send("PING :mlrdone")
+        s.settimeout(10)
+        more = b""
+        while b"mlrdone" not in more:
+            d = s.recv(65536)
+            if not d:
+                eof = True
+                break
+            more += d
+        connected = b"mlrdone" in more
+    except OSError as e:
+        err = str(e)
+print(json.dumps({
+    "rcvbufEffective": effective,
+    "bytes": len(data),
+    "eof": eof,
+    "error": err,
+    "lines": len(lines),
+    "metadata": sum(1 for l in lines if " METADATA " in l),
+    "has001": any(" 001 " in l for l in lines),
+    "has376": any(" 376 " in l or " 422 " in l for l in lines),
+    "connected": connected,
+}), flush=True)
+sys.stdin.read()
+try:
+    send("QUIT :done")
+except OSError:
+    pass
+s.close()
+`;
+
+interface ReaderSummary {
+  rcvbufEffective: number; bytes: number; eof: boolean; error: string | null; lines: number;
+  metadata: number; has001: boolean; has376: boolean; connected: boolean;
+}
+
 interface StallSummary {
   bytes: number; eof: boolean; error: string | null; lines: number; metadata: number;
   has001: boolean; has376: boolean; errorLine: string | null; last: string | null;
@@ -165,6 +295,12 @@ describe('metadata: large answers against a client send queue', () => {
   let acct = '';
   let oper: RawSocketClient;
   let classSendq = 0;
+  /** Keys the first case stored: the cases after it need all 500. */
+  let seeded = 0;
+  const needSeed = (): void => {
+    expect(seeded, "this case needs the 500 keys the first case ('a full batch to a normal reader') "
+      + 'stores: run the file whole').toBe(KEY_COUNT);
+  };
 
   const track = (c: RawSocketClient): RawSocketClient => { clients.push(c); return c; };
 
@@ -326,6 +462,7 @@ describe('metadata: large answers against a client send queue', () => {
       expect(inner.map(m => m.params[m.params.length - 1]))
         .toEqual(lines.map((_, j) => value(b * BATCH_LINES + j)));
       console.log(`[large-answers] batch ${b + 1}: ${inner.length} x 761 in one batch, ${bytes} bytes on the wire`);
+      seeded += inner.length;
     }
     await sync(c);   // still connected
     expect(c.allParsedLines.filter(m => m.command === 'ERROR').map(m => m.raw)).toEqual([]);
@@ -333,6 +470,7 @@ describe('metadata: large answers against a client send queue', () => {
   }, 300000);
 
   it('a reader at normal pace: signs on with all 500 keys in its own-metadata batch, lists them, stays connected', async () => {
+    needSeed();
     const { c, nick } = await accountClient('mlnp');
     const lines = c.allParsedLines;
     // The own-metadata batch at sign-on: "BATCH +<id> metadata <nick>", before 376.
@@ -383,7 +521,64 @@ describe('metadata: large answers against a client send queue', () => {
     c.send('QUIT');
   }, 120000);
 
+  /* A client that reads continuously through a receive window held small
+   * (SO_RCVBUF set before connect(): no autotuning), at once or from a
+   * moment after CAP END.  The server writes the whole sign-on in one pass;
+   * once a write would block, the rest of the pass waits in the send queue
+   * (send_queued() returns while the socket is blocked).  Observed and
+   * pinned (READ_CASES), on one host, sendq 160000: reading at once, every
+   * size kept up (16384, 65536 and 131072 bytes effective) -- the client's
+   * ACKs come back within the pass, so the server's small socket buffer
+   * keeps emptying.  Pausing 500 ms once 001 has arrived, as a client whose
+   * acknowledgements take that long would, both 8192 and 131072 effective
+   * were dropped ("Max sendQ exceeded") after 5751 and 7507 bytes: a large
+   * receive buffer does not take the burst while it is written, the send
+   * queue has to. */
+  for (const { size, delay, pinned } of READ_CASES) {
+    it(`a client that reads continuously through a small receive window (SO_RCVBUF ${size}, ${delay ? `pausing ${delay} ms at 001` : 'reading at once'})`, async () => {
+      needSeed();
+      const nick = `mlrd${uniqueId().slice(0, 6)}`;
+      const proc = spawn('python3', ['-I', '-c', READER_PY, HUB.host, String(HUB.port), String(size), nick, acct, PASSWORD, String(delay)],
+        { stdio: ['pipe', 'pipe', 'pipe'] });
+      procs.push(proc);
+      let out = '';
+      let errOut = '';
+      proc.stdout!.on('data', d => { out += d.toString(); });
+      proc.stderr!.on('data', d => { errOut += d.toString(); });
+      const t0 = Date.now();
+      while (!/^\{.*\}$/m.test(out)) {
+        if (Date.now() - t0 > 60000 || proc.exitCode !== null)
+          throw new Error(`reader gave no summary: ${out} ${errOut}`);
+        await sleep(100);
+      }
+      const summary: ReaderSummary = JSON.parse(out.split('\n').find(l => l.startsWith('{'))!);
+      // Dropped: the oper's exit notice carries the reason (it comes at the
+      // server's next sweep of dead clients).
+      let exitRaw: string | null = null;
+      if (!summary.connected) {
+        const exit = await oper.waitForParsedLine(
+          m => m.command === 'NOTICE' && m.raw.includes(`Client exiting: ${nick} `), 150000);
+        exitRaw = exit.raw;
+      }
+      console.log(`[large-answers] reader SO_RCVBUF ${size} (effective ${summary.rcvbufEffective}), delay ${delay} ms: `
+        + `${JSON.stringify(summary)}; exit: ${exitRaw ?? 'none'}`);
+      proc.stdin!.end();
+
+      // Observed behaviour, pinned.
+      if (pinned === 'kept') {
+        expect(summary.has376, 'the end of the MOTD arrived').toBe(true);
+        expect(summary.metadata, 'every key arrived').toBe(KEY_COUNT + 1);
+        expect(summary.connected, 'still connected (PING answered)').toBe(true);
+      } else {
+        expect(summary.connected, 'dropped').toBe(false);
+        expect(summary.has376, 'the end of the MOTD never arrived').toBe(false);
+        expect(exitRaw).toContain('[Max sendQ exceeded]');
+      }
+    }, 240000);
+  }
+
   it('a reader that stops: the same sign-on, nothing read for 20 s', async () => {
+    needSeed();
     const nick = `mlst${uniqueId().slice(0, 6)}`;
     const proc = spawn('python3', ['-I', '-c', STALL_PY, HUB.host, String(HUB.port), '4096', nick, acct, PASSWORD],
       { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -437,5 +632,5 @@ describe('metadata: large answers against a client send queue', () => {
     expect(summary.has001, 'it got the start of the sign-on').toBe(true);
     expect(summary.has376, 'the end of the MOTD never reached it').toBe(false);
     expect(summary.metadata, 'METADATA lines that reached the client').toBeLessThan(KEY_COUNT);
-  }, 240000);
+  }, 300000);
 });
