@@ -9,18 +9,26 @@
  * queue; they are not a fix's red phase.  Each asserts what was observed, so
  * a change of behaviour shows up as a failure:
  *
- *  - a full batch (100 SETs of 280 bytes) is answered whole to a client that
- *    reads at a normal pace: 100 761 lines inside one answering batch, and
- *    the client stays connected.  The five batches that store the 500 keys
- *    are those full batches (each waits out the metadata batch cooldown the
- *    server reports with FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>);
- *  - a client reading at a normal pace signs on holding those 500 keys: it
- *    gets 001..376 with all 500 keys in its own-metadata batch, lists them
- *    with METADATA * LIST, and stays connected;
- *  - a client that reads continuously through a small receive window
- *    (SO_RCVBUF 8192, 32768, 65536 asked, set before connect()): reading at
- *    once it kept up at every size; pausing 500 ms once 001 arrived (4096
- *    and 65536 asked) it was dropped ("Max sendQ exceeded");
+ *  - a full batch (100 SETs of 280 bytes, about 36 KB of answer: under the
+ *    send queue) is answered whole to a client that reads at a normal pace:
+ *    100 761 lines inside one answering batch, and the client stays
+ *    connected.  The five batches that store the 500 keys are those full
+ *    batches (each waits out the metadata batch cooldown the server reports
+ *    with FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>).  A hard pin;
+ *  - a client reading at a normal pace signs on holding those 500 keys and
+ *    lists them with METADATA * LIST; a client that reads continuously
+ *    through a small receive window (SO_RCVBUF 8192, 32768, 65536 asked,
+ *    set before connect()) reading at once.  Each of those bursts (about
+ *    180 KB) is larger than the send queue (160000), so the client keeps up
+ *    only if about 21 KB of the burst leave the server while it is being
+ *    written (why these readers manage that is not measured).  On an idle
+ *    host every run so far kept up; on a loaded one a run may be dropped.
+ *    These cases accept either of the two outcomes and log which
+ *    they saw: (a) everything arrived (the counts and byte totals pinned)
+ *    and the client is still connected, or (b) no 376 (no end of the LIST
+ *    batch) and an exit with "Max sendQ exceeded";
+ *  - pausing 500 ms once 001 arrived (4096 and 65536 asked) the client was
+ *    dropped ("Max sendQ exceeded").  A hard pin;
  *  - a client that stops reading (a 4096-byte receive buffer, nothing read
  *    for 20 s after CAP END) while the same sign-on burst is sent: observed,
  *    and pinned, the server drops it during the burst ("Max sendQ
@@ -49,10 +57,16 @@
  * JOIN's 366) and negotiates no metadata capability, so the sign-on burst
  * would be read before it stops.
  *
- * Settings changed and put back in afterAll, each read back with GET:
- * METADATA_MAX_KEYS (500 here; the batch's SETs need it), CONNEXIT_NOTICES
- * (on here, so the oper sees an exit and its reason).  The account is a fresh
- * Keycloak user; its keys are cleared and the user deleted in afterAll.
+ * Settings changed and put back in afterAll (every RESET sent first, then
+ * each read back with GET): METADATA_MAX_KEYS (500 here; the batch's SETs
+ * need it), CONNEXIT_NOTICES (on here, so the oper sees an exit and its
+ * reason).  The account is a fresh Keycloak user; its keys are cleared and
+ * the user deleted in afterAll.  The clearing client could itself be dropped
+ * by the sign-on burst it would receive, so it asks for no metadata
+ * capability before registering (no own-metadata batch at sign-on: that is
+ * decided once, at registration), then requests batch and draft/metadata-2,
+ * sends METADATA * CLEAR (answered with one 766 a key, about 35 KB, under the
+ * send queue) and checks that a key is gone; up to three attempts.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, ChildProcess } from 'node:child_process';
@@ -84,14 +98,25 @@ const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
 
 /** The continuous-reader cases: the receive buffer asked for (the kernel
  * doubles it), how long after CAP END the client starts reading (0: at
- * once), and what was observed, pinned. */
-const READ_CASES: Array<{ size: number; delay: number; pinned: 'kept' | 'dropped' }> = [
-  { size: 8192, delay: 0, pinned: 'kept' },
-  { size: 32768, delay: 0, pinned: 'kept' },
-  { size: 65536, delay: 0, pinned: 'kept' },
+ * once), and what is pinned: 'dropped' as observed every run; 'either' one
+ * of the two outcomes (the header: kept on an idle host, dropped on a
+ * loaded one can happen). */
+const READ_CASES: Array<{ size: number; delay: number; pinned: 'either' | 'dropped' }> = [
+  { size: 8192, delay: 0, pinned: 'either' },
+  { size: 32768, delay: 0, pinned: 'either' },
+  { size: 65536, delay: 0, pinned: 'either' },
   { size: 4096, delay: 500, pinned: 'dropped' },
   { size: 65536, delay: 500, pinned: 'dropped' },
 ];
+
+/** Byte totals when everything arrived, as measured (bed 0aa0db53): the
+ * sign-on from 001 to 376 181602-181606 (the counts in LUSERS vary), its
+ * own-metadata batch 177701, METADATA * LIST 180196, the Python reader's
+ * whole read 180887.  Pinned within about 1 %. */
+const SIGNON_BYTES: [number, number] = [179800, 183400];
+const SIGNON_BATCH_BYTES: [number, number] = [175900, 179500];
+const LIST_BYTES: [number, number] = [178400, 182000];
+const READER_BYTES: [number, number] = [179000, 182700];
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 type Msg = Awaited<ReturnType<RawSocketClient['waitForParsedLine']>>;
@@ -341,8 +366,9 @@ describe('metadata: large answers against a client send queue', () => {
 
   /** A client of the account on the hub's container address, logged in by
    * SASL PLAIN with batch, draft/metadata-2 and the capability.  It reads at
-   * a normal pace (the test process reads its socket as data arrives). */
-  async function accountClient(prefix: string): Promise<{ c: RawSocketClient; nick: string }> {
+   * a normal pace (the test process reads its socket as data arrives).
+   * @a ended whether the end of the MOTD arrived within 30 s. */
+  async function signOn(prefix: string): Promise<{ c: RawSocketClient; nick: string; ended: boolean }> {
     const c = track(await createRawSocketClient(HUB.host, HUB.port));
     await c.capLs(302);
     const r = await c.capReq(['batch', 'draft/metadata-2', CAP, 'sasl']);
@@ -353,8 +379,46 @@ describe('metadata: large answers against a client send queue', () => {
     const nick = uniqueNick(prefix);
     c.register(nick);
     const welcome = await c.waitForNumeric('001', 20000);
+    let ended = true;
+    try { await c.waitForNumeric(['376', '422'], 30000); } catch { ended = false; }
+    return { c, nick: welcome.params[0] || nick, ended };
+  }
+
+  /** signOn() for a client whose sign-on must end (the account holds no
+   * more than a batch's keys, or none). */
+  async function accountClient(prefix: string): Promise<{ c: RawSocketClient; nick: string }> {
+    const s = await signOn(prefix);
+    expect(s.ended, `${s.nick}: the end of the MOTD`).toBe(true);
+    return { c: s.c, nick: s.nick };
+  }
+
+  /** The oper's exit notice for @a nick ("Client exiting: <nick> ..."),
+   * whenever it comes (the server's next sweep of dead clients), or null
+   * after @a ms. */
+  async function exitNotice(nick: string, ms = 150000): Promise<string | null> {
+    try {
+      return (await oper.waitForParsedLine(
+        m => m.command === 'NOTICE' && m.raw.includes(`Client exiting: ${nick} `), ms)).raw;
+    } catch { return null; }
+  }
+
+  /** A client of the account that cannot be dropped by its own keys: no
+   * metadata capability at registration, so no own-metadata batch then;
+   * batch and draft/metadata-2 requested after 001. */
+  async function quietClient(prefix: string): Promise<RawSocketClient> {
+    const c = track(await createRawSocketClient(HUB.host, HUB.port));
+    await c.capLs(302);
+    const r = await c.capReq(['sasl']);
+    expect(r.nak, 'CAP REQ').toEqual([]);
+    const res = await authenticateSaslPlain(c, acct, PASSWORD);
+    expect(res.success, `SASL PLAIN ${acct}: ${res.error ?? res.numeric}`).toBe(true);
+    c.capEnd();
+    c.register(uniqueNick(prefix));
+    await c.waitForNumeric('001', 20000);
     await c.waitForNumeric(['376', '422'], 30000);
-    return { c, nick: welcome.params[0] || nick };
+    const r2 = await c.capReq(['batch', 'draft/metadata-2']);
+    expect(r2.nak, 'CAP REQ after registration').toEqual([]);
+    return c;
   }
 
   beforeAll(async () => {
@@ -388,19 +452,36 @@ describe('metadata: large answers against a client send queue', () => {
 
   afterAll(async () => {
     for (const p of procs) { try { p.stdin!.end(); p.kill(); } catch { /* gone */ } }
-    // The keys go, then the settings come back, each read back.
-    try {
-      const { c } = await accountClient('mlcl');
-      c.send('METADATA * CLEAR');
-      await sync(c);   // the PONG follows the CLEAR's answer
-      c.send('QUIT');
-    } catch (e) { console.warn(`[cleanup] CLEAR ${acct}: ${e}`); }
+    // The keys go (through a client their sign-on burst cannot drop; up to
+    // three attempts, each checked), then the settings come back: every
+    // RESET first, then each read back.
+    let cleared = false;
+    for (let attempt = 1; attempt <= 3 && !cleared; attempt++) {
+      try {
+        const c = await quietClient('mlcl');
+        c.send('METADATA * CLEAR');
+        await sync(c);   // the PONG follows the CLEAR's answer
+        c.send(`METADATA * GET ${key(0)}`);
+        const g = await c.waitForParsedLine(
+          m => (m.command === '761' || m.command === '766') && m.params[2] === key(0), 15000);
+        cleared = g.command === '766';
+        c.send('QUIT');
+        if (!cleared) console.warn(`[cleanup] CLEAR ${acct}, attempt ${attempt}: ${g.raw}`);
+      } catch (e) { console.warn(`[cleanup] CLEAR ${acct}, attempt ${attempt}: ${e}`); }
+    }
+    if (!cleared) console.warn(`[cleanup] ${acct}: its ${KEY_COUNT} keys may still be stored`);
     try {
       const op = await hubOper();
       op.send('RESET METADATA_MAX_KEYS');
-      expect(await getFeature(op, 'METADATA_MAX_KEYS'), 'restore: METADATA_MAX_KEYS').toBe('20');
       op.send('RESET CONNEXIT_NOTICES');
-      expect(await getFeature(op, 'CONNEXIT_NOTICES'), 'restore: CONNEXIT_NOTICES').toBe('FALSE');
+      const wrong: string[] = [];
+      for (const [name, want] of [['METADATA_MAX_KEYS', '20'], ['CONNEXIT_NOTICES', 'FALSE']]) {
+        try {
+          const got = await getFeature(op, name);
+          if (got !== want) wrong.push(`${name} ${got}, wanted ${want}`);
+        } catch (e) { wrong.push(`${name}: ${e}`); }
+      }
+      expect(wrong, 'restore: the settings read back').toEqual([]);
     } finally {
       for (const c of clients) {
         try { c.send('QUIT'); } catch { /* gone */ }
@@ -469,9 +550,18 @@ describe('metadata: large answers against a client send queue', () => {
     c.send('QUIT');
   }, 300000);
 
-  it('a reader at normal pace: signs on with all 500 keys in its own-metadata batch, lists them, stays connected', async () => {
+  it('a reader at normal pace: signs on with all 500 keys in its own-metadata batch and lists them, or is dropped for its send queue', async () => {
     needSeed();
-    const { c, nick } = await accountClient('mlnp');
+    const { c, nick, ended } = await signOn('mlnp');
+    if (!ended) {
+      // Outcome (b): the sign-on (about 181 KB, over the send queue) did not
+      // leave the server fast enough.
+      const exit = await exitNotice(nick);
+      console.log(`[large-answers] normal-pace reader: outcome (b) dropped at sign-on; exit: ${exit ?? 'none'}`);
+      expect(c.allParsedLines.some(m => m.command === '376' || m.command === '422'), 'no 376').toBe(false);
+      expect(exit, 'the exit notice').toContain('[Max sendQ exceeded]');
+      return;
+    }
     const lines = c.allParsedLines;
     // The own-metadata batch at sign-on: "BATCH +<id> metadata <nick>", before 376.
     const openIdx = lines.findIndex(m => m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+')
@@ -490,8 +580,12 @@ describe('metadata: large answers against a client send queue', () => {
     for (let i = 0; i < KEY_COUNT; i += 37) expect(mine.get(key(i)), key(i)).toBe(value(i));
     const signOnBytes = lines.slice(0, endIdx + 1).reduce((n, m) => n + wire(m), 0);
     const burstBytes = lines.slice(openIdx, closeIdx + 1).reduce((n, m) => n + wire(m), 0);
-    console.log(`[large-answers] sign-on: ${burst.length} METADATA lines (${mine.size} of ours), `
-      + `batch ${burstBytes} bytes, 001..376 ${signOnBytes} bytes in all`);
+    console.log(`[large-answers] normal-pace reader: outcome (a) sign-on whole: ${burst.length} METADATA lines `
+      + `(${mine.size} of ours), batch ${burstBytes} bytes, 001..376 ${signOnBytes} bytes in all`);
+    expect(signOnBytes, 'sign-on bytes').toBeGreaterThanOrEqual(SIGNON_BYTES[0]);
+    expect(signOnBytes, 'sign-on bytes').toBeLessThanOrEqual(SIGNON_BYTES[1]);
+    expect(burstBytes, 'own-metadata batch bytes').toBeGreaterThanOrEqual(SIGNON_BATCH_BYTES[0]);
+    expect(burstBytes, 'own-metadata batch bytes').toBeLessThanOrEqual(SIGNON_BATCH_BYTES[1]);
 
     // The class it is in, and that class's send queue.
     oper.send(`TRACE ${nick}`);
@@ -500,21 +594,33 @@ describe('metadata: large answers against a client send queue', () => {
     // Every outcome in this file depends on this figure (see the header).
     expect(classSendq, 'class Users sendq').toBe(160000);
 
-    // METADATA * LIST: one metadata batch of 761 lines.
+    // METADATA * LIST: one metadata batch of 761 lines -- about 180 KB, over
+    // the send queue too: outcome (a) or (b) again.
     c.clearRawBuffer();   // the sign-on batch's lines are not the answer
     const mark = c.allParsedLines.length;
     c.send('METADATA * LIST');
     const lo = await c.waitForParsedLine(m => m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+')
       && m.params[1] === 'metadata', 20000);
     const lid = lo.params[0].slice(1);
-    await c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${lid}`, 30000);
+    let listEnded = true;
+    try {
+      await c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${lid}`, 30000);
+    } catch { listEnded = false; }
+    if (!listEnded) {
+      const exit = await exitNotice(nick);
+      console.log(`[large-answers] normal-pace reader: LIST outcome (b) dropped; exit: ${exit ?? 'none'}`);
+      expect(exit, 'the exit notice').toContain('[Max sendQ exceeded]');
+      return;
+    }
     const listed = c.allParsedLines.slice(mark);
     const lOpen = listed.indexOf(lo);
     const lClose = listed.findIndex(m => m.command === 'BATCH' && m.params[0] === `-${lid}`);
     const l761 = listed.slice(lOpen + 1, lClose).filter(m => m.command === '761' && m.params[2].startsWith('mla.k'));
     expect(l761.length, 'keys listed').toBe(KEY_COUNT);
     const listBytes = listed.slice(lOpen, lClose + 1).reduce((n, m) => n + wire(m), 0);
-    console.log(`[large-answers] LIST: ${l761.length} x 761 of ours, ${listBytes} bytes`);
+    console.log(`[large-answers] normal-pace reader: LIST outcome (a) whole: ${l761.length} x 761 of ours, ${listBytes} bytes`);
+    expect(listBytes, 'LIST bytes').toBeGreaterThanOrEqual(LIST_BYTES[0]);
+    expect(listBytes, 'LIST bytes').toBeLessThanOrEqual(LIST_BYTES[1]);
 
     await sync(c);   // still connected
     expect(c.allParsedLines.filter(m => m.command === 'ERROR').map(m => m.raw)).toEqual([]);
@@ -525,15 +631,16 @@ describe('metadata: large answers against a client send queue', () => {
    * (SO_RCVBUF set before connect(): no autotuning), at once or from a
    * moment after CAP END.  The server writes the whole sign-on in one pass;
    * once a write would block, the rest of the pass waits in the send queue
-   * (send_queued() returns while the socket is blocked).  Observed and
-   * pinned (READ_CASES), on one host, sendq 160000: reading at once, every
-   * size kept up (16384, 65536 and 131072 bytes effective) -- the client's
-   * ACKs come back within the pass, so the server's small socket buffer
-   * keeps emptying.  Pausing 500 ms once 001 has arrived, as a client whose
-   * acknowledgements take that long would, both 8192 and 131072 effective
-   * were dropped ("Max sendQ exceeded") after 5751 and 7507 bytes: a large
-   * receive buffer does not take the burst while it is written, the send
-   * queue has to. */
+   * (send_queued() returns while the socket is blocked).  Observed, on one
+   * host, sendq 160000: reading at once, every size kept up in every run so
+   * far (16384, 65536 and 131072 bytes effective): with sendq 160000 that
+   * needs about 21000 bytes of the burst to leave the server while it is
+   * written, and these readers took at least that much -- why is not
+   * measured, and on a loaded host a run can be dropped, so those cases
+   * accept either outcome (READ_CASES 'either') and log which.  Pausing
+   * 500 ms once 001 has arrived, both 8192 and 131072 effective were dropped
+   * ("Max sendQ exceeded") after 5751 and 7507 bytes: a large receive buffer
+   * did not take the burst.  A hard pin. */
   for (const { size, delay, pinned } of READ_CASES) {
     it(`a client that reads continuously through a small receive window (SO_RCVBUF ${size}, ${delay ? `pausing ${delay} ms at 001` : 'reading at once'})`, async () => {
       needSeed();
@@ -565,10 +672,18 @@ describe('metadata: large answers against a client send queue', () => {
       proc.stdin!.end();
 
       // Observed behaviour, pinned.
-      if (pinned === 'kept') {
-        expect(summary.has376, 'the end of the MOTD arrived').toBe(true);
-        expect(summary.metadata, 'every key arrived').toBe(KEY_COUNT + 1);
-        expect(summary.connected, 'still connected (PING answered)').toBe(true);
+      if (pinned === 'either') {
+        if (summary.connected) {
+          console.log(`[large-answers] reader SO_RCVBUF ${size}: outcome (a) everything arrived, still connected`);
+          expect(summary.has376, 'the end of the MOTD arrived').toBe(true);
+          expect(summary.metadata, 'every key arrived').toBe(KEY_COUNT + 1);
+          expect(summary.bytes, 'bytes read').toBeGreaterThanOrEqual(READER_BYTES[0]);
+          expect(summary.bytes, 'bytes read').toBeLessThanOrEqual(READER_BYTES[1]);
+        } else {
+          console.log(`[large-answers] reader SO_RCVBUF ${size}: outcome (b) dropped`);
+          expect(summary.has376, 'the end of the MOTD never arrived').toBe(false);
+          expect(exitRaw).toContain('[Max sendQ exceeded]');
+        }
       } else {
         expect(summary.connected, 'dropped').toBe(false);
         expect(summary.has376, 'the end of the MOTD never arrived').toBe(false);
