@@ -13,6 +13,10 @@ const MAX_PAGES = 64;
 const NEW_WIRE_WAIT_MS = 1500;
 const END_WAIT_MS = 10000;
 
+// Set once the fallback has answered: later pulls in this process (a test polling
+// for a value pulls many times) go straight to the old form instead of paying the
+// new form's silence wait each time.  Part of the removable fallback.
+let oldWire = false;
 let nextSeq = 100000 + Math.floor(Math.random() * 800000);
 
 export const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
@@ -43,6 +47,11 @@ export async function pullAccountRows(fake: FakeServer, account: string): Promis
   const rowRe = new RegExp(` MD =${reEscape(account)} `, 'i');
   const rows: string[] = [];
   let target = `${account}=0.0000000000000000`;
+  if (oldWire) {
+    const old = await ask(fake, nextSeq++, account, account, END_WAIT_MS);
+    if (old !== null) return old.filter((l) => rowRe.test(l));
+    oldWire = false; // the hub no longer answers the old form: try the new one again
+  }
   for (let page = 0; page < MAX_PAGES; page++) {
     const s = nextSeq++;
     const plusRe = new RegExp(` MD \\+ ${s} ${reEscape(account)} (\\S+)`, 'i');
@@ -54,6 +63,7 @@ export async function pullAccountRows(fake: FakeServer, account: string): Promis
       // be removed once that has shipped on the bed.
       const old = await ask(fake, nextSeq++, account, account, END_WAIT_MS);
       if (old === null) throw new Error(`md-pull: no answer to a pull of ${account} on either wire`);
+      oldWire = true;
       return old.filter((l) => rowRe.test(l));
     }
     let more: string | null = null;
