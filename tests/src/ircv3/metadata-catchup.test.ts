@@ -196,26 +196,68 @@ async function listKeys(c: Client, target: string): Promise<Map<string, string> 
   }
 }
 
-/** `METADATA <target> GET <key>`: the value, or null when not set (766) or refused. */
-async function getKey(c: Client, target: string, key: string): Promise<string | null> {
-  c.clearRawBuffer();
-  c.send(`METADATA ${target} GET ${key}`);
-  const m = await c.waitForParsedLine(
-    x => x.command === '761' || x.command === '766' || x.command === 'FAIL', 5000);
-  return m.command === '761' ? (m.trailing ?? '') : null;
+/** What getKey returns for a key the server says is not set (766). */
+const NOT_SET: unique symbol = Symbol('766 key not set');
+
+/** `METADATA <target> GET <key>`: the value (761), or NOT_SET (766) -- both
+ * for this key.  A RATE_LIMITED FAIL is pacing, retried; any other FAIL
+ * (the GET refused: no such target, ...) throws with its text, so an
+ * "absent" check never passes on a refused GET. */
+async function getKey(c: Client, target: string, key: string): Promise<string | typeof NOT_SET> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    c.clearRawBuffer();
+    c.send(`METADATA ${target} GET ${key}`);
+    const m = await c.waitForParsedLine(
+      x => (x.command === 'FAIL' && x.params[0] === 'METADATA') ||
+           ((x.command === '761' || x.command === '766') &&
+            x.params[2]?.toLowerCase() === key.toLowerCase()),
+      5000);
+    if (m.command === '761') return m.trailing ?? '';
+    if (m.command === '766') return NOT_SET;
+    if (m.raw.includes('RATE_LIMITED')) {
+      await sleep(1100);
+      continue;
+    }
+    throw new Error(`GET ${target} ${key} refused: ${m.raw}`);
+  }
+  throw new Error(`GET ${target} ${key}: still RATE_LIMITED`);
 }
 
-/** Poll `fn` every 500 ms until `ok` or `ms` passes; a rejection is "not yet".
+/** Poll `fn` every 500 ms until `ok` or `ms` passes; a rejection is "not yet"
+ * (the last one is printed when the poll gives up).
  * @returns when `ok` first held (ms since epoch), or null. */
 async function pollUntil<T>(fn: () => Promise<T>, ok: (v: T) => boolean, ms: number): Promise<number | null> {
   const deadline = Date.now() + ms;
+  let lastError: string | null = null;
   while (Date.now() < deadline) {
     try {
       if (ok(await fn())) return Date.now();
-    } catch { /* not yet */ }
+      lastError = null;
+    } catch (e) {
+      lastError = (e as Error).message;
+    }
     await sleep(500);
   }
+  if (lastError) console.log(`[catchup] poll gave up after ${ms} ms; last attempt failed: ${lastError}`);
   return null;
+}
+
+/** Whether `name` is in the LINKS `op` sees. */
+async function serverLinked(op: Client, name: string): Promise<boolean> {
+  op.clearRawBuffer();
+  op.send('LINKS');
+  const lines: string[] = [];
+  for (;;) {
+    const l = await op.waitForLine(/ 36[45] /, 8000);
+    lines.push(l);
+    if (/ 365 /.test(l)) break;
+  }
+  return lines.some(l => / 364 /.test(l) && l.includes(` ${name} `));
+}
+
+/** Poll serverLinked (pollUntil's pace) until it reads `want` or `ms` passes. */
+async function linkedWithin(op: Client, name: string, want: boolean, ms: number): Promise<boolean> {
+  return (await pollUntil(() => serverLinked(op, name), v => v === want, ms)) !== null;
 }
 
 /** The longest PING round trip `c` sees, PING after PING, until `stop()`. */
@@ -273,6 +315,7 @@ describe('metadata catch-up across a split, at size (B6)', () => {
   let registered = false;
   const oldCap: { hub: string; leaf: string } = { hub: '', leaf: '' };
   const extra: Client[] = [];
+  let hub2Held: string | null = null;   // server 3's name while its split may be held
 
   beforeAll(async () => {
     available = await isSecondaryServerAvailable();
@@ -317,6 +360,13 @@ describe('metadata catch-up across a split, at size (B6)', () => {
         console.log(`[catchup] afterAll: leaf relinked: ${back !== null}`);
       }
       console.log(`[catchup] afterAll: leaf linked = ${await leafLinked(hubOper)}`);
+      // Server 3, if its case stopped before the link came back.
+      if (hub2Held) {
+        hubOper.send(`JUPE -${hub2Held} 1 :held split over`);
+        await sleep(500);
+        if (!(await serverLinked(hubOper, hub2Held))) hubOper.send(`CONNECT ${hub2Held}`);
+        console.log(`[catchup] afterAll: server 3 relinked: ${await linkedWithin(hubOper, hub2Held, true, 60000)}`);
+      }
     } catch (e) {
       console.warn(`[catchup] afterAll: link check failed: ${(e as Error).message}`);
     }
@@ -389,7 +439,7 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     let connectAt = 0;
     await heldSplit(hubOper, async () => {
       for (const k of DELETED) await setKeyPaced(writer, k, null);
-      for (const k of DELETED) expect(await getKey(hubObserver, writerNick, k), k).toBeNull();
+      for (const k of DELETED) expect(await getKey(hubObserver, writerNick, k), k).toBe(NOT_SET);
     }, () => { connectAt = Date.now(); });
 
     const at = await pollUntil(() => listKeys(observer, writerNick), m => holds(m, kept, DELETED), 30000);
@@ -477,7 +527,7 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     try {
       await heldSplit(hubOper, async () => {
         await setKeyPaced(writer, STALE_KEY, null);
-        expect(await getKey(hubObserver, writerNick, STALE_KEY), 'deleted on the hub').toBeNull();
+        expect(await getKey(hubObserver, writerNick, STALE_KEY), 'deleted on the hub').toBe(NOT_SET);
 
         fake = await linkFakeServer({ flags: 'v' });
         // The stale live row, then the ask with its fingerprint.
@@ -498,8 +548,8 @@ describe('metadata catch-up across a split, at size (B6)', () => {
         }
         answerRow = storedRow(answerRows, acct, STALE_KEY);
         // Still absent on the hub, to its own client and to another.
-        expect(await getKey(writer, '*', STALE_KEY), 'absent for the account').toBeNull();
-        expect(await getKey(hubObserver, writerNick, STALE_KEY), 'absent for another client').toBeNull();
+        expect(await getKey(writer, '*', STALE_KEY), 'absent for the account').toBe(NOT_SET);
+        expect(await getKey(hubObserver, writerNick, STALE_KEY), 'absent for another client').toBe(NOT_SET);
         await fake.squit();
       });
     } finally {
@@ -511,11 +561,11 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     expect(answerRow!.stamp).not.toBe(oldStamp);
 
     // After the relink the leaf has it absent too.
-    expect(await pollUntil(() => getKey(observer, writerNick, STALE_KEY), v => v === null, 30000),
+    expect(await pollUntil(() => getKey(observer, writerNick, STALE_KEY), v => v === NOT_SET, 30000),
       'absent on the leaf after the relink').not.toBeNull();
     await sleep(3000);
-    expect(await getKey(observer, writerNick, STALE_KEY), 'still absent on the leaf').toBeNull();
-    expect(await getKey(hubObserver, writerNick, STALE_KEY), 'still absent on the hub').toBeNull();
+    expect(await getKey(observer, writerNick, STALE_KEY), 'still absent on the leaf').toBe(NOT_SET);
+    expect(await getKey(hubObserver, writerNick, STALE_KEY), 'still absent on the hub').toBe(NOT_SET);
   }, 300000);
 
   it('three servers: a key deleted while server 3 was split stays deleted on all three', async (ctx) => {
@@ -526,18 +576,7 @@ describe('metadata catch-up across a split, at size (B6)', () => {
       third = await mdClient(SERVERS.hub2, 'cu3');
     } catch { /* not there */ }
     const hub2Name = SERVERS.hub2.name ?? 'hub2.fractalrealities.net';
-    let linked = false;
-    if (third) {
-      hubOper.clearRawBuffer();
-      hubOper.send('LINKS');
-      const lines: string[] = [];
-      for (;;) {
-        const l = await hubOper.waitForLine(/ 36[45] /, 8000);
-        lines.push(l);
-        if (/ 365 /.test(l)) break;
-      }
-      linked = lines.some(l => / 364 /.test(l) && l.includes(` ${hub2Name} `));
-    }
+    const linked = third ? await serverLinked(hubOper, hub2Name) : false;
     if (!third || !linked) {
       console.log(`[catchup] three servers: SKIPPED -- ${!third ? `server 3 (${hub2Name}, port ${SERVERS.hub2.port}) is not reachable` : `server 3 is not linked to the hub`}; the multi profile is not up`);
       try { third?.send('QUIT'); third?.close(); } catch { /* gone */ }
@@ -549,15 +588,29 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     expect(await setKeyPaced(writer, key, 'three-v')).toMatch(/ 761 /);
     expect(await pollUntil(() => getKey(third!, writerNick, key), v => v === 'three-v', 15000)).not.toBeNull();
 
+    // The split, proven by LINKS and held as heldSplit holds the leaf's: a
+    // local JUPE of server 3 on the hub while the delete is made, so an
+    // autoconnect cannot heal it first.  Lifted before the CONNECT.
+    hub2Held = hub2Name;
     hubOper.send(`SQUIT ${hub2Name} :metadata catch-up test`);
-    await sleep(3000);
     try {
+      expect(await linkedWithin(hubOper, hub2Name, false, 20000), 'server 3 split away').toBe(true);
+      hubOper.send(`JUPE +${hub2Name} 900 :metadata catch-up test (held split)`);
+      await sleep(3000); // server 3's dead-link detection lags the hub's SQUIT
       await setKeyPaced(writer, key, null);
+      expect(await getKey(hubObserver, writerNick, key), 'deleted on the hub').toBe(NOT_SET);
+      expect(await serverLinked(hubOper, hub2Name), 'still split after the delete').toBe(false);
     } finally {
+      hubOper.send(`JUPE -${hub2Name} 1 :held split over`);
+      await sleep(500);
       hubOper.send(`CONNECT ${hub2Name}`);
     }
-    await sleep(30000);
+    expect(await linkedWithin(hubOper, hub2Name, true, 60000), 'server 3 came back').toBe(true);
+    hub2Held = null;
+    expect(await pollUntil(() => getKey(third!, writerNick, key), v => v === NOT_SET, 30000),
+      'absent on server 3 after the relink').not.toBeNull();
+    await sleep(3000);
     for (const [name, c] of [['server 1', hubObserver], ['server 2', observer], ['server 3', third]] as const)
-      expect(await getKey(c, writerNick, key), name).toBeNull();
+      expect(await getKey(c, writerNick, key), name).toBe(NOT_SET);
   }, 180000);
 });
