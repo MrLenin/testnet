@@ -542,6 +542,42 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       }
     }, 60000);
 
+    it('with draft/multiline in use too, BATCH - after a failure answers nothing more', async () => {
+      await setting('METADATA_BATCH_MAX_LINES', '3');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbfj', { caps: ['draft/multiline'] });
+        const keys = ['mb.j1', 'mb.j2', 'mb.j3', 'mb.j4'];
+        const mark = c.allParsedLines.length;
+        // The whole batch pipelined, its BATCH - included, as a client may send it.
+        const ref = openWith(c, '*', keys.map(k => `METADATA * SET ${k} :v`));
+        c.send(`BATCH -${ref}`);
+        await sync(c);
+        await sleep(2000);
+        const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+        expect(fails.map(m => m.params.slice(0, 3)), 'FAIL BATCH lines').toEqual([
+          ['BATCH', 'METADATA_BATCH_MAX_LINES', '3'],
+        ]);
+        expect(batchLinesSince(c, mark).filter(l => !/METADATA_BATCH_MAX_LINES/.test(l))).toEqual([]);
+        for (const k of keys) expect(await mdGet(c, k), k).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 60000);
+
+    it("multiline control: a failed multiline batch's BATCH - still gets FAIL BATCH NO_ACTIVE_BATCH", async () => {
+      const { c, nick } = await accountClient(await freshAccount(), 'mbfz', { caps: ['draft/multiline'] });
+      const ref = `m${uniqueId().slice(0, 6)}`;
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${ref} draft/multiline ${nick}`);
+      c.send(`@batch=${ref} PRIVMSG ${nick} :mbz-a`);
+      c.send(`@batch=${ref} NOTICE ${nick} :mbz-b`);   // mixed: the batch fails
+      c.send(`BATCH -${ref}`);
+      await sync(c);
+      const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+      expect(fails.map(m => m.params[1])).toEqual(['MULTILINE_INVALID', 'NO_ACTIVE_BATCH']);
+      expect(fails[1].params[2]).toBe(ref);
+    }, 60000);
+
     it('too many bytes: FAIL BATCH METADATA_BATCH_MAX_BYTES 200; nothing set', async () => {
       await setting('METADATA_BATCH_MAX_BYTES', '200');
       try {
