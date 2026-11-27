@@ -1408,5 +1408,21 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(fails[0]).toContain(` FAIL BATCH INVALID_REFTAG ${ref} `);
       expect(await mdGet(c, 'mb.r')).toBeNull();
     }, 60000);
+
+    /* A reference may not start with ':' (it would be read as the trailing
+     * parameter): the opening is refused INVALID_REFTAG, the reference not
+     * echoed ('*' in its place), no batch is open under it. */
+    it('an open whose reference starts with \':\' is refused INVALID_REFTAG *; a tagged SET sets nothing; its BATCH - answers nothing', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfc');
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +:x ${CAP} *`);
+      const f = await c.waitForParsedLine(isFailBatch, 10000);
+      expect(f.params, 'FAIL BATCH INVALID_REFTAG * :<description>')
+        .toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+      c.send('@batch=:x METADATA * SET mb.c :c');
+      await closeAnswersNothing(c, ':x');
+      expect(await mdGet(c, 'mb.c')).toBeNull();
+      expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'FAIL BATCH lines').toHaveLength(1);
+    }, 60000);
   });
 });

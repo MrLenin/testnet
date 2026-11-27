@@ -158,4 +158,98 @@ describe('multiline dead-batch swallowing', () => {
     expect(fail.params, 'FAIL BATCH UNKNOWN_TYPE * <type> :<description>')
       .toEqual(['BATCH', 'UNKNOWN_TYPE', '*', UNKNOWN, 'Unknown batch type']);
   });
+
+  /* A reference (or, in UNKNOWN_TYPE, a type) that cannot be sent whole as a
+   * middle parameter -- empty, starting with ':', holding a space, or longer
+   * than a reference may be (64) -- is not echoed: '*' stands in its place,
+   * so the reply line is neither cut short nor read with the wrong
+   * parameters.  A reference may not start with ':' (it would be read as the
+   * trailing parameter): such an opening is refused INVALID_REFTAG and no
+   * batch is open under it.  Each reply is asserted whole, description
+   * included (the line was not cut). */
+  const failBatch = (c: X3Client) => c.waitForParsedLine(
+    m => m.command === 'FAIL' && m.params[0] === 'BATCH',
+    10000
+  );
+  const longRef = `r${'x'.repeat(199)}`;   // 200 characters
+
+  it('T1 no client batch type in use: BATCH +:x <type> is answered UNKNOWN_TYPE * <type>', async () => {
+    const s = await mk('dbt1', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send('BATCH +:x foo');
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', '*', 'foo', 'Unknown batch type']);
+  });
+
+  it('T2 no client batch type in use: a 200-character reference is answered UNKNOWN_TYPE * <type>', async () => {
+    const s = await mk('dbt2', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send(`BATCH +${longRef} foo`);
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', '*', 'foo', 'Unknown batch type']);
+  });
+
+  it('T3 no client batch type in use: a type sent as a trailing parameter with a space is answered UNKNOWN_TYPE <ref> *', async () => {
+    const s = await mk('dbt3', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send('BATCH +x :a b');
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', 'x', '*', 'Unknown batch type']);
+  });
+
+  it('T4 draft/multiline in use: BATCH +:x draft/multiline is refused INVALID_REFTAG *, no batch open under it', async () => {
+    const s = await mk('dbt4', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    const w = await mk('dbt4w', ['batch', 'server-time', 'message-tags']);
+    const channel = uniqueChannel('dbt4');
+    s.send(`JOIN ${channel}`);
+    await s.waitForJoin(channel);
+    w.send(`JOIN ${channel}`);
+    await w.waitForJoin(channel);
+    await new Promise(r => setTimeout(r, 300));
+
+    s.clearRawBuffer();
+    s.send(`BATCH +:x draft/multiline ${channel}`);
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+
+    const leakId = uniqueId();
+    w.clearRawBuffer();
+    s.send(`@batch=:x PRIVMSG ${channel} :leaked ${leakId}`);
+    s.send('BATCH -:x');
+    const okId = uniqueId();
+    s.send(`PRIVMSG ${channel} :control ${okId}`);
+    await w.waitForParsedLine(
+      m => m.command === 'PRIVMSG' && (m.params[1] ?? '').includes(okId),
+      10000
+    );
+    expect(
+      lines(w).some(l => l.raw.includes(leakId)),
+      'a line of the refused batch reached the channel'
+    ).toBe(false);
+  });
+
+  it('T5 draft/multiline in use: an over-long reference is refused INVALID_REFTAG *', async () => {
+    const s = await mk('dbt5', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    const channel = uniqueChannel('dbt5');
+    s.send(`JOIN ${channel}`);
+    await s.waitForJoin(channel);
+    s.clearRawBuffer();
+    s.send(`BATCH +${longRef} draft/multiline ${channel}`);
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+  });
+
+  it('T5b draft/multiline in use: a reference sent as a trailing parameter with a space is refused INVALID_REFTAG *', async () => {
+    const s = await mk('dbt5b', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    s.clearRawBuffer();
+    s.send('BATCH :-a b');
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+  });
 });
