@@ -272,12 +272,14 @@ in this order:
    `SUB` and `UNSUB` commands;
 3. under `draft/metadata-3`, the synchronization described below.
 
-The parameter of both batches is the batch's target as the replies inside
-them name it: the target the client gave, except that a self target is named
-by the client's nickname when the batch is processed (or `*`, by a server that
-echoes `*` in its replies to a command sent to `*`). A self target names the
-connection, and the nickname the batch was opened on may by then be someone
-else's.
+The parameter of both batches is, for a channel, the channel as the client's
+`BATCH +` named it, and for a self target the client's nickname when the batch
+is processed (or `*`, by a server that echoes `*` in its replies to a command
+sent to `*`). A self target names the connection, and the nickname the batch
+was opened on may by then be someone else's. The replies inside a batch are
+those the commands would have been answered with alone, so each names its
+target as its own command spelled it, which may differ in case from the
+parameter.
 
 A batch of either type is sent only when the metadata batch held commands of
 its kind: a batch of `SET` commands only is answered with one `-set` batch, a
@@ -293,10 +295,11 @@ per `SET` command, in the order the commands were sent, and nothing else: a
 `761`, a `766` or a `FAIL METADATA` standard reply (or, under
 `draft/metadata-3`, a `461` for a malformed `SET`). In the `-sub` batch the
 replies to the `SUB` and `UNSUB` commands come in the order the commands were
-sent, and each reply that concerns a key names it. A command naming several keys is answered as it would be alone,
-which under `draft/metadata-2` can be one `770` or `771` reply per key, and
-there may be fewer replies than keys: a server may answer nothing to the
-`UNSUB` of a key the client was not subscribed to.
+sent, and each reply that concerns a key names it. A command naming several
+keys is answered as it would be alone, which under `draft/metadata-2` can be
+one `770` or `771` reply per key, and there may be fewer replies than keys: a
+server may answer nothing to the `UNSUB` of a key the client was not
+subscribed to.
 
 Servers MAY send the following inside the `-set` batch:
 
@@ -491,10 +494,11 @@ knows which kinds of command it sent, so it knows that a `-set` batch, a
 since at most one metadata batch is open at a time and answers come in the
 order batches were closed, the next `-set` and `-sub` batches it receives are
 that batch's. A labeled batch's answer is told by its label. The `-set` batch
-holds one reply per `SET` in the order sent, so the n-th reply answers the n-th `SET`; the replies in
-the `-sub` batch are matched by the key they name. A client should write only
-the keys that changed, not its whole set, both to stay within the limits and
-so that another device's concurrent change to a different key is left alone.
+holds one reply per `SET` in the order sent, so the n-th reply answers the
+n-th `SET`; the replies in the `-sub` batch are matched by the key they name.
+A client should write only the keys that changed, not its whole set, both to
+stay within the limits and so that another device's concurrent change to a
+different key is left alone.
 
 A client that is subscribed to keys it changes in a batch can also receive the
 metadata capability's notification for a changed key, as it would for a
