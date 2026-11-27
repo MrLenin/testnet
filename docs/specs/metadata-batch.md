@@ -198,9 +198,13 @@ After sending a metadata batch's closing `BATCH -` command, or after
 receiving a `FAIL BATCH` reply for it, clients MUST NOT send any further
 command tagged with its reference.
 
-Clients MUST NOT open another client batch, of this or any other type, on a
-connection while a metadata batch they opened on it has neither been ended
-with `BATCH -` nor failed.
+The [client batch][] framework forbids nested client batches ("clients may
+not send `BATCH` commands with a `batch` tag") and, once a batch is open, any
+message that is not part of it. This specification relaxes the second rule
+for other commands, as described next, but not for `BATCH`: clients MUST NOT
+open another client batch, of this or any other type, with or without a
+`batch` tag, on a connection while a metadata batch they opened on it has
+neither been ended with `BATCH -` nor failed.
 
 While a metadata batch is open a client MAY send other commands without its
 `batch` tag, other than opening another client batch; the server processes
@@ -591,7 +595,9 @@ discard a batch that is not ended within a reasonable time. A server may
 limit a connection to one open client batch, of any type. When the client
 opens another all the same (Sent by clients forbids it), the open metadata
 batch is then discarded; nothing of it is processed and no `-set` or `-sub`
-batch is sent. A batch is discarded the same way when the client stops using this
+batch is sent. A `BATCH` command tagged with the open batch's reference, a
+nested batch, is a command the batch may not hold and fails it
+(`METADATA_BATCH_INVALID`). A batch is discarded the same way when the client stops using this
 capability, the metadata capability or `batch` while it is open; a labeled
 batch discarded because the client stopped using one of those capabilities is
 answered with an `ACK` while labeled-response remains in use. A discarded
