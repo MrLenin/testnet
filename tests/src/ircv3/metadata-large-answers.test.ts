@@ -11,8 +11,8 @@
  *
  *  - a full batch (100 SETs of 280 bytes, about 36 KB of answer: under the
  *    send queue) is answered whole to a client that reads at a normal pace:
- *    100 761 lines inside one answering batch, and the client stays
- *    connected.  The five batches that store the 500 keys are those full
+ *    100 761 lines inside the -set child of one answering batch, and the
+ *    client stays connected.  The five batches that store the 500 keys are those full
  *    batches (each waits out the metadata batch cooldown the server reports
  *    with FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>).  A hard pin;
  *  - a client reading at a normal pace signs on holding those 500 keys and
@@ -75,6 +75,7 @@ import {
   uniqueNick, IRC_OPER, getKeycloakAdminToken, authenticateSaslPlain,
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
+import { answerOpenedBy, METADATA_BATCH_SET } from '../helpers/metadata-batch-answer.js';
 
 const CAP = 'evilnet.github.io/metadata-batch';
 const HUB = { host: process.env.HUB_CONTAINER_IP ?? '172.29.0.2', port: 6667 };
@@ -525,24 +526,26 @@ describe('metadata: large answers against a client send queue', () => {
           await sleep(secs * 1000 + 1100);
           continue;
         }
-        const id = first.params[0].slice(1);
-        await c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${id}`, 30000);
-        const all = c.allParsedLines.slice(mark);
-        const open = all.indexOf(first);
-        const close = all.findIndex(m => m.command === 'BATCH' && m.params[0] === `-${id}`);
-        const inner = all.slice(open + 1, close);
-        answer = { id, inner, bytes: all.slice(open, close + 1).reduce((n, m) => n + wire(m), 0) };
+        const a = await answerOpenedBy(c, mark, first, 30000);
+        const all = a.all;
+        const open = all.indexOf(a.open);
+        const close = all.indexOf(a.close);
+        // Whole: nothing between its BATCH + and BATCH - but its one -set
+        // child (BATCH + and BATCH -) and that child's replies.
+        expect(a.children.map(ch => ch.type), `batch ${b + 1}: children`).toEqual([METADATA_BATCH_SET]);
+        expect(close - open - 1, `batch ${b + 1}: lines inside`).toBe(BATCH_LINES + 2);
+        answer = { id: a.children[0].id, inner: a.set!, bytes: all.slice(open, close + 1).reduce((n, m) => n + wire(m), 0) };
       }
       expect(answer, `batch ${b + 1} answered`).not.toBeNull();
       const { id, inner, bytes } = answer!;
-      // Whole: nothing between its BATCH + and BATCH - but its 100 replies,
-      // each in it, in the order sent, with the value stored.
-      expect(inner.length, `batch ${b + 1}: lines inside`).toBe(BATCH_LINES);
+      // Its 100 replies, each in the -set child, in the order sent, with the
+      // value stored.
+      expect(inner.length, `batch ${b + 1}: replies in the -set child`).toBe(BATCH_LINES);
       expect(inner.every(m => m.command === '761' && m.tags.batch === id), `batch ${b + 1}: all 761 in it`).toBe(true);
       expect(inner.map(m => m.params[2])).toEqual(lines.map(l => l.split(' ')[1]));
       expect(inner.map(m => m.params[m.params.length - 1]))
         .toEqual(lines.map((_, j) => value(b * BATCH_LINES + j)));
-      console.log(`[large-answers] batch ${b + 1}: ${inner.length} x 761 in one batch, ${bytes} bytes on the wire`);
+      console.log(`[large-answers] batch ${b + 1}: ${inner.length} x 761 in the -set child, ${bytes} bytes on the wire`);
       seeded += inner.length;
     }
     await sync(c);   // still connected
