@@ -16,9 +16,10 @@ This is a vendored specification. It is not an IRCv3 Working Group document and
 has not been submitted to it.
 
 Every name this specification defines carries the `evilnet.github.io/` vendor
-prefix: the `evilnet.github.io/metadata-batch` capability and the
-`evilnet.github.io/metadata-batch`, `evilnet.github.io/metadata-batch-set` and
-`evilnet.github.io/metadata-batch-sub` batch types. Software implementing it
+prefix: the `evilnet.github.io/metadata-batch` capability and three batch
+types, the client's `evilnet.github.io/metadata-batch` and the server's
+`evilnet.github.io/metadata-batch-set` and
+`evilnet.github.io/metadata-batch-sub`. Software implementing it
 MUST NOT use an unprefixed or `draft/`-prefixed form of any of these names.
 
 The [client batch][] framework requires specifications that depend on it to be
@@ -80,8 +81,8 @@ order of capability negotiation is not significant and MUST NOT be enforced.
 The client's own batch is permitted by this specification's capability, as
 the [client batch][] framework provides: a client batch "does not depend on
 the `batch` capability, which is used for server-initiated batches only".
-`batch` is required because the answer to a metadata batch is a
-server-initiated batch holding nested batches. Once connection registration
+`batch` is required because the answer to a metadata batch is made of
+server-initiated batches. Once connection registration
 has completed, a server refuses a metadata batch opened by a client that has
 not negotiated `batch` as it refuses a batch type it does not support (see
 Capabilities); for such a client before registration, see Sent by clients.
@@ -94,7 +95,7 @@ This specification also uses the [client batch][], [message tags][] and
 This specification adds the `evilnet.github.io/metadata-batch` capability.
 
 Clients requesting this capability indicate that they are capable of sending
-the batch type described below and of handling the batch the server sends in
+the batch type described below and of handling the batches the server sends in
 answer.
 
 The capability MUST be advertised by servers with a REQUIRED value: a comma
@@ -142,16 +143,15 @@ capability.
 
 This specification adds three batch types:
 
-* `evilnet.github.io/metadata-batch`, sent by clients to carry `METADATA`
-  commands and by servers to carry the answer to such a batch;
-* `evilnet.github.io/metadata-batch-set`, sent by servers only, nested in an
-  answering batch, to carry the replies to its `SET` commands;
-* `evilnet.github.io/metadata-batch-sub`, sent by servers only, nested in an
-  answering batch, to carry the replies to its `SUB` and `UNSUB` commands.
+* `evilnet.github.io/metadata-batch`, sent by clients only, to carry `METADATA`
+  commands (a metadata batch);
+* `evilnet.github.io/metadata-batch-set`, sent by servers only, to carry the
+  replies to a metadata batch's `SET` commands;
+* `evilnet.github.io/metadata-batch-sub`, sent by servers only, to carry the
+  replies to a metadata batch's `SUB` and `UNSUB` commands.
 
-In addition to the base batch parameters (reference tag and type), a metadata
-batch has one additional parameter, the target. The two nested types have no
-additional parameters.
+In addition to the base batch parameters (reference tag and type), each of the
+three has one additional parameter, the target.
 
 #### Sent by clients
 
@@ -260,39 +260,40 @@ answering each of its commands.
 
 #### Sent by servers
 
-After processing a metadata batch, the server MUST answer with one batch of
-type `evilnet.github.io/metadata-batch` whose parameter is the target the
-client gave, except that a batch opened on the client's own nickname is
-answered with the client's nickname when the batch is processed: a self target
-names the connection, and the nickname it was opened on may by then be
-someone else's.
+Servers MUST NOT send a batch of type `evilnet.github.io/metadata-batch`.
+After processing a metadata batch, the server answers it with the following,
+in this order:
 
-The server answers metadata batches in the order they were closed; at most one
-metadata batch of a connection is open at a time.
-
-The answering batch holds nothing but the following, each carrying the
-answering batch's `batch` tag, in this order:
-
-1. if the client's batch held at least one `SET` command, one
+1. if the batch held at least one `SET` command, one
    `evilnet.github.io/metadata-batch-set` batch holding the replies to the
    `SET` commands;
-2. if the client's batch held at least one `SUB` or `UNSUB` command, one
+2. if the batch held at least one `SUB` or `UNSUB` command, one
    `evilnet.github.io/metadata-batch-sub` batch holding the replies to the
    `SUB` and `UNSUB` commands;
 3. under `draft/metadata-3`, the synchronization described below.
 
-A nested batch of either type is present only when the client's batch held
-commands of its kind: the answer to a batch of `SET` commands only holds one
-`-set` batch, the answer to a batch of `SUB` and `UNSUB` commands only holds
-one `-sub` batch, and the answer to an empty batch is an empty batch.
+The parameter of both batches is the batch's target as the replies inside
+them name it: the target the client gave, except that a self target is named
+by the client's nickname when the batch is processed (or `*`, by a server that
+echoes `*` in its replies to a command sent to `*`). A self target names the
+connection, and the nickname the batch was opened on may by then be someone
+else's.
+
+A batch of either type is sent only when the metadata batch held commands of
+its kind: a batch of `SET` commands only is answered with one `-set` batch, a
+batch of `SUB` and `UNSUB` commands only with one `-sub` batch, and a batch
+with no commands with nothing (see Labeled response for a labeled one). The
+server answers metadata batches in the order they were closed; at most one
+metadata batch of a connection is open at a time. The answer to a labeled
+metadata batch is wrapped as Labeled response describes; otherwise the `-set`
+and `-sub` batches are not nested in any batch.
 
 Matching replies to commands. The `-set` batch MUST hold exactly one reply
-per `SET` command, in the order the commands were sent: a `761`, a `766` or a
-`FAIL METADATA` standard reply (or, under `draft/metadata-3`, a `461` for a
-malformed `SET`). Any other line in it, such as a `MODE` described below, is
-not a reply. In the `-sub` batch the replies to the `SUB` and `UNSUB` commands
-come in the order the commands were sent, and each reply that concerns a key
-names it. A command naming several keys is answered as it would be alone,
+per `SET` command, in the order the commands were sent, and nothing else: a
+`761`, a `766` or a `FAIL METADATA` standard reply (or, under
+`draft/metadata-3`, a `461` for a malformed `SET`). In the `-sub` batch the
+replies to the `SUB` and `UNSUB` commands come in the order the commands were
+sent, and each reply that concerns a key names it. A command naming several keys is answered as it would be alone,
 which under `draft/metadata-2` can be one `770` or `771` reply per key, and
 there may be fewer replies than keys: a server may answer nothing to the
 `UNSUB` of a key the client was not subscribed to.
@@ -303,42 +304,31 @@ Servers MAY send the following inside the `-set` batch:
 * `766 RPL_KEYNOTSET`
 * `461 ERR_NEEDMOREPARAMS` (`draft/metadata-3`)
 * `FAIL METADATA` standard replies
-* a line other than a reply or a notification of the metadata capability
-  that the server sends the client as a direct consequence of one of the
-  `SET` commands (for example a `MODE` for a key the server keeps in step
-  with a user mode)
 
-the following inside the `-sub` batch:
+and the following inside the `-sub` batch:
 
 * `770 RPL_METADATASUBOK`
 * `771 RPL_METADATAUNSUBOK`
 * `461 ERR_NEEDMOREPARAMS` (`draft/metadata-3`)
 * `FAIL METADATA`, `WARN METADATA` and `NOTE METADATA` standard replies
 
-and the following directly inside the answering batch, after the `-sub`
-batch (`draft/metadata-3`), as described under synchronization below:
-
-* one `774 ERR_METADATASYNCLATER` with `*ALL` as its target, or
-* one nested `metadata` batch with `*ALL` as its parameter
-
-and MUST NOT send anything else in any of them, in particular not the
-metadata capability's rate-limit reply. Clients process a line of the last
-kind listed for the `-set` batch as they would outside a batch.
+and MUST NOT send anything else in either of them, in particular not the
+metadata capability's rate-limit reply.
 
 A malformed `SET`, `SUB` or `UNSUB` (one with no key, for example) is
-answered as it would be alone, in the nested batch of its kind.
+answered as it would be alone, in the batch of its kind.
 
 Notifications the metadata capability sends for changes the batch made, the
-sending client's own among them, are not part of the answering batch, MUST NOT
-carry its `batch` tag or that of a batch nested in it, and MAY arrive before,
-between or after its lines.
+sending client's own among them, are not part of the answer, MUST NOT carry
+the `batch` tag of the `-set` or `-sub` batch, and MAY arrive before, between
+or after their lines.
 
-A standard reply inside the answering batch is the reply to one `METADATA`
+A standard reply inside the `-set` or `-sub` batch is the reply to one `METADATA`
 command of the client's batch and keeps the class (`FAIL`, `WARN` or `NOTE`)
 the metadata capability gives it for that command. It does not mean the batch
 failed.
 
-Servers MUST NOT use any of these three batch types for any other purpose.
+Servers MUST NOT use the `-set` or `-sub` batch type for any other purpose.
 
 #### Synchronization after subscribing
 
@@ -346,8 +336,8 @@ Where the metadata capability makes synchronization after a subscription
 optional, as `draft/metadata-2` does, it remains optional here. Under
 `draft/metadata-2`, the current values a server sends after a subscription
 are ordinary `METADATA` messages and are not replies to a command of the
-batch. The server MUST send them after the answering batch's closing `BATCH`.
-A `774` sent for the same reason is likewise sent after the answering batch,
+batch. The server MUST send them after the `-sub` batch's closing `BATCH`.
+A `774` sent for the same reason is likewise sent after the `-sub` batch,
 once for each concrete target. `*ALL` is not used.
 
 `draft/metadata-3` requires the server to synchronize after a `SUB` command
@@ -356,12 +346,11 @@ or a `774` reply with `*ALL` as its target. In a metadata batch the server
 MUST NOT do so once per `SUB` command. If, after the last command of the
 batch, the client is subscribed to at least one key it was not subscribed to
 when processing began, a `draft/metadata-3` server MUST synchronize exactly
-once, for those keys. The synchronization comes after the `-sub` batch and
-directly inside the answering batch, as either one nested `metadata` batch
-with `*ALL` as its parameter or one `774` with `*ALL` as its target. Otherwise
-it MUST NOT synchronize. For a labeled metadata batch, the answering batch
-takes the place of the `labeled-response` batch in which `draft/metadata-3`
-nests the `metadata` batch of a labeled stand-alone `SUB`.
+once, for those keys. The synchronization comes after the `-sub` batch and is
+sent as that capability sends the synchronization of a `SUB`: one `metadata`
+batch with `*ALL` as its parameter or one `774` with `*ALL` as its target (for
+a labeled metadata batch, inside its labeled response, as for a labeled
+`SUB`). Otherwise it MUST NOT synchronize.
 
 ### Errors
 
@@ -399,7 +388,7 @@ batch's time ran out.
 
 When a server sends any of these, or any other `FAIL BATCH` reply for the
 batch, it MUST discard the whole batch. None of its commands is processed, no
-answering batch is sent, and, unless the client has opened another client
+`-set` or `-sub` batch is sent, and, unless the client has opened another client
 batch in between (which Sent by clients forbids), the server sends nothing
 more in reply to the `BATCH -` command that ends it (see Labeled response for
 a label on that command).
@@ -421,8 +410,8 @@ These replies concern the batch as a whole, which is what `FAIL` means in the
 [standard replies][] framework: the `BATCH` could not be carried out at all. A
 command that is well formed but is refused for its own reasons (an invalid
 key, a key limit reached, missing permission, too many subscriptions) is
-reported inside the answering batch, in the nested batch of its kind, and does
-not fail the batch.
+reported in the `-set` or `-sub` batch, as its kind is, and does not fail the
+batch.
 
 ## Interaction with other specifications
 
@@ -434,15 +423,18 @@ metadata batch.
 ### Labeled response ([spec][labeled response])
 
 A client that wants a labeled response sends the `label` tag on the opening
-`BATCH` command of its metadata batch. The server MUST include that label on
-the opening `BATCH` command of its answering batch, or on the `FAIL BATCH`
-reply if the batch fails. The server MUST NOT include the label on the
-batches nested in the answering batch or on the replies inside them.
+`BATCH` command of its metadata batch. The answer to the batch (Sent by
+servers) is then the response to that labeled command and follows
+[labeled response][labeled response] as any response does: a
+`labeled-response` batch carrying the label, holding the answer, when it is
+more than one message; the label on the answer's one message (a lone `-set` or
+`-sub` batch carries it on its opening `BATCH`) when it is one; an `ACK` when
+the batch held no commands. A batch that fails carries the label on its
+`FAIL BATCH` reply.
 
 Clients SHOULD NOT send a label on the closing `BATCH -` command. A server
 does not send a labeled response for that label when it processes the batch:
-the label is not the batch's, and it appears neither on the answering batch
-nor on any reply inside it. When the batch failed before its closing
+the label is not the batch's, and it appears nowhere in the answer. When the batch failed before its closing
 `BATCH -`, that command produces no reply, and a labeled one is acknowledged
 as [labeled response][labeled response] requires for such a command (an
 `ACK`).
@@ -492,17 +484,23 @@ synchronization later, as that specification describes. A client that keeps
 hundreds of keys receives all of them at once during registration; it should
 read its connection promptly while it registers.
 
-Because a batch is not a transaction, a client must read the answering batch
-to learn which keys were stored. The `-set` batch holds one reply per `SET`
-in the order sent, so the n-th reply answers the n-th `SET`; the replies in
+Because a batch is not a transaction, a client must read the answer to learn
+which keys were stored. The answer has no enclosing batch of its own: a client
+knows which kinds of command it sent, so it knows that a `-set` batch, a
+`-sub` batch or both are coming (or nothing, for an empty unlabeled batch), and
+since at most one metadata batch is open at a time and answers come in the
+order batches were closed, the next `-set` and `-sub` batches it receives are
+that batch's. A labeled batch's answer is told by its label. The `-set` batch
+holds one reply per `SET` in the order sent, so the n-th reply answers the n-th `SET`; the replies in
 the `-sub` batch are matched by the key they name. A client should write only
 the keys that changed, not its whole set, both to stay within the limits and
 so that another device's concurrent change to a different key is left alone.
 
 A client that is subscribed to keys it changes in a batch can also receive the
 metadata capability's notification for a changed key, as it would for a
-single command. Such a notification is not part of the answering batch,
-carries no `batch` tag, and can arrive before, between or after its lines.
+single command. Such a notification is not part of the answer, carries no
+`batch` tag of the answer's, and can arrive before, between or after its
+lines.
 
 When the capability is not available, the same commands sent one at a time
 have the same effect, more slowly.
@@ -555,7 +553,7 @@ ordinary commands. Sent by clients forbids opening a batch while another is
 open for this reason.
 
 Consider the size of what a full batch causes the server to send. The
-answering batch holds one reply per `SET` command, each repeating the key
+`-set` batch holds one reply per `SET` command, each repeating the key
 and the value; a `SUB` or `UNSUB` command naming several keys can be answered
 with one reply per key, so the answer to such a batch grows with the number
 of keys it names rather than with its bytes. Every connection that is
@@ -579,8 +577,8 @@ produce the burst at the pace the client reads it.
 
 Keep in mind that a client may send an entire batch at once.
 
-The [metadata][] specification's own advice applies to the answering batch as
-it does to a `metadata` batch: a server with a traditional send queue should
+The [metadata][] specification's own advice applies to the `-set` and `-sub`
+batches as it does to a `metadata` batch: a server with a traditional send queue should
 make sure it does not disconnect a client over a large batch, for example by
 producing the batch at the pace the client reads it.
 
@@ -588,15 +586,15 @@ A batch left open holds its commands in memory until it ends. Servers should
 discard a batch that is not ended within a reasonable time. A server may
 limit a connection to one open client batch, of any type. When the client
 opens another all the same (Sent by clients forbids it), the open metadata
-batch is then discarded; nothing of it is processed and no answering batch is
-sent. A batch is discarded the same way when the client stops using this
+batch is then discarded; nothing of it is processed and no `-set` or `-sub`
+batch is sent. A batch is discarded the same way when the client stops using this
 capability, the metadata capability or `batch` while it is open; a labeled
 batch discarded because the client stopped using one of those capabilities is
 answered with an `ACK` while labeled-response remains in use. A discarded
 batch did not fail, so the rule in Errors does not apply to it: a command
 tagged with its reference that arrives later may be processed as an ordinary
 command. The same holds for its closing `BATCH -`: the server no longer knows
-the reference and sends no answering batch. It answers the command as it
+the reference and sends no `-set` or `-sub` batch. It answers the command as it
 answers a `BATCH -` that names no open client batch, for which this
 specification defines no reply; a server that implements other client batch
 types may send the error it uses for them. Such a reply does not mean the
@@ -677,20 +675,17 @@ Writing several keys, one of them refused
     Client: @batch=s1 METADATA * SET example.org/old-setting
     Client: BATCH -s1
 
-    Server: :irc.example.com BATCH +Zq3 evilnet.github.io/metadata-batch *
-    Server: @batch=Zq3 :irc.example.com BATCH +Zq4 evilnet.github.io/metadata-batch-set
+    Server: :irc.example.com BATCH +Zq4 evilnet.github.io/metadata-batch-set nick
     Server: @batch=Zq4 :irc.example.com 761 nick nick example.org/theme * :dark
     Server: @batch=Zq4 :irc.example.com 761 nick nick example.org/font-size * :14
     Server: @batch=Zq4 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
     Server: @batch=Zq4 :irc.example.com 766 nick nick example.org/old-setting :key not set
-    Server: @batch=Zq3 :irc.example.com BATCH -Zq4
-    Server: :irc.example.com BATCH -Zq3
+    Server: :irc.example.com BATCH -Zq4
 
 The two valid keys were stored and the old key, which was set before, was
 removed. The invalid key did not stop the commands after it. The batch held
-only `SET` commands, so the answer holds only a `-set` batch, with one reply
-per `SET` in the order sent; both of its `BATCH` lines carry the answering
-batch's `batch` tag, as nested batches do.
+only `SET` commands, so the answer is one `-set` batch, named by the client's
+nickname, with one reply per `SET` in the order sent.
 
 ---
 
@@ -702,17 +697,16 @@ Writing several keys on a `draft/metadata-3` server
     Client: @batch=s10 METADATA * SET example.org/never-set
     Client: BATCH -s10
 
-    Server: :irc.example.com BATCH +Wd2 evilnet.github.io/metadata-batch *
-    Server: @batch=Wd2 :irc.example.com BATCH +Wd3 evilnet.github.io/metadata-batch-set
+    Server: :irc.example.com BATCH +Wd3 evilnet.github.io/metadata-batch-set *
     Server: @batch=Wd3 :irc.example.com 761 nick * example.org/theme * :dark
     Server: @batch=Wd3 :irc.example.com FAIL METADATA INVALID_KEY $bad :Invalid key
     Server: @batch=Wd3 :irc.example.com 766 nick * example.org/never-set :Key not set
-    Server: @batch=Wd2 :irc.example.com BATCH -Wd3
-    Server: :irc.example.com BATCH -Wd2
+    Server: :irc.example.com BATCH -Wd3
 
 These are `draft/metadata-3`'s reply shapes: an invalid key is `INVALID_KEY`,
 and removing a key that was not set succeeds with a `766`. The server in this
-example echoes `*` as the target of the replies.
+example echoes `*` as the target of the replies, and so names the `-set`
+batch `*`.
 
 ---
 
@@ -723,15 +717,13 @@ Subscribing after registration
     Client: @batch=c1 METADATA * SUB example.org/sounds example.org/notify
     Client: BATCH -c1
 
-    Server: :irc.example.com BATCH +k8P evilnet.github.io/metadata-batch *
-    Server: @batch=k8P :irc.example.com BATCH +k8Q evilnet.github.io/metadata-batch-sub
+    Server: :irc.example.com BATCH +k8Q evilnet.github.io/metadata-batch-sub nick
     Server: @batch=k8Q :irc.example.com 770 nick example.org/theme
     Server: @batch=k8Q :irc.example.com 770 nick example.org/font-size
     Server: @batch=k8Q :irc.example.com 770 nick example.org/layout
     Server: @batch=k8Q :irc.example.com 770 nick example.org/sounds
     Server: @batch=k8Q :irc.example.com 770 nick example.org/notify
-    Server: @batch=k8P :irc.example.com BATCH -k8Q
-    Server: :irc.example.com BATCH -k8P
+    Server: :irc.example.com BATCH -k8Q
 
 ---
 
@@ -742,33 +734,26 @@ Subscribing on a `draft/metadata-3` server, which must synchronize after `SUB`
     Client: @batch=c2 METADATA * SUB example.org/sounds
     Client: BATCH -c2
 
-    Server: :irc.example.com BATCH +h2R evilnet.github.io/metadata-batch *
-    Server: @batch=h2R :irc.example.com BATCH +h2S evilnet.github.io/metadata-batch-sub
+    Server: :irc.example.com BATCH +h2S evilnet.github.io/metadata-batch-sub nick
     Server: @batch=h2S :irc.example.com 770 nick example.org/theme
     Server: @batch=h2S :irc.example.com 770 nick example.org/font-size
     Server: @batch=h2S :irc.example.com 770 nick example.org/sounds
-    Server: @batch=h2R :irc.example.com BATCH -h2S
-    Server: @batch=h2R :irc.example.com 774 nick *ALL 0 :Try again later
-    Server: :irc.example.com BATCH -h2R
+    Server: :irc.example.com BATCH -h2S
+    Server: :irc.example.com 774 nick *ALL 0 :Try again later
 
-One synchronization reply for the whole batch, after the `-sub` batch and
-directly inside the answering batch. The server could instead have sent one
-nested `metadata` batch with `*ALL` there:
+One synchronization reply for the whole batch, after the `-sub` batch, sent
+as `draft/metadata-3` sends it for a `SUB`. The server could instead have sent
+one `metadata` batch with `*ALL` there:
 
-    Server: :irc.example.com BATCH +h3S evilnet.github.io/metadata-batch *
-    Server: @batch=h3S :irc.example.com BATCH +h3T evilnet.github.io/metadata-batch-sub
+    Server: :irc.example.com BATCH +h3T evilnet.github.io/metadata-batch-sub nick
     Server: @batch=h3T :irc.example.com 770 nick example.org/theme
     Server: @batch=h3T :irc.example.com 770 nick example.org/font-size
     Server: @batch=h3T :irc.example.com 770 nick example.org/sounds
-    Server: @batch=h3S :irc.example.com BATCH -h3T
-    Server: @batch=h3S :irc.example.com BATCH +y6 metadata *ALL
+    Server: :irc.example.com BATCH -h3T
+    Server: :irc.example.com BATCH +y6 metadata *ALL
     Server: @batch=y6 :irc.example.com 761 nick nick example.org/theme * :dark
     Server: @batch=y6 :irc.example.com 761 nick othernick example.org/sounds * :off
-    Server: @batch=h3S :irc.example.com BATCH -y6
-    Server: :irc.example.com BATCH -h3S
-
-Every inner `BATCH` line carries the `batch` tag of the batch it is nested
-in, as nested batches do.
+    Server: :irc.example.com BATCH -y6
 
 ---
 
@@ -778,12 +763,10 @@ Unsubscribing
     Client: @batch=u1 METADATA * UNSUB example.org/sounds example.org/notify
     Client: BATCH -u1
 
-    Server: :irc.example.com BATCH +p0V evilnet.github.io/metadata-batch *
-    Server: @batch=p0V :irc.example.com BATCH +p0W evilnet.github.io/metadata-batch-sub
+    Server: :irc.example.com BATCH +p0W evilnet.github.io/metadata-batch-sub nick
     Server: @batch=p0W :irc.example.com 771 nick example.org/sounds
     Server: @batch=p0W :irc.example.com 771 nick example.org/notify
-    Server: @batch=p0V :irc.example.com BATCH -p0W
-    Server: :irc.example.com BATCH -p0V
+    Server: :irc.example.com BATCH -p0W
 
 The client was subscribed to both keys.
 
@@ -798,21 +781,19 @@ Setting and subscribing in one batch
     Client: @batch=m1 METADATA * UNSUB example.org/never-subscribed
     Client: BATCH -m1
 
-    Server: :irc.example.com BATCH +Rb7 evilnet.github.io/metadata-batch *
-    Server: @batch=Rb7 :irc.example.com BATCH +Rb8 evilnet.github.io/metadata-batch-set
+    Server: :irc.example.com BATCH +Rb8 evilnet.github.io/metadata-batch-set nick
     Server: @batch=Rb8 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
     Server: @batch=Rb8 :irc.example.com 761 nick nick example.org/theme * :dark
-    Server: @batch=Rb7 :irc.example.com BATCH -Rb8
-    Server: @batch=Rb7 :irc.example.com BATCH +Rb9 evilnet.github.io/metadata-batch-sub
+    Server: :irc.example.com BATCH -Rb8
+    Server: :irc.example.com BATCH +Rb9 evilnet.github.io/metadata-batch-sub nick
     Server: @batch=Rb9 :irc.example.com 770 nick example.org/layout
     Server: @batch=Rb9 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
-    Server: @batch=Rb7 :irc.example.com BATCH -Rb9
-    Server: :irc.example.com BATCH -Rb7
+    Server: :irc.example.com BATCH -Rb9
 
 The `SET` commands were processed first, though the `SUB` was sent before
 them. The two `FAIL METADATA KEY_INVALID $bad` replies are told apart by the
-nested batch they are in: the first answers the first `SET`, the second the
-`SUB`. The `UNSUB` of a key the client was not subscribed to was answered with
+batch they are in: the first answers the first `SET`, the second the `SUB`.
+The `UNSUB` of a key the client was not subscribed to was answered with
 nothing by this server.
 
 ---
@@ -821,15 +802,34 @@ A labeled batch
 
     Client: @label=abc BATCH +s2 evilnet.github.io/metadata-batch *
     Client: @batch=s2 METADATA * SET example.org/theme :light
+    Client: @batch=s2 METADATA * SUB example.org/theme
     Client: BATCH -s2
 
-    Server: @label=abc :irc.example.com BATCH +m4T evilnet.github.io/metadata-batch *
-    Server: @batch=m4T :irc.example.com BATCH +m4U evilnet.github.io/metadata-batch-set
+    Server: @label=abc :irc.example.com BATCH +m4T labeled-response
+    Server: @batch=m4T :irc.example.com BATCH +m4U evilnet.github.io/metadata-batch-set nick
     Server: @batch=m4U :irc.example.com 761 nick nick example.org/theme * :light
     Server: @batch=m4T :irc.example.com BATCH -m4U
+    Server: @batch=m4T :irc.example.com BATCH +m4V evilnet.github.io/metadata-batch-sub nick
+    Server: @batch=m4V :irc.example.com 770 nick example.org/theme
+    Server: @batch=m4T :irc.example.com BATCH -m4V
     Server: :irc.example.com BATCH -m4T
 
-The label is on the answering batch's opening `BATCH` only.
+The answer is two messages, so it is a `labeled-response` batch carrying the
+label, with the two batches nested in it.
+
+---
+
+A labeled batch of `SET` commands only
+
+    Client: @label=abd BATCH +s15 evilnet.github.io/metadata-batch *
+    Client: @batch=s15 METADATA * SET example.org/theme :light
+    Client: BATCH -s15
+
+    Server: @label=abd :irc.example.com BATCH +m5U evilnet.github.io/metadata-batch-set nick
+    Server: @batch=m5U :irc.example.com 761 nick nick example.org/theme * :light
+    Server: :irc.example.com BATCH -m5U
+
+The answer is one message, the `-set` batch, which carries the label itself.
 
 ---
 
@@ -852,11 +852,14 @@ An empty batch
     Client: BATCH +s12 evilnet.github.io/metadata-batch *
     Client: BATCH -s12
 
-    Server: :irc.example.com BATCH +e5L evilnet.github.io/metadata-batch *
-    Server: :irc.example.com BATCH -e5L
+The server sends nothing in answer. The batch is processed like any other
+batch all the same: the server may refuse the next batch for a time, as after
+any batch it processed. Labeled, it is answered with an `ACK`:
 
-It holds no nested batch. It is processed like any other batch: the server
-may refuse the next batch for a time, as after any batch it processed.
+    Client: @label=ghi BATCH +s14 evilnet.github.io/metadata-batch *
+    Client: BATCH -s14
+
+    Server: @label=ghi :irc.example.com ACK
 
 ---
 
@@ -867,12 +870,10 @@ Setting keys on a channel
     Client: @batch=s3 METADATA #channel SET avatar :https://example.org/c.png
     Client: BATCH -s3
 
-    Server: :irc.example.com BATCH +b7N evilnet.github.io/metadata-batch #channel
-    Server: @batch=b7N :irc.example.com BATCH +b7O evilnet.github.io/metadata-batch-set
+    Server: :irc.example.com BATCH +b7O evilnet.github.io/metadata-batch-set #channel
     Server: @batch=b7O :irc.example.com 761 nick #channel display-name * :The Channel
     Server: @batch=b7O :irc.example.com 761 nick #channel avatar * :https://example.org/c.png
-    Server: @batch=b7N :irc.example.com BATCH -b7O
-    Server: :irc.example.com BATCH -b7N
+    Server: :irc.example.com BATCH -b7O
 
 ---
 
