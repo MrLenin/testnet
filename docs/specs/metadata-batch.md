@@ -81,9 +81,10 @@ The client's own batch is permitted by this specification's capability, as
 the [client batch][] framework provides: a client batch "does not depend on
 the `batch` capability, which is used for server-initiated batches only".
 `batch` is required because the answer to a metadata batch is a
-server-initiated batch holding nested batches. A server refuses a metadata
-batch opened by a client that has not negotiated `batch` as it refuses a batch
-type it does not support (see Capabilities).
+server-initiated batch holding nested batches. Once connection registration
+has completed, a server refuses a metadata batch opened by a client that has
+not negotiated `batch` as it refuses a batch type it does not support (see
+Capabilities); for such a client before registration, see Sent by clients.
 
 This specification also uses the [client batch][], [message tags][] and
 [standard replies][] frameworks.
@@ -125,11 +126,12 @@ covers only the message texts.
 
 Servers MAY change these values at any time and announce the change with
 `CAP NEW`, as for any capability value. Servers MAY also stop offering the
-capability, and announce that with `CAP DEL`. A client that opens a metadata
-batch while the capability is not offered (for example a client that did not
-negotiate [`cap-notify`][cap-notify] and so was not told), or that has not
-negotiated `batch`, is answered as for any batch type the server does not
-support, with `FAIL BATCH UNKNOWN_TYPE`.
+capability, and announce that with `CAP DEL`. A client that, after
+connection registration has completed, opens a metadata batch while the
+capability is not offered (for example a client that did not negotiate
+[`cap-notify`][cap-notify] and so was not told), or without having negotiated
+`batch`, is answered as for any batch type the server does not support, with
+`FAIL BATCH UNKNOWN_TYPE`.
 
 Servers SHOULD NOT offer this capability while they offer no metadata
 capability.
@@ -182,7 +184,13 @@ kinds MAY be mixed in one batch; the order in which the server processes them
 is described below. A batch MAY be empty.
 
 Clients MUST NOT open a metadata batch before connection registration has
-completed.
+completed. A server refuses such an opening from a client that has
+negotiated this capability, a metadata capability and `batch` (see Errors).
+A client that has not negotiated `batch` is not using metadata batches: before
+registration has completed, a server MAY ignore its opening `BATCH` without
+a reply and process the commands tagged with its reference as the ordinary
+commands they are, without the tag's meaning (a `SET` the metadata capability
+accepts before registration is then applied).
 
 After sending a metadata batch's closing `BATCH -` command, or after
 receiving a `FAIL BATCH` reply for it, clients MUST NOT send any further
@@ -372,13 +380,15 @@ notify clients of errors with a metadata batch as a whole. The command is
 * `METADATA_BATCH_INVALID`: any other error, including an opening `BATCH`
   that has no target or whose target is not `*`, the client's own nickname or
   a valid channel name, an opening `BATCH` sent before connection
-  registration has completed, a command in the batch that is not one of those
-  listed above, and a line received while the batch is open that was too long
-  for the server to read whole
+  registration has completed by a client that has negotiated `batch` (see
+  Sent by clients for one that has not), a command in the batch that is not
+  one of those listed above, and a line received while the batch is open that
+  was too long for the server to read whole
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
 uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (the
-capability is not offered, or the client has not negotiated `batch`),
+capability is not offered, or a client whose connection registration has
+completed has not negotiated `batch`),
 `RATE_LIMIT_EXCEEDED <reference>` (the client has
 opened more batches in a period than the server allows) and
 `TIMEOUT <reference>` (the batch was not ended in time). A server that looks
@@ -872,7 +882,7 @@ failed.
 
 ---
 
-A client that has not negotiated `batch`
+A registered client that has not negotiated `batch`
 
     Client: CAP REQ :message-tags draft/metadata-2 evilnet.github.io/metadata-batch
     ...
