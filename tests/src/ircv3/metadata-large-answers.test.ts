@@ -60,7 +60,8 @@
  * Settings changed and put back in afterAll (every RESET sent first, then
  * each read back with GET): METADATA_MAX_KEYS (500 here; the batch's SETs
  * need it), CONNEXIT_NOTICES (on here, so the oper sees an exit and its
- * reason), METADATA_BATCH_COOLDOWN_DISCOUNT (lowered, see COOLDOWN_DISCOUNT).  The account is a fresh Keycloak user; its keys are cleared and
+ * reason), METADATA_BATCH_COOLDOWN_DISCOUNT (lowered, see COOLDOWN_DISCOUNT).
+ * The account is a fresh Keycloak user; its keys are cleared and
  * the user deleted in afterAll.  The clearing client could itself be dropped
  * by the sign-on burst it would receive, so it asks for no metadata
  * capability before registering (no own-metadata batch at sign-on: that is
@@ -99,7 +100,9 @@ const value = (i: number): string =>
  * eight minutes; beforeAll lowers the discount to COOLDOWN_DISCOUNT for the
  * run (the case waits out whatever the server reports), afterAll puts it
  * back. */
-const COOLDOWN_DISCOUNT = 5;   // 11 s after each batch
+// 2 s after each batch: (2 + 30400/128) x 1 / 100.  A cooldown that rounded to
+// 0 would start none and the waits below would simply not happen.
+const COOLDOWN_DISCOUNT = 1;
 const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
 
 /** The continuous-reader cases: the receive buffer asked for (the kernel

@@ -1555,17 +1555,27 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     it('flood: on a fake-lagged class a batch of 100 SETs is answered within 5 s of its close; five in a row, each after the cooldown of the one before, within four cooldowns and five answers', async () => {
       const { c } = await accountClient(await freshAccount(), 'mbfd', { port: LAG_PORT });
       const lines = Array.from({ length: 100 }, (_, i) => `SET mb.d${i % 10} :v${i}`);
-      const cooldown = cooldownSeconds(countedBytes(lines));
-      const start = Date.now();
-      for (let i = 0; i < 5; i++) {
-        let closed = 0;
-        const a = await runBatch(c, '*', lines, { beforeClose: async () => { closed = Date.now(); } });
-        expect(Date.now() - closed, `batch ${i + 1}: answered within 5 s of its close`).toBeLessThanOrEqual(5000);
-        expect(a.set!.filter(m => m.command === '761').length, `batch ${i + 1}`).toBe(100);
-        if (i < 4) await sleep(cooldown * 1000 + 1100);
+      // What this case proves is not the price: the discount is lowered so
+      // that the waits between the five batches are short (at the default
+      // they would be cooldownSeconds(bytes) of about 10 s each).
+      const discount = 10;
+      const cooldown = cooldownSeconds(countedBytes(lines), discount);
+      expect(cooldown, 'a cooldown to wait out at this discount').toBeGreaterThanOrEqual(1);
+      try {
+        await setting('METADATA_BATCH_COOLDOWN_DISCOUNT', String(discount));
+        const start = Date.now();
+        for (let i = 0; i < 5; i++) {
+          let closed = 0;
+          const a = await runBatch(c, '*', lines, { beforeClose: async () => { closed = Date.now(); } });
+          expect(Date.now() - closed, `batch ${i + 1}: answered within 5 s of its close`).toBeLessThanOrEqual(5000);
+          expect(a.set!.filter(m => m.command === '761').length, `batch ${i + 1}`).toBe(100);
+          if (i < 4) await sleep(cooldown * 1000 + 1100);
+        }
+        // Four waits of cooldown + 1.1 s, five answers of at most 5 s, and 5 s of slack.
+        expect(Date.now() - start, 'five batches').toBeLessThanOrEqual(4 * (cooldown * 1000 + 1100) + 5 * 5000 + 5000);
+      } finally {
+        await reset('METADATA_BATCH_COOLDOWN_DISCOUNT');
       }
-      // Four waits of cooldown + 1.1 s, five answers of at most 5 s, and 5 s of slack.
-      expect(Date.now() - start, 'five batches').toBeLessThanOrEqual(4 * (cooldown * 1000 + 1100) + 5 * 5000 + 5000);
     }, 120000);
 
     it('flood: 20 untagged METADATA SETs sent while a batch is open are held back as with none open', async () => {
