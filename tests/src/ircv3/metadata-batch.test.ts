@@ -65,14 +65,14 @@
  * does not reach the client that took that nick; the answer names the
  * nick now).
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
   createClientOnServer, createRawSocketClient, RawSocketClient, PRIMARY_SERVER, SECONDARY_SERVER, uniqueId,
   uniqueNick, uniqueChannel, IRC_OPER, getKeycloakAdminToken, authenticateSaslPlain,
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import {
-  MetadataBatchAnswer, answerOpenedBy, awaitMetadataBatchAnswer, METADATA_BATCH_SET, METADATA_BATCH_SUB,
+  MetadataBatchAnswer, awaitMetadataBatchAnswer, METADATA_BATCH_SET, METADATA_BATCH_SUB,
 } from '../helpers/metadata-batch-answer.js';
 
 const CAP = 'evilnet.github.io/metadata-batch';
@@ -351,7 +351,13 @@ const BATCH_CAPS = ['batch', 'draft/metadata-2', 'labeled-response', CAP, 'sasl'
 type Msg = Awaited<ReturnType<RawSocketClient['waitForParsedLine']>>;
 
 describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', () => {
+  /** The connections the running case opened: closed when it ends (afterEach),
+   * so the file never holds more than one case's connections from this host --
+   * the lag port's class allows 50 per host (data/ircd.conf, maxlinks). */
   const mine: RawSocketClient[] = [];
+  /** Connections a beforeAll opens for a whole describe (the oper below):
+   * closed in afterAll. */
+  const shared: RawSocketClient[] = [];
   const created: string[] = [];   // Keycloak users afterAll deletes
 
   async function kcAdmin(path: string, init: RequestInit = {}): Promise<Response> {
@@ -377,11 +383,18 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     return acct;
   }
 
-  afterAll(async () => {
-    for (const c of mine) {
+  function closeAll(list: RawSocketClient[]): void {
+    for (const c of list.splice(0)) {
       try { c.send('QUIT'); } catch { /* gone */ }
       try { c.close(); } catch { /* gone */ }
     }
+  }
+
+  afterEach(() => { closeAll(mine); });
+
+  afterAll(async () => {
+    closeAll(mine);
+    closeAll(shared);
     for (const a of created) {
       try {
         const res = await kcAdmin(`/users?username=${encodeURIComponent(a)}&exact=true`);
@@ -769,6 +782,16 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(await mdGet(c, 'mb.pre0'), 'the untagged SET before registration').toBe('plain');
   }, 60000);
 
+  /* What this pins: a registered client with the capability and
+   * draft/metadata-2 but not batch is not metadata-aware (MetadataAware()
+   * requires batch), so MetadataBatchInUse() is false for it and its opening
+   * takes the unknown-type path, with its METADATA lines answered 421. It
+   * passed before md_batch_open_allowed() tested batch itself
+   * (CapOwnHas(sptr, CAP_BATCH)) and cannot detect that test: removing it
+   * changes nothing while cli_active mirrors cli_active_own. It fails if
+   * MetadataAware() or MetadataBatchInUse() stops requiring batch, or if
+   * cli_active becomes a session union (a bouncer device's batch counting
+   * for this connection) without the open's own CapOwnHas test. */
   it('without batch: the open is refused FAIL BATCH UNKNOWN_TYPE <type> (no reference); its METADATA lines get 421; no key set, no 761, no answering batch', async () => {
     const acct = await freshAccount();
     const c = await createClientOnServer(PRIMARY_SERVER);
@@ -874,7 +897,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
 
     beforeAll(async () => {
       oper = await createClientOnServer(PRIMARY_SERVER);
-      mine.push(oper);
+      shared.push(oper);
       await oper.capLs();
       oper.capEnd();
       oper.register(`mbfo${uniqueId().slice(0, 6)}`);
