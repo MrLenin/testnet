@@ -386,9 +386,9 @@ notify clients of errors with a metadata batch as a whole. The command is
   was too long for the server to read whole
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
-uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (the
-capability is not offered, or a client whose connection registration has
-completed has not negotiated `batch`),
+uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (once
+connection registration has completed: the capability is not offered, or the
+client has not negotiated `batch`; before then, see Sent by clients),
 `RATE_LIMIT_EXCEEDED <reference>` (the client has
 opened more batches in a period than the server allows) and
 `TIMEOUT <reference>` (the batch was not ended in time). A server that looks
