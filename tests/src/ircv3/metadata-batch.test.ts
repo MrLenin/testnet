@@ -32,7 +32,8 @@
  * account, so its keys start empty; the accounts are deleted in afterAll.
  *
  * Opening a batch needs batch too: a client with the capability and
- * draft/metadata-2 but not batch is refused FAIL BATCH UNKNOWN_TYPE; METADATA
+ * draft/metadata-2 but not batch is refused FAIL BATCH UNKNOWN_TYPE <reference>
+ * <type> (the reference as the client-batch framework defines it); METADATA
  * is not available to it (421), so nothing of its batch is set.
  *
  * Failures and cost ("Errors", "Server implementation considerations",
@@ -792,7 +793,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
    * MetadataAware() or MetadataBatchInUse() stops requiring batch, or if
    * cli_active becomes a session union (a bouncer device's batch counting
    * for this connection) without the open's own CapOwnHas test. */
-  it('without batch: the open is refused FAIL BATCH UNKNOWN_TYPE <type> (no reference); its METADATA lines get 421; no key set, no 761, no answering batch', async () => {
+  it('without batch: the open is refused FAIL BATCH UNKNOWN_TYPE <reference> <type>; its METADATA lines get 421; no key set, no 761, no answering batch', async () => {
     const acct = await freshAccount();
     const c = await createClientOnServer(PRIMARY_SERVER);
     mine.push(c);
@@ -818,8 +819,10 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     const since = c.allParsedLines.slice(mark);
     console.log(`[metadata-batch] without batch: ${since.map(m => m.raw).join(' | ')}`);
     const fails = since.filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH');
-    expect(fails.map(m => m.params.slice(0, 3)), 'FAIL BATCH lines').toEqual([['BATCH', 'UNKNOWN_TYPE', CAP]]);
-    expect(fails[0].params.length, 'FAIL BATCH UNKNOWN_TYPE <type> :<description>').toBe(4);
+    // The client-batch framework's UNKNOWN_TYPE <reference-tag> <type>: the
+    // reference as sent, without its '+', then the type, then the description.
+    expect(fails.map(m => m.params), 'FAIL BATCH UNKNOWN_TYPE <reference> <type> :<description>')
+      .toEqual([['BATCH', 'UNKNOWN_TYPE', ref, CAP, 'Unknown batch type']]);
     expect(since.filter(m => m.command === 'BATCH').map(m => m.raw), 'no answering batch').toEqual([]);
     expect(since.filter(m => m.command === '761' && keys.includes(m.params[2] ?? '')).map(m => m.raw), '761 for its keys').toEqual([]);
     // METADATA is not available to a registered client without batch.
@@ -1357,7 +1360,8 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         const ref = newRef();
         c.send(`BATCH +${ref} ${CAP} *`);
         const f = await c.waitForParsedLine(isFailBatch, 10000);
-        expect(f.params.slice(0, 3)).toEqual(['BATCH', 'UNKNOWN_TYPE', CAP]);
+        expect(f.params, 'FAIL BATCH UNKNOWN_TYPE <reference> <type> :<description>')
+          .toEqual(['BATCH', 'UNKNOWN_TYPE', ref, CAP, 'Unknown batch type']);
         c.send(`@batch=${ref} METADATA * SET mb.x :x`);   // ignored: the refused batch is dead
         await closeAnswersNothing(c, ref);
         expect(await mdGet(c, 'mb.x')).toBeNull();
@@ -1385,7 +1389,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         c.send(`BATCH -${ref}`);
         const fails = await failBatchesSince(c, mark);
         expect(fails.length, `FAIL BATCH lines: ${JSON.stringify(fails)}`).toBe(1);
-        expect(fails[0]).toMatch(new RegExp(` FAIL BATCH UNKNOWN_TYPE ${CAP.replace(/\./g, '\\.')} `));
+        expect(fails[0]).toMatch(new RegExp(` FAIL BATCH UNKNOWN_TYPE ${ref} ${CAP.replace(/\./g, '\\.')} :Unknown batch type$`));
         expect(await mdGet(c, 'mb.y')).toBeNull();
       } finally {
         await reset('METADATA_BATCH_MAX_LINES');

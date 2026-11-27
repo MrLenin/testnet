@@ -98,4 +98,64 @@ describe('multiline dead-batch swallowing', () => {
       'dead-batch lines were delivered to the channel as ordinary messages'
     ).toBe(false);
   });
+
+  /* FAIL BATCH UNKNOWN_TYPE carries the reference tag, as the client-batch
+   * framework defines it: UNKNOWN_TYPE <reference-tag> <type>, the reference
+   * as the client sent it without its '+'.  Two senders reach it: a client
+   * with draft/multiline in use (m_batch(), after the reference check), and
+   * one with no client batch type in use (the early refusal; its reference is
+   * not checked there, so it may be empty, and is then sent as '*'). */
+  const UNKNOWN = 'example.org/no-such-batch-type';
+  const lines = (c: X3Client): Array<{ raw: string }> =>
+    (c as unknown as { lines?: Array<{ raw: string }> }).lines ?? [];
+
+  it('with draft/multiline in use, an unknown type is refused FAIL BATCH UNKNOWN_TYPE <reference> <type>, its lines ignored', async () => {
+    const s = await mk('dbu', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    const w = await mk('dbv', ['batch', 'server-time', 'message-tags']);
+
+    const channel = uniqueChannel('dbut');
+    s.send(`JOIN ${channel}`);
+    await s.waitForJoin(channel);
+    w.send(`JOIN ${channel}`);
+    await w.waitForJoin(channel);
+    await new Promise(r => setTimeout(r, 300));
+
+    const ref = `u${uniqueId().slice(0, 6)}`;
+    s.clearRawBuffer();
+    s.send(`BATCH +${ref} ${UNKNOWN} ${channel}`);
+    const fail = await s.waitForParsedLine(
+      m => m.command === 'FAIL' && m.params[0] === 'BATCH',
+      10000
+    );
+    expect(fail.params, 'FAIL BATCH UNKNOWN_TYPE <reference> <type> :<description>')
+      .toEqual(['BATCH', 'UNKNOWN_TYPE', ref, UNKNOWN, 'Unknown batch type']);
+
+    const leakId = uniqueId();
+    w.clearRawBuffer();
+    s.send(`@batch=${ref} PRIVMSG ${channel} :leaked ${leakId}`);
+    const okId = uniqueId();
+    s.send(`PRIVMSG ${channel} :control ${okId}`);
+    await w.waitForParsedLine(
+      m => m.command === 'PRIVMSG' && (m.params[1] ?? '').includes(okId),
+      10000
+    );
+    expect(
+      lines(w).some(l => l.raw.includes(leakId)),
+      'a refused batch\'s line was delivered to the channel'
+    ).toBe(false);
+  });
+
+  it('with no client batch type in use, an empty reference is sent as * : FAIL BATCH UNKNOWN_TYPE * <type>', async () => {
+    const s = await mk('dbe', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send(`BATCH + ${UNKNOWN}`);
+    const fail = await s.waitForParsedLine(
+      m => m.command === 'FAIL' && m.params[0] === 'BATCH',
+      10000
+    );
+    expect(fail.params, 'FAIL BATCH UNKNOWN_TYPE * <type> :<description>')
+      .toEqual(['BATCH', 'UNKNOWN_TYPE', '*', UNKNOWN, 'Unknown batch type']);
+  });
 });

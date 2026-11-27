@@ -309,7 +309,9 @@ describe('draft/authtoken', () => {
 
     u.send('BATCH +ab draft/authtoken FILEHOST');
     const f = await u.waitForFail('BATCH', 'UNKNOWN_TYPE');
-    expect(f.params[2]).toBe('draft/authtoken');
+    // The client-batch framework's UNKNOWN_TYPE <reference-tag> <type>.
+    expect(f.params, 'FAIL BATCH UNKNOWN_TYPE <reference> <type> :<description>')
+      .toEqual(['BATCH', 'UNKNOWN_TYPE', 'ab', 'draft/authtoken', 'Unknown batch type']);
   });
 
   it('a jwt service mints an ES256 token the service can verify with the published key', async () => {
