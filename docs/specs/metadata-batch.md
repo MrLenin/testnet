@@ -600,6 +600,11 @@ specification defines no reply; a server that implements other client batch
 types may send the error it uses for them. Such a reply does not mean the
 batch failed in the sense of Errors.
 
+A server that cannot echo a reference or type whole in a `FAIL BATCH` reply
+(empty, starting with `:`, holding a space, or too long) can send `*` in its
+place; this one does, and refuses a reference that starts with `:` as
+`INVALID_REFTAG`.
+
 ## Security considerations
 
 A metadata batch does not relax any check. Each command passes the same
