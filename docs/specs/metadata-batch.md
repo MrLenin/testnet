@@ -125,7 +125,9 @@ is not how the [multiline][] specification counts its own `max-bytes`, which
 covers only the message texts.
 
 Servers MAY change these values at any time and announce the change with
-`CAP NEW`, as for any capability value. Servers MAY also stop offering the
+`CAP NEW`, as for any capability value. A metadata batch is held to the
+`max-lines` and `max-bytes` in effect when it was opened, whatever the values
+become while it is open. Servers MAY also stop offering the
 capability, and announce that with `CAP DEL`. A client that, after
 connection registration has completed, opens a metadata batch while the
 capability is not offered (for example a client that did not negotiate
@@ -601,8 +603,8 @@ types may send the error it uses for them. Such a reply does not mean the
 batch failed in the sense of Errors.
 
 A server that cannot echo a reference or type whole in a `FAIL BATCH` reply
-(empty, starting with `:`, holding a space, or too long) can send `*` in its
-place; this one does, and refuses a reference that starts with `:` as
+(empty, starting with `:`, too long, or holding a byte that is not printable
+ASCII, 0x21 to 0x7E, such as a space) can send `*` in its place; this one does, and refuses a reference that starts with `:` as
 `INVALID_REFTAG`.
 
 ## Security considerations
