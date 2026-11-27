@@ -210,6 +210,7 @@ describe('multiline dead-batch swallowing', () => {
     await new Promise(r => setTimeout(r, 300));
 
     s.clearRawBuffer();
+    const mark = s.allParsedLines.length;
     s.send(`BATCH +:x draft/multiline ${channel}`);
     const fail = await failBatch(s);
     expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
@@ -218,6 +219,11 @@ describe('multiline dead-batch swallowing', () => {
     w.clearRawBuffer();
     s.send(`@batch=:x PRIVMSG ${channel} :leaked ${leakId}`);
     s.send('BATCH -:x');
+    // The closing BATCH -:x names no open batch and its reference is refused
+    // again by the reference check: a second INVALID_REFTAG *.
+    const closeFail = await failBatch(s);
+    expect(closeFail.params, 'what BATCH -:x gets')
+      .toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
     const okId = uniqueId();
     s.send(`PRIVMSG ${channel} :control ${okId}`);
     await w.waitForParsedLine(
@@ -228,6 +234,13 @@ describe('multiline dead-batch swallowing', () => {
       lines(w).some(l => l.raw.includes(leakId)),
       'a line of the refused batch reached the channel'
     ).toBe(false);
+    expect(
+      s.allParsedLines.slice(mark).filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH').map(m => m.params),
+      'every FAIL BATCH the sender got'
+    ).toEqual([
+      ['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag'],
+      ['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag'],
+    ]);
   });
 
   it('T5 draft/multiline in use: an over-long reference is refused INVALID_REFTAG *', async () => {
@@ -251,5 +264,45 @@ describe('multiline dead-batch swallowing', () => {
     s.send('BATCH :-a b');
     const fail = await failBatch(s);
     expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+  });
+
+  /* Only printable ASCII (0x21-0x7e) is echoed: a reference or type holding
+   * any other byte -- here 'é', sent as its UTF-8 bytes 0xc3 0xa9 -- is
+   * answered with '*'. */
+  it('U1 no client batch type in use: a type with a non-ASCII byte is answered UNKNOWN_TYPE <ref> *', async () => {
+    const s = await mk('dbu1', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send('BATCH +x typ\u00e9');
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', 'x', '*', 'Unknown batch type']);
+  });
+
+  it('U2 no client batch type in use: a reference with a non-ASCII byte is answered UNKNOWN_TYPE * <type>', async () => {
+    const s = await mk('dbu2', ['batch', 'server-time', 'message-tags']);
+    s.clearRawBuffer();
+    s.send('BATCH +r\u00e9 foo');
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', '*', 'foo', 'Unknown batch type']);
+  });
+
+  it('U3 draft/multiline in use: a reference with a non-ASCII byte is refused INVALID_REFTAG *', async () => {
+    const s = await mk('dbu3', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    s.clearRawBuffer();
+    s.send(`BATCH +r\u00e9 draft/multiline ${uniqueChannel('dbu3')}`);
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+  });
+
+  it('G1 draft/multiline in use: a type over 64 characters, after the reference check, is answered UNKNOWN_TYPE <ref> *', async () => {
+    const s = await mk('dbg1', [
+      'batch', 'server-time', 'message-tags', 'draft/multiline',
+    ]);
+    s.clearRawBuffer();
+    // A target follows the type, or the opening is answered 461 before the type is read.
+    s.send(`BATCH +x ${'t'.repeat(65)} ${uniqueChannel('dbg1')}`);
+    const fail = await failBatch(s);
+    expect(fail.params).toEqual(['BATCH', 'UNKNOWN_TYPE', 'x', '*', 'Unknown batch type']);
   });
 });
