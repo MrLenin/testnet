@@ -86,6 +86,26 @@ import {
 const CAP = 'evilnet.github.io/metadata-batch';
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
+/** The metadata batch cooldown, as multiline prices a batch: (2 + 1 s per
+ * 128 bytes) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100, integer division
+ * at both steps; the discount (default 50) is held to 0-100.  The one place
+ * the file states the formula: every value a case pins or waits out comes
+ * from here. */
+const COOLDOWN_BASE = 2;
+const COOLDOWN_BYTES_PER_SEC = 128;
+const DEFAULT_DISCOUNT = 50;
+function cooldownSeconds(bytes: number, discount: number = DEFAULT_DISCOUNT): number {
+  const d = Math.max(0, Math.min(100, discount));
+  return Math.floor(((COOLDOWN_BASE + Math.floor(bytes / COOLDOWN_BYTES_PER_SEC)) * d) / 100);
+}
+
+/** What @a lines ("SET k :v", ...) on @a target add to max-bytes: "METADATA"
+ * plus 1 and the length of each parameter, the ':' before the last
+ * parameter not counted. */
+function countedBytes(lines: string[], target = '*'): number {
+  return lines.reduce((n, l) => n + `METADATA ${target} ${l}`.replace(' :', ' ').length, 0);
+}
+
 /** An oper is fake-lagged per command: the PONG says what it sent before is done. */
 async function operSyncOf(oper: RawSocketClient): Promise<void> {
   const token = `sync${uniqueId().slice(0, 6)}`;
@@ -102,6 +122,7 @@ async function resetSettings(oper: RawSocketClient): Promise<void> {
   oper.send('RESET CAP_evilnet_metadata_batch');
   oper.send('RESET BATCH_RATE_LIMIT');
   oper.send('RESET CLIENT_BATCH_TIMEOUT');
+  oper.send('RESET METADATA_BATCH_COOLDOWN_DISCOUNT');
   await operSyncOf(oper);
 }
 
@@ -726,20 +747,24 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(a.set!.map(m => m.params[1].toLowerCase())).toEqual([chan.toLowerCase(), chan.toLowerCase()]);
   }, 60000);
 
-  it('empty, unlabeled: BATCH + then BATCH - is answered by nothing; it is still processed (the cooldown starts)', async () => {
+  it('channel spelled differently: the -set batch is named as BATCH + spelled the channel, each 761 as its own line spelled it (a pin: the server already does this)', async () => {
     const acct = await freshAccount();
-    const { c } = await accountClient(acct, 'mbe');
-    const ref = `e${uniqueId().slice(0, 6)}`;
+    const { c } = await accountClient(acct, 'mbs');
+    const chan = uniqueChannel('mbs').toLowerCase();
+    const opened = `#${chan.slice(1).toUpperCase()}`;
+    expect(opened, 'two spellings').not.toBe(chan);
+    c.send(`JOIN ${chan}`);
+    await c.waitForNumeric('366', 10000);
+    const ref = `s${uniqueId().slice(0, 6)}`;
     const mark = c.allParsedLines.length;
-    c.send(`BATCH +${ref} ${CAP} *`);
+    c.send(`BATCH +${ref} ${CAP} ${opened}`);
+    c.send(`@batch=${ref} METADATA ${chan} SET mb.sp :1`);
     c.send(`BATCH -${ref}`);
-    await sync(c);   // the PING after it is answered: anything for the batch came before
-    const pong = c.allParsedLines.slice(mark).findIndex(m => m.command === 'PONG');
-    expect(c.allParsedLines.slice(mark, mark + pong).map(m => m.raw), 'between BATCH - and the PONG').toEqual([]);
-    // Processed: the metadata batch cooldown has started.
-    c.send(`BATCH +${ref}x ${CAP} *`);
-    const f = await c.waitForParsedLine(m => m.command === 'FAIL' && m.params[0] === 'BATCH', 10000);
-    expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+    const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 10000);
+    expectAnswerShape(a, [METADATA_BATCH_SET], opened);
+    expect(a.setChild!.open.params.slice(1), 'the batch parameter: the BATCH + spelling').toEqual([METADATA_BATCH_SET, opened]);
+    expect(a.set!.map(shape)).toEqual(['761 mb.sp']);
+    expect(a.set![0].params[1], 'the reply: its own line\'s spelling').toBe(chan);
   }, 60000);
 
   it('empty, labeled: answered by a labeled ACK, nothing else', async () => {
@@ -1280,15 +1305,101 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(r.command, r.raw).toBe('461');
     }, 60000);
 
+    /** @a n SET lines of 280-byte values on @a key plus the line's number,
+     * each counting 8 + 2 + 4 + (1 + 6) + 281 = 301 bytes. */
+    function pricedLines(n: number, key: string): string[] {
+      return Array.from({ length: n }, (_, i) => `SET ${key}${i} :${String(i).repeat(280)}`);
+    }
+
+    /** A batch of @a lines is applied, then an opening is refused: the
+     * seconds that FAIL BATCH METADATA_BATCH_COOLDOWN reports. */
+    async function refusedSeconds(c: RawSocketClient, lines: string[]): Promise<number> {
+      await runBatch(c, '*', lines);
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${newRef()} ${CAP} *`);
+      const f = await c.waitForParsedLine(m => isFailBatch(m) && c.allParsedLines.indexOf(m) >= mark, 10000);
+      expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+      return Number(f.params[2]);
+    }
+
+    it('the price of a known batch at the default discount: 1204 counted bytes start a 5 s cooldown, and FAIL BATCH METADATA_BATCH_COOLDOWN reports what is left of it', async () => {
+      const lines = pricedLines(4, 'mb.p');
+      const bytes = countedBytes(lines);
+      expect(bytes).toBe(1204);
+      expect(cooldownSeconds(bytes), '(2 + 9) x 50 / 100').toBe(5);
+      expect(await getFeature(oper, 'METADATA_BATCH_COOLDOWN_DISCOUNT'), 'the default discount').toBe('50');
+      const { c } = await accountClient(await freshAccount(), 'mbpr');
+      const n = await refusedSeconds(c, lines);
+      expect(n, 'seconds left, at most the price').toBeLessThanOrEqual(5);
+      expect(n, 'seconds left, at least the price less the time it took').toBeGreaterThanOrEqual(3);
+    }, 60000);
+
+    it('the discount setting: 100 doubles the cooldown a given batch starts; back at the default it is the default again; 0 starts none', async () => {
+      const lines = pricedLines(4, 'mb.p');
+      const bytes = countedBytes(lines);
+      try {
+        await setting('METADATA_BATCH_COOLDOWN_DISCOUNT', '100');
+        const full = await refusedSeconds((await accountClient(await freshAccount(), 'mbd1')).c, lines);
+        expect(cooldownSeconds(bytes, 100), '(2 + 9) x 100 / 100').toBe(11);
+        expect(full, 'at 100').toBeGreaterThanOrEqual(9);
+        expect(full, 'at 100').toBeLessThanOrEqual(11);
+        await setting('METADATA_BATCH_COOLDOWN_DISCOUNT', '0');
+        const { c } = await accountClient(await freshAccount(), 'mbd0');
+        await runBatch(c, '*', lines);
+        const again = await runBatch(c, '*', ['SET mb.p9 :9']);   // opens at once: no cooldown at 0
+        expect(again.set!.map(shape)).toEqual(['761 mb.p9']);
+      } finally {
+        await reset('METADATA_BATCH_COOLDOWN_DISCOUNT');
+      }
+      expect(await getFeature(oper, 'METADATA_BATCH_COOLDOWN_DISCOUNT'), 'back at the default').toBe('50');
+      const back = await refusedSeconds((await accountClient(await freshAccount(), 'mbd2')).c, lines);
+      expect(back, 'at the default again').toBeLessThanOrEqual(cooldownSeconds(bytes));
+      expect(back, 'at the default again: half of what 100 gave').toBeGreaterThanOrEqual(cooldownSeconds(bytes) - 2);
+    }, 120000);
+
+    it('empty, unlabeled: BATCH + then BATCH - is answered by nothing; it is still processed and charged (its cooldown is seen)', async () => {
+      // An empty batch costs (2 + 0) x discount / 100: 1 s at the default, a
+      // value on a whole-second clock that a PING fence can outlast.  At 100
+      // it is 2 s, and what FAIL reports must be within the formula's.
+      try {
+        await setting('METADATA_BATCH_COOLDOWN_DISCOUNT', '100');
+        expect(await getFeature(oper, 'METADATA_BATCH_COOLDOWN_DISCOUNT'), 'the discount is set').toBe('100');
+        const acct = await freshAccount();
+        const { c } = await accountClient(acct, 'mbe');
+        const ref = `e${uniqueId().slice(0, 6)}`;
+        const mark = c.allParsedLines.length;
+        c.send(`BATCH +${ref} ${CAP} *`);
+        c.send(`BATCH -${ref}`);
+        await sync(c);   // the PING after it is answered: anything for the batch came before
+        const pong = c.allParsedLines.slice(mark).findIndex(m => m.command === 'PONG');
+        expect(c.allParsedLines.slice(mark, mark + pong).map(m => m.raw), 'between BATCH - and the PONG').toEqual([]);
+        // Processed: the metadata batch cooldown has started.
+        c.send(`BATCH +${ref}x ${CAP} *`);
+        const f = await c.waitForParsedLine(isFailBatch, 10000);
+        expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+        const n = Number(f.params[2]);
+        expect(cooldownSeconds(0, 100), '2 x 100 / 100').toBe(2);
+        expect(n >= 1 && n <= cooldownSeconds(0, 100), `seconds: ${f.params[2]}`).toBe(true);
+        expect(cooldownSeconds(0), 'at the default').toBe(1);
+      } finally {
+        await reset('METADATA_BATCH_COOLDOWN_DISCOUNT');
+      }
+    }, 60000);
+
     it('cooldown: an applied batch refuses the next for n s (METADATA_BATCH_COOLDOWN n); a multiline batch is accepted meanwhile', async () => {
       const { c, nick } = await accountClient(await freshAccount(), 'mbfc', { caps: ['draft/multiline'] });
-      await runBatch(c, '*', ['SET mb.c1 :1']);
+      // A batch big enough that its cooldown is several seconds at the
+      // default discount, so the refusal does not depend on the clock tick.
+      const lines = pricedLines(4, 'mb.c1');
+      const total = cooldownSeconds(countedBytes(lines));
+      expect(total, 'the formula for this batch').toBeGreaterThanOrEqual(4);
+      await runBatch(c, '*', lines);
       const ref = newRef();
       c.send(`BATCH +${ref} ${CAP} *`);
       const f = await c.waitForParsedLine(isFailBatch, 10000);
       expect(f.params.slice(0, 2)).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
       const n = Number(f.params[2]);
-      expect(Number.isInteger(n) && n >= 1, `seconds: ${f.params[2]}`).toBe(true);
+      expect(Number.isInteger(n) && n >= total - 2 && n <= total, `seconds: ${f.params[2]}, the batch's cooldown ${total}`).toBe(true);
       c.send(`@batch=${ref} METADATA * SET mb.c2 :x`);   // ignored: the refused batch is dead
       await closeAnswersNothing(c, ref, true);
       // A multiline batch at that moment: the metadata cooldown is not multiline's.
@@ -1406,8 +1517,9 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       const acct = await freshAccount();
       const { c } = await accountClient(acct, 'mbpl', { port: LAG_PORT });
       const other = await accountClient(acct, 'mbpm');   // the same account, without fake lag
-      // A first batch of about 5000 counted bytes: a cooldown of 2 + 4 = 6 s,
-      // so the second opening certainly falls inside it.
+      // A first batch of about 5000 counted bytes: a cooldown of
+      // cooldownSeconds(bytes) s (about 20 at the default discount), so the
+      // second opening certainly falls inside it.
       const first = Array.from({ length: 16 }, (_, i) => `SET mb.w0 :${String(i).padStart(2, '0')}${'w'.repeat(288)}`);
       const a = await runBatch(c, '*', first);
       expect(a.set!.filter(m => m.command === '761').length, 'the first batch applied').toBe(16);
@@ -1424,7 +1536,9 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       c.send(`PING :${token}`);
       const f = await c.waitForParsedLine(isFailBatch, 15000);
       expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
-      expect(Number.isInteger(Number(f.params[2])) && Number(f.params[2]) >= 1, `seconds: ${f.params[2]}`).toBe(true);
+      const firstBytes = countedBytes(first);
+      expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeGreaterThanOrEqual(cooldownSeconds(firstBytes) - 3);
+      expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeLessThanOrEqual(cooldownSeconds(firstBytes));
       let early: string | null = null;
       try { early = await c.waitForLine(new RegExp(`PONG .*${token}`), 8000); } catch { /* held back */ }
       expect(early, 'PONG within 8 s: the refused batch\'s lines were not charged').toBeNull();
@@ -1438,12 +1552,10 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       for (const k of [keys[0], keys[LINES / 2], keys[LINES - 1]]) expect(await mdGet(other.c, k), k).toBeNull();
     }, 240000);
 
-    it('flood: on a fake-lagged class a batch of 100 SETs is answered within 5 s of its close; five in a row within 60 s', async () => {
+    it('flood: on a fake-lagged class a batch of 100 SETs is answered within 5 s of its close; five in a row, each after the cooldown of the one before, within four cooldowns and five answers', async () => {
       const { c } = await accountClient(await freshAccount(), 'mbfd', { port: LAG_PORT });
       const lines = Array.from({ length: 100 }, (_, i) => `SET mb.d${i % 10} :v${i}`);
-      // max-bytes counts "METADATA <params>" without the trailing parameter's ':'.
-      const bytes = lines.reduce((n, l) => n + `METADATA * ${l}`.replace(' :', ' ').length, 0);
-      const cooldown = 2 + Math.floor(bytes / 1024);
+      const cooldown = cooldownSeconds(countedBytes(lines));
       const start = Date.now();
       for (let i = 0; i < 5; i++) {
         let closed = 0;
@@ -1452,7 +1564,8 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         expect(a.set!.filter(m => m.command === '761').length, `batch ${i + 1}`).toBe(100);
         if (i < 4) await sleep(cooldown * 1000 + 1100);
       }
-      expect(Date.now() - start, 'five batches').toBeLessThanOrEqual(60000);
+      // Four waits of cooldown + 1.1 s, five answers of at most 5 s, and 5 s of slack.
+      expect(Date.now() - start, 'five batches').toBeLessThanOrEqual(4 * (cooldown * 1000 + 1100) + 5 * 5000 + 5000);
     }, 120000);
 
     it('flood: 20 untagged METADATA SETs sent while a batch is open are held back as with none open', async () => {

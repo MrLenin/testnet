@@ -60,7 +60,7 @@
  * Settings changed and put back in afterAll (every RESET sent first, then
  * each read back with GET): METADATA_MAX_KEYS (500 here; the batch's SETs
  * need it), CONNEXIT_NOTICES (on here, so the oper sees an exit and its
- * reason).  The account is a fresh Keycloak user; its keys are cleared and
+ * reason), METADATA_BATCH_COOLDOWN_DISCOUNT (lowered, see COOLDOWN_DISCOUNT).  The account is a fresh Keycloak user; its keys are cleared and
  * the user deleted in afterAll.  The clearing client could itself be dropped
  * by the sign-on burst it would receive, so it asks for no metadata
  * capability before registering (no own-metadata batch at sign-on: that is
@@ -94,7 +94,12 @@ const value = (i: number): string =>
 /* What one SET line adds to max-bytes: "METADATA" (8) + " *" (2) + " SET" (4)
  * + " mla.k000" (9) + " " + the value (281) = 304; 100 lines = 30400 bytes,
  * within METADATA_BATCH_MAX_BYTES (32768); the cooldown after each is
- * 2 + 30400/1024 = 31 s. */
+ * (2 + 30400/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100 s: 118 s at the
+ * default discount of 50, which would make the five batches wait about
+ * eight minutes; beforeAll lowers the discount to COOLDOWN_DISCOUNT for the
+ * run (the case waits out whatever the server reports), afterAll puts it
+ * back. */
+const COOLDOWN_DISCOUNT = 5;   // 11 s after each batch
 const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
 
 /** The continuous-reader cases: the receive buffer asked for (the kernel
@@ -436,6 +441,8 @@ describe('metadata: large answers against a client send queue', () => {
     oper = await hubOper();
     oper.send(`SET METADATA_MAX_KEYS ${KEY_COUNT}`);
     expect(await getFeature(oper, 'METADATA_MAX_KEYS'), 'setup: METADATA_MAX_KEYS').toBe(String(KEY_COUNT));
+    oper.send(`SET METADATA_BATCH_COOLDOWN_DISCOUNT ${COOLDOWN_DISCOUNT}`);
+    expect(await getFeature(oper, 'METADATA_BATCH_COOLDOWN_DISCOUNT'), 'setup: the discount').toBe(String(COOLDOWN_DISCOUNT));
     oper.send('SET CONNEXIT_NOTICES TRUE');
     expect(await getFeature(oper, 'CONNEXIT_NOTICES'), 'setup: CONNEXIT_NOTICES').toBe('TRUE');
     oper.send(`MODE ${oper.allParsedLines.find(m => m.command === '001')!.params[0]} +s 16384`);
@@ -475,8 +482,10 @@ describe('metadata: large answers against a client send queue', () => {
       const op = await hubOper();
       op.send('RESET METADATA_MAX_KEYS');
       op.send('RESET CONNEXIT_NOTICES');
+      op.send('RESET METADATA_BATCH_COOLDOWN_DISCOUNT');
       const wrong: string[] = [];
-      for (const [name, want] of [['METADATA_MAX_KEYS', '20'], ['CONNEXIT_NOTICES', 'FALSE']]) {
+      for (const [name, want] of [['METADATA_MAX_KEYS', '20'], ['CONNEXIT_NOTICES', 'FALSE'],
+                                  ['METADATA_BATCH_COOLDOWN_DISCOUNT', '50']]) {
         try {
           const got = await getFeature(op, name);
           if (got !== want) wrong.push(`${name} ${got}, wanted ${want}`);
