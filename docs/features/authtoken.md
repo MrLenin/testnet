@@ -99,7 +99,7 @@ last to go `CAP DEL`.
   arise: batched VALIDATE is not accepted.
 * Client-initiated `draft/authtoken` batches are **not** accepted (the cap
   value carries no `client-batch` token); a client that opens one gets `FAIL
-  BATCH UNKNOWN_TYPE draft/authtoken`. Our tokens never need more than one
+  BATCH UNKNOWN_TYPE <ref> draft/authtoken`. Our tokens never need more than one
   line, and the spec makes the batched form a MUST only for over-long tokens.
 * Clients without `batch` get the same lines unbatched (spec says batch is a
   prerequisite; this is the practical fallback).

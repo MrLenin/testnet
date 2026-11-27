@@ -386,7 +386,7 @@ notify clients of errors with a metadata batch as a whole. The command is
   was too long for the server to read whole
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
-uses for client batches of any type, among them `UNKNOWN_TYPE <type>` (once
+uses for client batches of any type, among them `UNKNOWN_TYPE <reference> <type>` (once
 connection registration has completed: the capability is not offered, or the
 client has not negotiated `batch`; before then, see Sent by clients),
 `RATE_LIMIT_EXCEEDED <reference>` (the client has
@@ -888,7 +888,7 @@ A registered client that has not negotiated `batch`
     ...
     Client: BATCH +s13 evilnet.github.io/metadata-batch *
 
-    Server: :irc.example.com FAIL BATCH UNKNOWN_TYPE evilnet.github.io/metadata-batch :Unknown batch type
+    Server: :irc.example.com FAIL BATCH UNKNOWN_TYPE s13 evilnet.github.io/metadata-batch :Unknown batch type
 
 Nothing is stored. Without `batch` the client cannot use the metadata
 capability either, which also depends on `batch`; this server answers each
