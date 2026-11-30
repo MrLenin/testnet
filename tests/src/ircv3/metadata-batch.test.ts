@@ -950,6 +950,11 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
   /* Before registration; a self target across a nick change          */
   /* ---------------------------------------------------------------- */
 
+  // Since the before-connect work (metadata-batch-before-connect.test.ts) the
+  // opening here is ACCEPTED (after 903, before CAP END) and the batch is then
+  // failed by its SET (metadata_batch_take()); it used to be refused at the
+  // opening.  The client sees the same thing: one FAIL BATCH
+  // METADATA_BATCH_INVALID, nothing applied.
   it('before registration: a pipelined batch is refused whole with one FAIL BATCH METADATA_BATCH_INVALID; none of its keys is set; an untagged SET before registration still is', async () => {
     const acct = await freshAccount();
     const c = await createClientOnServer(PRIMARY_SERVER);

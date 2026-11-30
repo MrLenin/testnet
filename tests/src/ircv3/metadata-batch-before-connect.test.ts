@@ -241,6 +241,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       expect(foreignAnswerBatches(a.all), "no batch of the client's type").toEqual([]);
       expect(a.sub!.filter(m => m.command !== '770').map(m => m.raw), 'nothing but 770').toEqual([]);
       expect(a.sub!.map(m => m.params[m.params.length - 1]), 'a 770 per key, in order').toEqual(keys520);
+      expect(a.sub!.map(m => m.params[0]), "every 770's first parameter is the nick").toEqual(keys520.map(() => nick));
       await fencePre(c);
       const since = c.allParsedLines.slice(mark);
       expect(since.filter(m => m.command === 'FAIL').map(m => m.raw), 'no FAIL METADATA RATE_LIMITED, no FAIL BATCH').toEqual([]);
@@ -463,8 +464,10 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
   it('left open and never registered: FAIL BATCH TIMEOUT no later than the registration timeout', async () => {
     // CONNECTTIMEOUT (the bed: 60 s) bounds when the unregistered socket's
     // batch timeout (CLIENT_BATCH_TIMEOUT, 30 s) is noticed.
-    const { c } = await preregClient({ acct: await freshAccount() });
+    // Counted from before the connection is made: the registration timeout
+    // runs from the connect (cli_firsttime), not from the login.
     const t0 = Date.now();
+    const { c } = await preregClient({ acct: await freshAccount() });
     // Subscriptions held on the client, and a second batch held open with
     // lines in it: both must go with the connection (the valgrind log).
     const mark = c.allParsedLines.length;
@@ -477,9 +480,14 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     expect(failsSince(c, mark), 'the second batch is open').toEqual([]);
     const f = await c.waitForParsedLine(isFailBatch, 90000);
     const after = (Date.now() - t0) / 1000;
-    console.log(`[metadata-batch-before-connect] FAIL BATCH TIMEOUT ${after.toFixed(1)} s after the login`);
+    console.log(`[metadata-batch-before-connect] FAIL BATCH TIMEOUT ${after.toFixed(1)} s after the connect`);
     expect(f.params.slice(0, 3)).toEqual(['BATCH', 'TIMEOUT', ref]);
-    expect(after, 'no later than the registration timeout (60 s) and a check').toBeLessThanOrEqual(70);
+    // The registration timeout (CONNECTTIMEOUT, 60 s) from the connect, and
+    // 3 s for the timer and the client's own clock.
+    expect(after, 'no later than the registration timeout (60 s from connect)').toBeLessThanOrEqual(63);
+    // The reply comes first, then the connection is closed (ERROR).
+    const err = await c.waitForParsedLine(m => m.command === 'ERROR', 30000);
+    expect(at(c, f), 'FAIL BATCH TIMEOUT before the closing ERROR').toBeLessThan(at(c, err));
     // A second connection with a batch open goes away abruptly.
     const { c: d } = await preregClient({ acct: await freshAccount() });
     const dm = d.allParsedLines.length;
@@ -491,22 +499,65 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     d.close();
   }, 120000);
 
-  it('a subscribed connection that has not registered receives no metadata notification', async () => {
+  it('a subscribed connection that has not registered receives no metadata notification; a registered one subscribed the same way does', async () => {
+    // A PRIVATE key of the account: every subscribed session of the account
+    // is told (metadata_notify_subscribers_butone(): self-sessions by
+    // account), whoever of them changes it -- the one case in which a
+    // connection that shares no channel with the setter is told.  Told, that
+    // is, if it is IsUser(): the unregistered one is not.
     const acct = await freshAccount();
     const { c: pre } = await preregClient({ acct });
     const mark = pre.allParsedLines.length;
     sendBatch(pre, newRef(), '*', ['SUB mbc.z1']);
     const a = await awaitMetadataBatchAnswer(pre, mark, [METADATA_BATCH_SUB], 10000);
     expect(a.sub!.map(m => m.command), 'subscribed').toEqual(['770']);
+    // The control: registered, same account, subscribed the ordinary way.
+    const { c: ctl } = await preregClient({ acct });
+    await registerNow(ctl, false, 'mbcz');
+    ctl.send('METADATA * SUB mbc.z1');
+    await ctl.waitForParsedLine(m => m.command === '770' && m.params[m.params.length - 1] === 'mbc.z1', 10000);
     // Another connection of the account, registered, sets the key.
     const { c: other } = await preregClient({ acct });
-    await registerNow(other, false, 'mbcz');
-    other.send('METADATA * SET mbc.z1 :changed');
+    await registerNow(other, false, 'mbcy');
+    other.send('METADATA * SET mbc.z1 private :changed');
     await other.waitForParsedLine(m => m.command === '761' && m.params[2] === 'mbc.z1', 10000);
+    const told = await ctl.waitForParsedLine(
+      m => m.command === 'METADATA' && m.params[1] === 'mbc.z1', 10000);
+    expect(told.params[told.params.length - 1], 'the registered control is notified').toBe('changed');
     await fence(other);
+    await fence(ctl);
     await sleep(500);
     await fencePre(pre);
     expect(pre.allParsedLines.slice(mark).filter(m => m.command === 'METADATA').map(m => m.raw),
       'no notification before registration').toEqual([]);
   }, 60000);
+
+  describe('a reference that is not valid, inside the window (after 903, before CAP END)', () => {
+    it('an invalid reference is answered FAIL BATCH INVALID_REFTAG, nothing is subscribed, its BATCH - is swallowed', async () => {
+      const { c } = await preregClient({ acct: await freshAccount() });
+      // is_valid_batch_reftag(): [A-Za-z0-9_:-]{1,64}, not starting with ':'.
+      const bad = 'bad.ref!';
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${bad} ${CAP} *`);
+      c.send(`@batch=${bad} METADATA * SUB mbc.i1`);
+      c.send(`BATCH -${bad}`);
+      await fencePre(c);
+      const fails = c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL');
+      expect(fails.map(m => m.params.slice(0, 3)), 'one FAIL, the reference echoed').toEqual([['BATCH', 'INVALID_REFTAG', bad]]);
+      expect(repliesSince(c, mark), 'no 761/770/771').toEqual([]);
+      expect(c.allParsedLines.slice(mark).filter(m => m.command === 'BATCH').map(m => m.raw), 'no answer batch').toEqual([]);
+      expect(await subs(c, true), 'nothing subscribed').toEqual([]);
+    }, 60000);
+
+    it('an empty reference is answered 461 (ERR_NEEDMOREPARAMS) as for a registered client; nothing is subscribed', async () => {
+      const { c } = await preregClient({ acct: await freshAccount() });
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH + ${CAP} *`);
+      await fencePre(c);
+      const since = c.allParsedLines.slice(mark);
+      expect(since.filter(m => m.command === '461').map(m => m.params.slice(1, 2)), 'one 461 BATCH').toEqual([['BATCH']]);
+      expect(since.filter(m => m.command === 'FAIL' || m.command === 'BATCH').map(m => m.raw), 'nothing else').toEqual([]);
+      expect(await subs(c, true), 'nothing subscribed').toEqual([]);
+    }, 60000);
+  });
 });
