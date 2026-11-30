@@ -35,9 +35,9 @@ import {
   createClientOnServer, RawSocketClient, PRIMARY_SERVER, uniqueId, uniqueNick, IRC_OPER,
   getKeycloakAdminToken, authenticateSaslPlain,
 } from '../helpers/index.js';
-import { bouncerDisableHold } from '../helpers/bouncer.js';
+import { bouncerDisableHold, bouncerEnableHold } from '../helpers/bouncer.js';
 import {
-  awaitMetadataBatchAnswer, foreignAnswerBatches, METADATA_BATCH_SUB,
+  awaitMetadataBatchAnswer, foreignAnswerBatches, METADATA_BATCH_SUB, METADATA_BATCH_SET,
 } from '../helpers/metadata-batch-answer.js';
 
 const CAP = 'evilnet.github.io/metadata-batch';
@@ -558,6 +558,103 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       expect(since.filter(m => m.command === '461').map(m => m.params.slice(1, 2)), 'one 461 BATCH').toEqual([['BATCH']]);
       expect(since.filter(m => m.command === 'FAIL' || m.command === 'BATCH').map(m => m.raw), 'nothing else').toEqual([]);
       expect(await subs(c, true), 'nothing subscribed').toEqual([]);
+    }, 60000);
+  });
+
+  describe('completing registration clears the metadata batch cooldown', () => {
+    /** 48 keys of 40 characters, 8 to a SUB line: about 2000 counted bytes,
+     * a batch cooldown of (2 + 13) x 50 / 100 = 7 s -- far longer than the
+     * registration that follows, so a cooldown that survived it is seen. */
+    const longKeys = Array.from({ length: 48 }, (_, i) => `mbc.long.${String(i).padStart(2, '0')}`.padEnd(40, 'x'));
+    const longLines = Array.from({ length: 6 }, (_, i) => `SUB ${longKeys.slice(i * 8, i * 8 + 8).join(' ')}`);
+
+    /** A full SET batch of two keys, sent now, answered by one -set batch. */
+    async function expectSetBatchAccepted(c: RawSocketClient, what: string): Promise<void> {
+      const mark = c.allParsedLines.length;
+      sendBatch(c, newRef(), '*', ['SET mbc.after1 :one', 'SET mbc.after2 :two']);
+      await fence(c);
+      expect(failsSince(c, mark), `${what}: no FAIL BATCH (METADATA_BATCH_COOLDOWN)`).toEqual([]);
+      const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 15000);
+      expect(a.children.map(ch => ch.type), `${what}: one -set batch`).toEqual([METADATA_BATCH_SET]);
+      expect(failsSince(c, mark), `${what}: no FAIL BATCH (METADATA_BATCH_COOLDOWN)`).toEqual([]);
+    }
+
+    it('fresh: a batch before registration, then a full SET batch right after 001 is accepted at once', async () => {
+      const { c } = await preregClient({ acct: await freshAccount(), nick: 'mbcc' });
+      const mark = c.allParsedLines.length;
+      sendBatch(c, newRef(), '*', longLines);
+      const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SUB], 10000);
+      expect(a.sub!.length, 'subscribed').toBe(48);
+      c.capEnd();
+      await c.waitForNumeric('001', 20000);
+      // At once: no wait for the 376.  The subscriptions first (a plain
+      // SUBS, no batch: it does not touch the cooldown).
+      expect((await subs(c, false)).sort(), 'the subscriptions are kept').toEqual([...longKeys].sort());
+      await expectSetBatchAccepted(c, 'right after 001');
+      await c.waitForNumeric(['376', '422'], 15000);
+      await sleep(400);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('attach: a device that subscribed in a batch before registration has those subscriptions after attaching, and its first batch is accepted at once', async () => {
+      const acct = await freshAccount();
+      const { c: primary, nick } = await preregClient({ acct, nick: 'mbca' });
+      primary.capEnd();
+      await primary.waitForNumeric('001', 20000);
+      await primary.waitForNumeric(['376', '422'], 15000);
+      await sleep(400);
+      expect(await bouncerEnableHold(primary), 'a session to attach to').toBe(true);
+
+      const { c: dev } = await preregClient({ acct });
+      const mark = dev.allParsedLines.length;
+      sendBatch(dev, newRef(), '*', longLines);
+      await awaitMetadataBatchAnswer(dev, mark, [METADATA_BATCH_SUB], 10000);
+      dev.capEnd();
+      dev.register(nick!);
+      const welcome = await dev.waitForNumeric('001', 20000);
+      expect(welcome.params[0].toLowerCase(), 'attached: the session nick').toBe(nick!.toLowerCase());
+      // The subscriptions (kept: the device's own Client and Connection).
+      expect((await subs(dev, false)).sort(), 'the attached device keeps its subscriptions').toEqual([...longKeys].sort());
+      await expectSetBatchAccepted(dev, 'the attached device, right after 001');
+      await dev.waitForNumeric(['376', '422'], 15000);
+      await bouncerDisableHold(primary);
+    }, 60000);
+
+    it("the gap: another connection of the account changes a key right after the first one's registration burst; the first, subscribed before registration, is notified", async () => {
+      const acct = await freshAccount();
+      const { c: other } = await preregClient({ acct });
+      await registerNow(other, false, 'mbcg');
+      const { c: pre } = await preregClient({ acct, nick: 'mbcp' });
+      const mark = pre.allParsedLines.length;
+      sendBatch(pre, newRef(), '*', ['SUB mbc.gap1']);
+      await awaitMetadataBatchAnswer(pre, mark, [METADATA_BATCH_SUB], 10000);
+      pre.capEnd();
+      await pre.waitForNumeric('001', 20000);
+      await pre.waitForNumeric(['376', '422'], 15000);
+      // The burst is over: no wait, no fence.
+      other.send('METADATA * SET mbc.gap1 private :late');
+      const told = await pre.waitForParsedLine(m => m.command === 'METADATA' && m.params[1] === 'mbc.gap1', 10000);
+      expect(told.params[told.params.length - 1]).toBe('late');
+    }, 60000);
+
+    it('the same change made before a SUB batch sent after registration is not notified', async () => {
+      // The control for the gap: SUB sends no current values (770 only), so
+      // a change made before the subscription is never told to it.  The
+      // change is acknowledged (761) before the batch is sent: no race.
+      const acct = await freshAccount();
+      const { c: other } = await preregClient({ acct });
+      await registerNow(other, false, 'mbcq');
+      const { c: late } = await preregClient({ acct });
+      await registerNow(late, false, 'mbcl');
+      other.send('METADATA * SET mbc.gap2 private :early');
+      await other.waitForParsedLine(m => m.command === '761' && m.params[2] === 'mbc.gap2', 10000);
+      const mark = late.allParsedLines.length;
+      sendBatch(late, newRef(), '*', ['SUB mbc.gap2']);
+      await awaitMetadataBatchAnswer(late, mark, [METADATA_BATCH_SUB], 10000);
+      await fence(late);
+      await sleep(500);
+      expect(late.allParsedLines.slice(mark).filter(m => m.command === 'METADATA').map(m => m.raw),
+        'a change before the SUB is not told').toEqual([]);
     }, 60000);
   });
 });
