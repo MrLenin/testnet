@@ -23,6 +23,18 @@
  * left open on a connection that never registers is failed TIMEOUT no later
  * than the registration timeout.
  *
+ * A revive (a held session's client takes the socket of a connection that
+ * logged in to its account) gives the held client the reviving connection's
+ * subscriptions and client batch state -- its dead batch reference, the
+ * failed batch's window, the BATCH_RATE_LIMIT opens count (one count for
+ * multiline and metadata openings) -- and none of the previous socket's:
+ * connection-scoped state is per device.  A held client keeps no
+ * subscriptions (that free itself is not visible on the wire: what the
+ * cases can see is the revived client's list).  The previous socket goes
+ * away abruptly; the hold is awaited on the oper's WHO (a held ghost shows
+ * G).  Each revive case turns the hold off at its end (no held session is
+ * left behind).
+ *
  * Each case logs in a fresh Keycloak account (deleted in afterAll).
  * "Nothing subscribed" is read with METADATA * SUBS: before registration
  * (fenced by CAP LIST, which an unregistered connection is answered) or
@@ -32,7 +44,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
-  createClientOnServer, RawSocketClient, PRIMARY_SERVER, uniqueId, uniqueNick, IRC_OPER,
+  createClientOnServer, createRawSocketClient, RawSocketClient, PRIMARY_SERVER, uniqueId, uniqueNick, IRC_OPER,
   getKeycloakAdminToken, authenticateSaslPlain,
 } from '../helpers/index.js';
 import { bouncerDisableHold, bouncerEnableHold } from '../helpers/bouncer.js';
@@ -138,10 +150,12 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
    * draft/metadata-2, labeled-response, the capability and sasl (and
    * @a opts.caps), logged in by SASL PLAIN as @a opts.acct when given, and,
    * with @a opts.nick, sent NICK and USER (registration then waits for CAP
-   * END).  Returns before CAP END (connectPreAway(), pre-away-session.test.ts,
-   * the model). */
-  async function preregClient(opts: { acct?: string; nick?: string; caps?: string[] } = {}): Promise<{ c: RawSocketClient; nick?: string }> {
-    const c = await createClientOnServer(PRIMARY_SERVER);
+   * END), on the hub's port @a opts.port when given.  Returns before CAP END
+   * (connectPreAway(), pre-away-session.test.ts, the model). */
+  async function preregClient(opts: { acct?: string; nick?: string; caps?: string[]; port?: number } = {}): Promise<{ c: RawSocketClient; nick?: string }> {
+    const c = opts.port
+      ? await createRawSocketClient(PRIMARY_SERVER.host, opts.port)
+      : await createClientOnServer(PRIMARY_SERVER);
     mine.push(c);
     const ls = await c.capLs(302);
     expect(ls.get(CAP) ?? '', 'the capability advertises before-connect').toMatch(/(^|,)before-connect$/);
@@ -655,6 +669,270 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       await sleep(500);
       expect(late.allParsedLines.slice(mark).filter(m => m.command === 'METADATA').map(m => m.raw),
         'a change before the SUB is not told').toEqual([]);
+    }, 60000);
+  });
+
+  describe('a revive: the held client takes the reviving connection\'s subscriptions and batch state', () => {
+    /** The hub's port whose class has the default fake lag (RequireSASL). */
+    const LAG_PORT = 6675;
+
+    /** A registered connection of @a acct with hold on (the primary of its
+     * session); @a opts.subs subscribed after registration and listed. */
+    async function primaryWithHold(acct: string, opts: { subs?: string[]; caps?: string[] } = {}): Promise<{ c: RawSocketClient; nick: string }> {
+      const { c, nick } = await preregClient({ acct, nick: 'mbrv', caps: opts.caps });
+      c.capEnd();
+      const w = await c.waitForNumeric('001', 20000);
+      await c.waitForNumeric(['376', '422'], 15000);
+      await sleep(400);
+      expect(await bouncerEnableHold(c), 'hold on: a session').toBe(true);
+      if (opts.subs?.length) {
+        c.send(`METADATA * SUB ${opts.subs.join(' ')}`);
+        expect((await subs(c, false)).sort(), 'the previous socket subscribed').toEqual([...opts.subs].sort());
+      }
+      return { c, nick: w.params[0] || nick! };
+    }
+
+    /** The session of @a nick is held: the oper's WHO shows its G flag (a
+     * held ghost, whocmds.c; nobody in these cases is away), polled. */
+    async function awaitHeld(nick: string): Promise<void> {
+      const deadline = Date.now() + 10000;
+      for (;;) {
+        const mark = oper.allParsedLines.length;
+        oper.send(`WHO ${nick}`);
+        await oper.waitForParsedLine(m => m.command === '315' && at(oper, m) >= mark, 10000);
+        const row = oper.allParsedLines.slice(mark).find(m => m.command === '352');
+        if (row && (row.params[6] ?? '').startsWith('G')) return;
+        if (Date.now() > deadline) throw new Error(`${nick} not held within 10 s`);
+        await sleep(250);
+      }
+    }
+
+    /** @a c goes away abruptly (no QUIT: its session is held), out of the
+     * connections afterEach closes; returns once the session is held. */
+    async function dropToHold(c: RawSocketClient, nick: string): Promise<void> {
+      const i = mine.indexOf(c);
+      if (i >= 0) mine.splice(i, 1);
+      c.close();
+      await awaitHeld(nick);
+    }
+
+    /** CAP END alone on a reviving connection (NICK and USER were sent
+     * before it); the welcome names the session's nick.  Returns after the
+     * MOTD end: nothing else is sent in CAP END's write. */
+    async function revive(c: RawSocketClient, nick: string): Promise<Msg> {
+      c.capEnd();
+      const w = await c.waitForNumeric('001', 20000);
+      expect(w.params[0].toLowerCase(), 'revived: the session nick').toBe(nick.toLowerCase());
+      await c.waitForNumeric(['376', '422'], 15000);
+      await sleep(400);
+      return w;
+    }
+
+    it('revive: the revived client has exactly the subscriptions the reviving connection made before registration', async () => {
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct, { subs: ['mbr.a.old1', 'mbr.a.old2'] });
+      await dropToHold(first, nick);
+      const { c } = await preregClient({ acct, nick: 'mbrn' });
+      const mark = c.allParsedLines.length;
+      sendBatch(c, newRef(), '*', ['SUB mbr.a.new1 mbr.a.new2']);
+      const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SUB], 10000);
+      expect(a.sub!.map(m => `${m.command} ${m.params[m.params.length - 1]}`)).toEqual(['770 mbr.a.new1', '770 mbr.a.new2']);
+      await revive(c, nick);
+      expect((await subs(c, false)).sort(), "exactly the reviving connection's, none of the previous socket's")
+        .toEqual(['mbr.a.new1', 'mbr.a.new2']);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive: a reviving connection that subscribed to nothing has none', async () => {
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct, { subs: ['mbr.b.old1'] });
+      await dropToHold(first, nick);
+      const { c } = await preregClient({ acct, nick: 'mbrn' });
+      await revive(c, nick);
+      expect(await subs(c, false), "none of the previous socket's").toEqual([]);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive: a reviving connection without the metadata capability leaves no subscriptions', async () => {
+      // A pin: the registration check already empties the list of a client
+      // that is not metadata-aware.  Seen by negotiating the capability
+      // after registration and asking SUBS.
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct, { subs: ['mbr.c.old1'] });
+      await dropToHold(first, nick);
+      const c = await createClientOnServer(PRIMARY_SERVER);
+      mine.push(c);
+      await c.capLs(302);
+      expect((await c.capReq(['batch', 'labeled-response', 'sasl'])).nak).toEqual([]);
+      expect((await authenticateSaslPlain(c, acct, PASSWORD)).success).toBe(true);
+      c.register(uniqueNick('mbrn'));
+      await revive(c, nick);
+      const r = await c.capReq(['draft/metadata-2']);
+      expect(r.nak, 'the capability after registration').toEqual([]);
+      expect(await subs(c, false), "none of the previous socket's").toEqual([]);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive with NICK deferred: the -sub batch names *, and the subscriptions are on the revived client', async () => {
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct, { subs: ['mbr.d.old1'] });
+      await dropToHold(first, nick);
+      const { c } = await preregClient({ acct });
+      // The held session's nick: NICK is deferred until registration.
+      c.register(nick);
+      await fencePre(c);
+      const mark = c.allParsedLines.length;
+      sendBatch(c, newRef(), '*', ['SUB mbr.d.new1 mbr.d.new2']);
+      const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SUB], 10000);
+      expect(a.children[0].params, 'the -sub batch').toEqual(['*']);
+      expect(a.sub!.map(m => [m.command, m.params[0], m.params[m.params.length - 1]]), 'each 770')
+        .toEqual([['770', '*', 'mbr.d.new1'], ['770', '*', 'mbr.d.new2']]);
+      await revive(c, nick);
+      expect((await subs(c, false)).sort(), 'on the revived client').toEqual(['mbr.d.new1', 'mbr.d.new2']);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive: a batch processed on the previous socket seconds before does not refuse the first batch after the revive', async () => {
+      // A pin since registration clears the cooldown.  48 keys of 40
+      // characters, 8 to a SUB line: about 2000 counted bytes, a cooldown of
+      // (2 + 13) x 50 / 100 = 7 s on the previous socket.
+      const COOLDOWN = 7;
+      const keys = Array.from({ length: 48 }, (_, i) => `mbr.e.${String(i).padStart(2, '0')}`.padEnd(40, 'x'));
+      const lines = Array.from({ length: 6 }, (_, i) => `SUB ${keys.slice(i * 8, i * 8 + 8).join(' ')}`);
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct);
+      const fm = first.allParsedLines.length;
+      sendBatch(first, newRef(), '*', lines);
+      const fa = await awaitMetadataBatchAnswer(first, fm, [METADATA_BATCH_SUB], 10000);
+      expect(fa.sub!.length, 'the previous socket subscribed').toBe(48);
+      const appliedAt = Date.now();
+      await dropToHold(first, nick);
+      const { c } = await preregClient({ acct, nick: 'mbrn' });
+      await revive(c, nick);
+      const mark = c.allParsedLines.length;
+      sendBatch(c, newRef(), '*', ['SUB mbr.e.after']);
+      const elapsed = (Date.now() - appliedAt) / 1000;
+      console.log(`[metadata-batch-before-connect] first batch after the revive sent ${elapsed.toFixed(1)} s after the previous socket's`);
+      expect(elapsed, `inside the previous socket's ${COOLDOWN} s cooldown`).toBeLessThan(COOLDOWN);
+      const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SUB], 10000);
+      await fence(c);
+      expect(failsSince(c, mark), 'no FAIL BATCH (METADATA_BATCH_COOLDOWN)').toEqual([]);
+      expect(a.sub!.map(m => `${m.command} ${m.params[m.params.length - 1]}`)).toEqual(['770 mbr.e.after']);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive: a METADATA line tagged with a batch refused before registration, arriving after the revive, is ignored', async () => {
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct);
+      await dropToHold(first, nick);
+      const { c, nick: own } = await preregClient({ acct, nick: 'mbrn' });
+      const ref = newRef();
+      const mark = c.allParsedLines.length;
+      // Refused at its opening: a target other than *.
+      sendBatch(c, ref, own!, ['SUB mbr.f.in']);
+      await fencePre(c);
+      expectRefusedOnce(c, mark, 'target the nick');
+      await revive(c, nick);
+      // In a write of its own, after the revive.
+      const late = c.allParsedLines.length;
+      c.send(`@batch=${ref} METADATA * SUB mbr.f.late`);
+      await fence(c);
+      expect(c.allParsedLines.slice(late).filter(m => ['770', '771', 'FAIL', 'BATCH'].includes(m.command)).map(m => m.raw),
+        'the tagged line is ignored: no 770, no FAIL').toEqual([]);
+      expect(await subs(c, false), 'nothing subscribed').toEqual([]);
+      await bouncerDisableHold(c);
+    }, 60000);
+
+    it('revive: lines tagged with a batch still open at CAP END (failed there), sent after the revive, are ignored and not fake-lagged one by one', async () => {
+      // The reviving connection is on the fake-lagged class.  24 lines,
+      // charged one by one, would cost at least 24 x 2 s - 10 s (how far a
+      // connection may run ahead) - 20 s (POSTREG_GRACE, granted at a revive
+      // as at a registration) = 18 s; inside the failed batch's window
+      // (max-lines 100 more) they cost none ('lines behind a failed batch',
+      // metadata-batch.test.ts, the model).
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct);
+      await dropToHold(first, nick);
+      const { c } = await preregClient({ acct, nick: 'mbrn', port: LAG_PORT });
+      const ref = newRef();
+      const mark = c.allParsedLines.length;
+      sendBatch(c, ref, '*', ['SUB mbr.h.in'], { open: true });
+      await fencePre(c);
+      expect(failsSince(c, mark), 'open: not failed yet').toEqual([]);
+      const welcome = await revive(c, nick);
+      expectRefusedOnce(c, mark, 'open at CAP END');
+      expect(at(c, c.allParsedLines.slice(mark).find(isFailBatch)!), 'failed before 001').toBeLessThan(at(c, welcome));
+      const late = c.allParsedLines.length;
+      const token = `mbrh${uniqueId().slice(0, 6)}`;
+      const lines = Array.from({ length: 24 }, (_, i) => `@batch=${ref} METADATA * SUB mbr.h.l${String(i).padStart(2, '0')}`);
+      const sentAt = Date.now();
+      c.send([...lines, `PING :${token}`].join('\r\n'));
+      let pongMs: number | null = null;
+      try {
+        await c.waitForLine(new RegExp(`PONG .*${token}`), 3000);
+        pongMs = Date.now() - sentAt;
+      } catch { /* held back */ }
+      console.log(`[metadata-batch-before-connect] 24 lines behind the failed batch after the revive: PONG after ${pongMs === null ? '> 3000' : pongMs} ms`);
+      expect(pongMs, 'PONG within 3 s: the lines were not charged one by one (at least 18 s if they were)').not.toBeNull();
+      expect(c.allParsedLines.slice(late).filter(m => ['770', '771', 'FAIL', 'BATCH'].includes(m.command)).map(m => m.raw),
+        'the tagged lines are ignored').toEqual([]);
+      if (pongMs === null) await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+      expect(await subs(c, false), 'nothing subscribed').toEqual([]);
+      await bouncerDisableHold(c);
+    }, 150000);
+
+    it('a held session\'s client keeps no subscriptions: after two holds, a revive by a connection that subscribed to nothing lists none of the keys either previous socket had', async () => {
+      // The free at the hold is not visible on the wire (a held client is
+      // sent nothing); what is: no key of a previous socket -- subscribed
+      // after registration, or before it and taken over by a revive --
+      // reaches a later one.
+      const acct = await freshAccount();
+      const { c: first, nick } = await primaryWithHold(acct, { subs: ['mbr.g.first'] });
+      await dropToHold(first, nick);
+      const { c: second } = await preregClient({ acct, nick: 'mbrn' });
+      const m2 = second.allParsedLines.length;
+      sendBatch(second, newRef(), '*', ['SUB mbr.g.second']);
+      await awaitMetadataBatchAnswer(second, m2, [METADATA_BATCH_SUB], 10000);
+      await revive(second, nick);
+      second.send('METADATA * SUB mbr.g.later');
+      expect((await subs(second, false)).sort(), 'the second socket').toEqual(['mbr.g.later', 'mbr.g.second']);
+      await dropToHold(second, nick);
+      const { c: third } = await preregClient({ acct, nick: 'mbrn' });
+      await revive(third, nick);
+      expect(await subs(third, false), 'none of either previous socket').toEqual([]);
+      await bouncerDisableHold(third);
+    }, 90000);
+
+    it('revive: the batch opening count is the reviving connection\'s (a multiline opening is accepted after the previous socket exhausted the limit)', async () => {
+      await setting('BATCH_RATE_LIMIT', '2');
+      try {
+        const acct = await freshAccount();
+        const { c: first, nick } = await primaryWithHold(acct, { caps: ['draft/multiline'] });
+        // Two openings (the second replaces the first, neither is closed: no
+        // multiline cooldown starts); the third is over the limit.
+        const fm = first.allParsedLines.length;
+        first.send(`BATCH +mra${uniqueId().slice(0, 5)} draft/multiline ${nick}`);
+        first.send(`BATCH +mrb${uniqueId().slice(0, 5)} draft/multiline ${nick}`);
+        const over = `mrc${uniqueId().slice(0, 5)}`;
+        first.send(`BATCH +${over} draft/multiline ${nick}`);
+        await fence(first);
+        expect(failsSince(first, fm), 'the previous socket exhausted the limit').toEqual([['BATCH', 'RATE_LIMIT_EXCEEDED']]);
+        await dropToHold(first, nick);
+        const { c } = await preregClient({ acct, nick: 'mbrn', caps: ['draft/multiline'] });
+        await revive(c, nick);
+        const mark = c.allParsedLines.length;
+        const ref = `mrd${uniqueId().slice(0, 5)}`;
+        const text = `mbr multiline ${uniqueId().slice(0, 6)}`;
+        c.send(`BATCH +${ref} draft/multiline ${nick}`);
+        c.send(`@batch=${ref} PRIVMSG ${nick} :${text}`);
+        c.send(`BATCH -${ref}`);
+        await c.waitForParsedLine(m => m.command === 'PRIVMSG' && m.params[m.params.length - 1] === text && at(c, m) >= mark, 10000);
+        await fence(c);
+        expect(failsSince(c, mark), 'no FAIL BATCH (RATE_LIMIT_EXCEEDED)').toEqual([]);
+        await bouncerDisableHold(c);
+      } finally {
+        await reset('BATCH_RATE_LIMIT');
+      }
     }, 60000);
   });
 });
