@@ -1580,14 +1580,21 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       const other = await accountClient(acct, 'mbpm');   // the same account, without fake lag
       const left = await startCooldown(c);
       const lines = pipelinedLines(100, 'mb.q');
-      // What fake lag would have cost: at least 2 s a line, less the 10 s allowance.
-      const wouldCost = lines.length * 2 - 10;
+      // What fake lag would have cost, a true lower bound: at least the
+      // class's 2 s minimum a line (each of these lines is charged 2 + 134/120
+      // = 3 s), less the 10 s a connection may run ahead and the 20 s
+      // POSTREG_GRACE credit a new registration starts with (the bed sets no
+      // FAKELAG_POOL to borrow from): 100 x 2 - 10 - 20 = 170 s.
+      const POSTREG_GRACE = 20;
+      const wouldCost = lines.length * 2 - 10 - POSTREG_GRACE;
       const { f, pongMs, mark } = await pipelineBehind(c, lines, 5000);
       expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
       expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeLessThanOrEqual(left);
+      expect(Number(f.params[2]), `seconds: ${f.params[2]}, at least the first batch's ${left} s less the time it took`).toBeGreaterThanOrEqual(left - 3);
       console.log(`[metadata-batch] 100 lines behind a refused open: the PING after them answered after `
         + `${pongMs === null ? '> 5000' : pongMs} ms (charged one by one: at least ${wouldCost} s)`);
-      expect(pongMs, `PONG within 5 s (fake lag would have cost at least ${wouldCost} s)`).not.toBeNull();
+      expect(pongMs, `PONG within 5 s (charged one by one, fake lag would have cost at least ${wouldCost} s: `
+        + `${lines.length} lines x 2 s minimum - 10 s window - ${POSTREG_GRACE} s POSTREG_GRACE)`).not.toBeNull();
       const after = c.allParsedLines.slice(mark);
       expect(after.filter(isFailBatch).map(m => m.raw), 'FAIL BATCH lines').toHaveLength(1);
       expect(after.filter(m => m.command === 'BATCH' || m.command === '761' || m.command === 'ERROR').map(m => m.raw)).toEqual([]);
@@ -1617,7 +1624,10 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       const elapsed = Math.ceil((Date.now() - failedAt) / 1000);
       const want = Math.max(before, price);
       console.log(`[metadata-batch] cooldown before the pipelined lines ${before} s, failure price ${price} s, reported after ${elapsed} s: ${n} s`);
-      expect(n, 'longer than what was left before the lines').toBeGreaterThan(before);
+      // The failure price is the larger of the two (from the helpers, so no
+      // clock is raced); what is reported is the price counted from the
+      // failure, never more than the larger of the two.
+      expect(price, `the failure price ${price} s is longer than what the applied batch left (${before} s)`).toBeGreaterThan(before);
       expect(n, `at most max(${before}, ${price})`).toBeLessThanOrEqual(want);
       expect(n, `at least the price less the time since the failure (${elapsed} s)`).toBeGreaterThanOrEqual(price - elapsed - 1);
       await sleep(n * 1000 + 1100);
