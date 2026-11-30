@@ -137,6 +137,7 @@ async function operSyncOf(oper: RawSocketClient): Promise<void> {
 async function resetSettings(oper: RawSocketClient): Promise<void> {
   oper.send('RESET METADATA_BATCH_MAX_LINES');
   oper.send('RESET METADATA_BATCH_MAX_BYTES');
+  oper.send('RESET METADATA_BATCH_BEFORE_CONNECT');
   oper.send('RESET CAP_evilnet_metadata_batch');
   oper.send('RESET BATCH_RATE_LIMIT');
   oper.send('RESET CLIENT_BATCH_TIMEOUT');
@@ -204,7 +205,7 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
   it('is advertised with its limits', async () => {
     const { ls } = await registered('mbls');
-    expect(ls.get(CAP)).toBe('max-lines=100,max-bytes=32768');
+    expect(ls.get(CAP)).toBe('max-lines=100,max-bytes=32768,before-connect');
   }, 30000);
 
   it('follows its settings', async () => {
@@ -212,15 +213,15 @@ describe('evilnet.github.io/metadata-batch capability', () => {
     oper.send('SET METADATA_BATCH_MAX_LINES 50');
     const changed = await watcher.waitForParsedLine(
       m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].startsWith(`${CAP}=`), 10000);
-    expect(changed.params[2]).toBe(`${CAP}=max-lines=50,max-bytes=32768`);
+    expect(changed.params[2]).toBe(`${CAP}=max-lines=50,max-bytes=32768,before-connect`);
 
     oper.send('SET METADATA_BATCH_MAX_BYTES 4096');
     const bytes = await watcher.waitForParsedLine(
       m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].includes('max-bytes=4096'), 10000);
-    expect(bytes.params[2]).toBe(`${CAP}=max-lines=50,max-bytes=4096`);
+    expect(bytes.params[2]).toBe(`${CAP}=max-lines=50,max-bytes=4096,before-connect`);
 
     // A client connecting now is told the new value.
-    expect((await registered('mbls2')).ls.get(CAP)).toBe('max-lines=50,max-bytes=4096');
+    expect((await registered('mbls2')).ls.get(CAP)).toBe('max-lines=50,max-bytes=4096,before-connect');
 
     // 0 lines withdraws it: CAP DEL, and CAP LS no longer lists it.
     oper.send('SET METADATA_BATCH_MAX_LINES 0');
@@ -233,14 +234,33 @@ describe('evilnet.github.io/metadata-batch capability', () => {
     oper.send('SET METADATA_BATCH_MAX_LINES 100');
     const back = await watcher.waitForParsedLine(
       m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].startsWith(`${CAP}=`), 10000);
-    expect(back.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=4096`);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=4096,before-connect`);
 
     oper.send('RESET METADATA_BATCH_MAX_BYTES');
     const reset = await watcher.waitForParsedLine(
       m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].includes('max-bytes=32768'), 10000);
-    expect(reset.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768`);
-    expect((await registered('mbls4')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768');
+    expect(reset.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768,before-connect`);
+    expect((await registered('mbls4')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768,before-connect');
   }, 90000);
+
+  it('the value carries before-connect while METADATA_BATCH_BEFORE_CONNECT is on', async () => {
+    const { ls } = await registered('mbbc');
+    expect(ls.get(CAP)).toMatch(/,before-connect$/);
+  }, 30000);
+
+  it('switching it off re-announces the value without the token (CAP NEW), on again with it', async () => {
+    oper.send('SET METADATA_BATCH_BEFORE_CONNECT FALSE');
+    const off = await watcher.waitForParsedLine(
+      m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].startsWith(`${CAP}=`), 10000);
+    expect(off.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768`);
+    expect((await registered('mbbc2')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768');
+
+    oper.send('SET METADATA_BATCH_BEFORE_CONNECT TRUE');
+    const on = await watcher.waitForParsedLine(
+      m => m.command === 'CAP' && m.params[1] === 'NEW' && m.params[2].startsWith(`${CAP}=`), 10000);
+    expect(on.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768,before-connect`);
+    expect((await registered('mbbc3')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768,before-connect');
+  }, 60000);
 
   /** Every setting back to its default, and a moment for the notices. */
   async function resetAll(): Promise<void> {
@@ -282,7 +302,7 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
     oper.send('SET METADATA_BATCH_MAX_LINES 40');
     const back = await w.waitForParsedLine(isNew, 10000);
-    expect(back.params[2]).toBe(`${CAP}=max-lines=40,max-bytes=20000`);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=40,max-bytes=20000,before-connect`);
     await expectSilent(w, 1500);   // exactly one NEW
     await resetAll();
   }, 60000);
@@ -301,7 +321,7 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
     oper.send('SET CAP_evilnet_metadata_batch TRUE');
     const back = await w.waitForParsedLine(isNew, 10000);
-    expect(back.params[2]).toBe(`${CAP}=max-lines=30,max-bytes=20000`);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=30,max-bytes=20000,before-connect`);
     await expectSilent(w, 1500);
     await resetAll();
   }, 60000);
@@ -347,14 +367,14 @@ describe('evilnet.github.io/metadata-batch capability', () => {
     expect(lsOff!.has('draft/metadata-2'), 'CAP LS while off: draft/metadata-2').toBe(false);
     expect(lsOff!.has(CAP), 'CAP LS while off: the batch capability').toBe(false);
     expect(back, 'CAP NEW of the batch capability when draft/metadata-2 is back').not.toBeNull();
-    expect(back!.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768`);
+    expect(back!.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768,before-connect`);
     expect(seen.filter(isDel).map(m => m.raw), 'one CAP DEL').toHaveLength(1);
     expect(seen.filter(isNew).map(m => m.raw), 'one CAP NEW').toHaveLength(1);
     // The batch capability's DEL after the metadata capability's, its NEW after.
     expect(seen.indexOf(seen.filter(isDel)[0])).toBeGreaterThan(seen.indexOf(off));
     expect(seen.findIndex(m => m.raw === back!.raw)).toBeGreaterThan(seen.indexOf(on));
     // Offered again: a client connecting now is told it.
-    expect((await registered('mbls5')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768');
+    expect((await registered('mbls5')).ls.get(CAP)).toBe('max-lines=100,max-bytes=32768,before-connect');
   }, 60000);
 
   it('withdrawn by its own switch, it says nothing while the metadata capability goes off and comes back', async () => {
@@ -380,7 +400,7 @@ describe('evilnet.github.io/metadata-batch capability', () => {
 
     oper.send('SET CAP_evilnet_metadata_batch TRUE');
     const back = await w.waitForParsedLine(isNew, 10000);
-    expect(back.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768`);
+    expect(back.params[2]).toBe(`${CAP}=max-lines=100,max-bytes=32768,before-connect`);
     await expectSilent(w, 1500);
     await resetAll();
   }, 60000);
