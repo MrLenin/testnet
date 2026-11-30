@@ -314,13 +314,16 @@ in this order:
 
 The parameter of both batches is, for a channel, the channel as the client's
 `BATCH +` named it, and for a self target the client's nickname when the batch
-is processed (or `*`: by a server that echoes `*` in its replies to a command
-sent to `*`, and for a client that has not sent a nickname yet). A self target
-names the connection, and the nickname the batch
-was opened on may by then be someone else's. The replies inside a batch are
-those the commands would have been answered with alone, so each names its
-target as its own command spelled it, which may differ in case from the
-parameter.
+is processed, or `*`: by a server that echoes `*` in its replies to a command
+sent to `*`, and until the server has accepted a nickname for the connection.
+A server may defer accepting a nickname until registration, so a client that
+has sent `NICK` before registration can still be answered `*`. A client
+matching the answer to a batch it sent before registration MUST accept either
+`*` or the nickname it sent. A self target names the connection, and the
+nickname the batch was opened on may by then be someone else's. The replies
+inside a batch are those the commands would have been answered with alone, so
+each names its target as its own command spelled it, which may differ in case
+from the parameter.
 
 A batch of either type is sent only when the metadata batch held commands of
 its kind: a batch of `SET` commands only is answered with one `-set` batch, a
@@ -444,9 +447,9 @@ inside the window before registration),
 opened more batches in a period than the server allows) and
 `TIMEOUT <reference>` (the batch was not ended in time). A server that looks
 for abandoned batches periodically can send `TIMEOUT` some time after the
-batch's time ran out. A batch that a client left open before registration and
-never ended is failed with `TIMEOUT` no later than the moment the server
-closes the connection that never registered.
+batch's time ran out. A server MAY close a connection that never completed
+registration without a `FAIL BATCH` reply for a batch still open on it; that
+batch goes with the connection, and none of its commands is processed.
 
 When a server sends any of these, or any other `FAIL BATCH` reply for the
 batch, it MUST discard the whole batch. None of its commands is processed, no
@@ -655,10 +658,12 @@ without the per-command charge. For an authenticated connection the batch's
 own bounds apply as they do after registration: `max-lines`, `max-bytes`, one
 open client batch per connection, and the limit on openings, against which an
 accepted opening before registration counts like any other. A batch left open
-before registration is failed no later than the server closes the connection;
-on a server that closes a connection that does not register after a time of
-its own, that can be later than the time it allows an open batch after
-registration.
+before registration lasts at most until the server closes the connection for
+not registering; it may be failed with `TIMEOUT` before then, or go with the
+connection unanswered (see Errors). A server's limit on what it queues for a
+connection that has not registered may be lower than its limit after
+registration; size it for the answer to a batch, which grows with the number
+of keys the batch names.
 
 A batch processed before registration starts the cooldown like any other,
 but the cooldown should end when registration completes. The batch before
@@ -892,10 +897,11 @@ Subscribing before registration
 The capability's value holds `before-connect`. The client sends the batch
 after `903` and ends it before `CAP END`; the answer is the same `-sub` batch
 as after registration, sent when the batch is closed. Had the client not yet
-sent `NICK`, the batch's parameter and the replies would name `*`. No
-synchronization follows. The subscriptions are in effect when the server sends
-the client its own metadata during registration (here one key the account
-already had), and from then on.
+sent `NICK`, or had the server deferred accepting it until registration, the
+batch's parameter and the replies would name `*`. No synchronization follows.
+The subscriptions are in effect when the server sends the client its own
+metadata during registration (here one key the account already had), and from
+then on.
 
 ---
 
