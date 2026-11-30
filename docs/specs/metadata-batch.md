@@ -88,7 +88,9 @@ not negotiated `batch` as it refuses a batch type it does not support (see
 Capabilities); for such a client before registration, see Sent by clients.
 
 This specification also uses the [client batch][], [message tags][] and
-[standard replies][] frameworks.
+[standard replies][] frameworks. A metadata batch sent before connection
+registration has completed (Sent by clients) additionally requires the client
+to have authenticated with [SASL][].
 
 ### Capabilities
 
@@ -115,6 +117,10 @@ The following capability keys are defined:
   metadata batch. *REQUIRED*
 * `max-bytes` - the maximum total byte length of the commands in one metadata
   batch, as defined below. *REQUIRED*
+* `before-connect` - the server accepts a metadata batch of subscription
+  commands before connection registration has completed, as Sent by clients
+  describes. *OPTIONAL*. It has no value; clients MUST ignore a value attached
+  to it.
 
 Each command in the batch contributes to `max-bytes` the length in bytes of
 its command name, plus, for each of its parameters, one byte for the space
@@ -126,7 +132,9 @@ is not how the [multiline][] specification counts its own `max-bytes`, which
 covers only the message texts.
 
 Servers MAY change these values at any time and announce the change with
-`CAP NEW`, as for any capability value. A metadata batch is held to the
+`CAP NEW`, as for any capability value; a server that starts or stops
+accepting batches before registration announces the arrival or removal of the
+`before-connect` token the same way. A metadata batch is held to the
 `max-lines` and `max-bytes` in effect when it was opened, whatever the values
 become while it is open. Servers MAY also stop offering the
 capability, and announce that with `CAP DEL`. A client that, after
@@ -185,9 +193,37 @@ MUST only be sent in a batch whose target is the client itself. The three
 kinds MAY be mixed in one batch; the order in which the server processes them
 is described below. A batch MAY be empty.
 
-Clients MUST NOT open a metadata batch before connection registration has
-completed. A server refuses such an opening from a client that has
-negotiated this capability, a metadata capability and `batch` (see Errors).
+Before connection registration has completed, clients MUST NOT open a
+metadata batch unless the capability's value holds the `before-connect`
+token. When it does, a client MAY open a metadata batch before registration
+has completed, if all of the following hold:
+
+* the client has authenticated: it has received `903 RPL_SASLSUCCESS` for a
+  [SASL][] authentication on this connection;
+* the client has not yet sent `CAP END`, and it sends the batch's closing
+  `BATCH -` before it sends `CAP END`;
+* the batch's target is `*`;
+* the batch holds `SUB` and `UNSUB` commands only.
+
+Both ends of this window are messages the client itself receives or sends. A
+server completes registration at a moment the client cannot observe, which is
+why the window is not defined as "until registration completes". Once it has
+sent `CAP END`, a client MUST NOT open a metadata batch until registration
+has completed.
+
+A server refuses an opening `BATCH` sent before registration has completed
+that does not meet these conditions, from a client that has negotiated this
+capability, a metadata capability and `batch` (see Errors). It fails a batch
+that breaks them after it was opened: one that holds a `SET`, and one that is
+still open when the server receives `CAP END`. Registration then goes on as
+it would have. An opening that does meet the conditions is otherwise treated
+as one after registration is: its reference is checked, and the limits on
+openings and the cooldown between batches apply.
+
+The subscriptions a batch makes before registration are the connection's own
+and MUST be in effect when registration completes and afterwards, as those
+made by `SUB` commands sent before registration are.
+
 A client that has not negotiated `batch` is not using metadata batches: before
 registration has completed, a server MAY ignore its opening `BATCH` without
 a reply and process the commands tagged with its reference as the ordinary
@@ -278,8 +314,9 @@ in this order:
 
 The parameter of both batches is, for a channel, the channel as the client's
 `BATCH +` named it, and for a self target the client's nickname when the batch
-is processed (or `*`, by a server that echoes `*` in its replies to a command
-sent to `*`). A self target names the connection, and the nickname the batch
+is processed (or `*`: by a server that echoes `*` in its replies to a command
+sent to `*`, and for a client that has not sent a nickname yet). A self target
+names the connection, and the nickname the batch
 was opened on may by then be someone else's. The replies inside a batch are
 those the commands would have been answered with alone, so each names its
 target as its own command spelled it, which may differ in case from the
@@ -359,6 +396,13 @@ batch with `*ALL` as its parameter or one `774` with `*ALL` as its target (for
 a labeled metadata batch, inside its labeled response, as for a labeled
 `SUB`). Otherwise it MUST NOT synchronize.
 
+A metadata batch processed before connection registration has completed is
+not followed by a synchronization, under either metadata version, and the
+server MUST NOT send one for it. `draft/metadata-3` generates none for a
+`SUB` used before connection registration has completed, and the client is
+sent its own metadata during registration, as the metadata capability
+requires.
+
 ### Errors
 
 Servers MUST use `FAIL` messages from the [standard replies][] framework to
@@ -375,23 +419,34 @@ notify clients of errors with a metadata batch as a whole. The command is
   after the last metadata batch the server processed for it than the server
   allows. `<seconds>` is a positive integer, the minimum time the client
   should wait before opening another
-* `METADATA_BATCH_INVALID`: any other error, including an opening `BATCH`
-  that has no target or whose target is not `*`, the client's own nickname or
-  a valid channel name, an opening `BATCH` sent before connection
-  registration has completed by a client that has negotiated `batch` (see
-  Sent by clients for one that has not), a command in the batch that is not
-  one of those listed above, and a line received while the batch is open that
-  was too long for the server to read whole
+* `METADATA_BATCH_INVALID`: any other error, including:
+    * an opening `BATCH` that has no target or whose target is not `*`, the
+      client's own nickname or a valid channel name;
+    * an opening `BATCH` sent before connection registration has completed,
+      by a client that has negotiated `batch` (see Sent by clients for one
+      that has not), that Sent by clients does not allow: the server does not
+      advertise `before-connect`, the client has not authenticated, it has
+      already sent `CAP END`, or the target is not `*`;
+    * a command in the batch that is not one of those listed above, which in
+      a batch opened before registration includes `SET`;
+    * a batch opened before registration that is still open when the server
+      receives `CAP END`;
+    * a line received while the batch is open that was too long for the
+      server to read whole
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
 uses for client batches of any type, among them `UNKNOWN_TYPE <reference> <type>` (once
 connection registration has completed: the capability is not offered, or the
 client has not negotiated `batch`; before then, see Sent by clients),
+`INVALID_REFTAG <reference>` (the reference is not valid; also for an opening
+inside the window before registration),
 `RATE_LIMIT_EXCEEDED <reference>` (the client has
 opened more batches in a period than the server allows) and
 `TIMEOUT <reference>` (the batch was not ended in time). A server that looks
 for abandoned batches periodically can send `TIMEOUT` some time after the
-batch's time ran out.
+batch's time ran out. A batch that a client left open before registration and
+never ended is failed with `TIMEOUT` no later than the moment the server
+closes the connection that never registered.
 
 When a server sends any of these, or any other `FAIL BATCH` reply for the
 batch, it MUST discard the whole batch. None of its commands is processed, no
@@ -485,7 +540,26 @@ A `SUB` command names several keys, so a client can subscribe to several
 hundred keys in a few dozen lines. `draft/metadata-3` advises no more than 12
 keys per `GET`, `SUB` or `UNSUB` command unless the server is known to accept
 more. A client that keeps its preferences in metadata can subscribe to
-all of them in one batch right after registration.
+all of them in one batch.
+
+Where the server advertises `before-connect`, that batch is best sent before
+registration: after the client's SASL authentication has succeeded (`903`)
+and before `CAP END`. The subscriptions are then in effect when the server
+sends the client its metadata during registration, so a change another
+connection makes cannot fall between that burst and the subscription. Without
+the token the client subscribes right after registration, and a change made
+between the burst and the subscription is not notified to it. Changes (`SET`)
+belong after registration: a batch before registration cannot hold them. A
+client should not expect to be sent anything about metadata before it has
+registered, other than the answer to its batch. A server should not hold a
+batch processed before registration against the first batch after it (see
+Server implementation considerations), but a client has to be ready for
+`METADATA_BATCH_COOLDOWN` there all the same: a batch that failed can leave a
+short cooldown behind it.
+
+Subscriptions belong to the connection that made them. A client sends its
+subscriptions on each connection, as it opens each one: nothing carries over
+a disconnect.
 
 Servers send a client its own metadata during connection registration, as the
 [metadata][] specification requires, so a client does not need to list its own
@@ -574,6 +648,30 @@ tagged with the previous reference, which the server then processes as
 ordinary commands. Sent by clients forbids opening a batch while another is
 open for this reason.
 
+A server that advertises `before-connect` holds a batch for a connection
+that has not registered. Requiring authentication first keeps an anonymous
+socket from making the server hold `max-bytes` of commands, or process them
+without the per-command charge. For an authenticated connection the batch's
+own bounds apply as they do after registration: `max-lines`, `max-bytes`, one
+open client batch per connection, and the limit on openings, against which an
+accepted opening before registration counts like any other. A batch left open
+before registration is failed no later than the server closes the connection;
+on a server that closes a connection that does not register after a time of
+its own, that can be later than the time it allows an open batch after
+registration.
+
+A batch processed before registration starts the cooldown like any other,
+but the cooldown should end when registration completes. The batch before
+registration carries the subscriptions and the first batch after it the
+changes; a client should not have to wait between the two. A batch that
+failed, and commands of it that arrive after registration, can still start a
+new, short cooldown as a failure does after registration.
+
+Subscriptions and the cooldown belong to one connection. A server where a new
+connection can take over a client that already exists should give that client
+the new connection's subscriptions and none of the previous connection's, and
+no cooldown left by the previous connection.
+
 Consider the size of what a full batch causes the server to send. The
 `-set` batch holds one reply per `SET` command, each repeating the key
 and the value; a `SUB` or `UNSUB` command naming several keys can be answered
@@ -636,6 +734,10 @@ validation, permission and limit checks as it would alone, so a batch gives a
 client no access it did not already have. In particular the limits on keys and
 subscriptions for a connection that is not logged in to an account apply
 unchanged.
+
+A batch before registration is taken only from a connection that has
+authenticated (see Sent by clients). A connection that has not logged in
+cannot use one before it has registered.
 
 The batch does relax flood protection, on purpose and within stated bounds. The
 bounds are `max-lines`, `max-bytes`, the cooldown between batches that were
@@ -750,6 +852,65 @@ Subscribing after registration
     Server: @batch=k8Q :irc.example.com 770 nick example.org/sounds
     Server: @batch=k8Q :irc.example.com 770 nick example.org/notify
     Server: :irc.example.com BATCH -k8Q
+
+---
+
+Subscribing before registration
+
+    Server: CAP * LS :batch sasl draft/metadata-2=before-connect,max-subs=50,max-keys=34,max-value-bytes=300 evilnet.github.io/metadata-batch=max-lines=100,max-bytes=32768,before-connect
+    Client: CAP REQ :batch draft/metadata-2 evilnet.github.io/metadata-batch sasl
+    Server: :irc.example.com CAP * ACK :batch draft/metadata-2 evilnet.github.io/metadata-batch sasl
+    Client: AUTHENTICATE PLAIN
+    Server: AUTHENTICATE +
+    Client: AUTHENTICATE <base64>
+    Server: :irc.example.com 900 * *!*@* account :You are now logged in as account
+    Server: :irc.example.com 903 * :SASL authentication successful
+    Client: NICK nick
+    Client: USER nick 0 * :nick
+
+    Client: BATCH +r1 evilnet.github.io/metadata-batch *
+    Client: @batch=r1 METADATA * SUB example.org/theme example.org/font-size example.org/layout
+    Client: @batch=r1 METADATA * SUB example.org/sounds example.org/notify
+    Client: BATCH -r1
+
+    Server: :irc.example.com BATCH +0-0 evilnet.github.io/metadata-batch-sub nick
+    Server: @batch=0-0 :irc.example.com 770 nick example.org/theme
+    Server: @batch=0-0 :irc.example.com 770 nick example.org/font-size
+    Server: @batch=0-0 :irc.example.com 770 nick example.org/layout
+    Server: @batch=0-0 :irc.example.com 770 nick example.org/sounds
+    Server: @batch=0-0 :irc.example.com 770 nick example.org/notify
+    Server: :irc.example.com BATCH -0-0
+
+    Client: CAP END
+    Server: :irc.example.com 001 nick :Welcome to the Example IRC Network, nick
+    ...
+    Server: :irc.example.com BATCH +2cb-1 metadata nick
+    Server: @batch=2cb-1 :irc.example.com METADATA nick example.org/theme * :dark
+    Server: :irc.example.com BATCH -2cb-1
+    ...
+
+The capability's value holds `before-connect`. The client sends the batch
+after `903` and ends it before `CAP END`; the answer is the same `-sub` batch
+as after registration, sent when the batch is closed. Had the client not yet
+sent `NICK`, the batch's parameter and the replies would name `*`. No
+synchronization follows. The subscriptions are in effect when the server sends
+the client its own metadata during registration (here one key the account
+already had), and from then on.
+
+---
+
+A `SET` in a batch before registration
+
+    Client: BATCH +r2 evilnet.github.io/metadata-batch *
+    Client: @batch=r2 METADATA * SET example.org/theme :dark
+
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
+
+A batch before registration holds `SUB` and `UNSUB` commands only; the batch
+fails at the `SET` and nothing of it is applied. The same reply refuses an
+opening before registration that the server does not accept: the token is not
+advertised, the client has not authenticated, it has already sent `CAP END`,
+or the target is not `*`.
 
 ---
 
@@ -990,3 +1151,4 @@ Nothing was stored.
 [metadata]: https://ircv3.net/specs/extensions/metadata
 [metadata-3]: https://github.com/ircv3/ircv3-specifications/pull/613
 [multiline]: https://ircv3.net/specs/extensions/multiline
+[SASL]: https://ircv3.net/specs/extensions/sasl-3.1
