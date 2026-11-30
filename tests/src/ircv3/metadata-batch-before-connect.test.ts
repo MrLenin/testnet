@@ -39,8 +39,8 @@
  * "Nothing subscribed" is read with METADATA * SUBS: before registration
  * (fenced by CAP LIST, which an unregistered connection is answered) or
  * after it (fenced by PING).  METADATA_MAX_SUBS is raised for the 520-key
- * cases and put back; METADATA_BATCH_BEFORE_CONNECT is put back after its
- * case; both again in afterAll.
+ * cases and put back; METADATA_BATCH_BEFORE_CONNECT and BATCH_RATE_LIMIT are
+ * put back after their cases; all three again in beforeAll and afterAll.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
@@ -123,16 +123,37 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     await oper.waitForNumeric('381', 20000);
     oper.send('RESET METADATA_MAX_SUBS');
     oper.send('RESET METADATA_BATCH_BEFORE_CONNECT');
+    oper.send('RESET BATCH_RATE_LIMIT');
     await operSync();
   }, 60000);
 
-  afterEach(() => { closeAll(mine); });
+  /** Accounts a revive case turned hold on for and has not yet turned it
+   * off again (endSession()): afterEach ends their sessions. */
+  const holding = new Set<string>();
+
+  afterEach(async () => {
+    closeAll(mine);
+    // A revive case that failed before its endSession(): its client's QUIT
+    // just held the session.  A login of the account revives (or attaches
+    // to) it and turns the hold off, which ends it: no held session is left
+    // to hoard the account's channels.
+    for (const acct of [...holding]) {
+      holding.delete(acct);
+      try {
+        await sleep(1000);
+        const { c } = await preregClient({ acct });
+        await registerNow(c, false, 'mbrz');
+      } catch (e) { console.warn(`[cleanup] hold of ${acct}: ${e}`); }
+    }
+    closeAll(mine);
+  });
 
   afterAll(async () => {
     closeAll(mine);
     try {
       oper.send('RESET METADATA_MAX_SUBS');
       oper.send('RESET METADATA_BATCH_BEFORE_CONNECT');
+      oper.send('RESET BATCH_RATE_LIMIT');
       await operSync();
     } catch (e) { console.warn(`[cleanup] settings: ${e}`); }
     try { oper.send('QUIT'); oper.close(); } catch { /* gone */ }
@@ -684,6 +705,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const w = await c.waitForNumeric('001', 20000);
       await c.waitForNumeric(['376', '422'], 15000);
       await sleep(400);
+      holding.add(acct);
       expect(await bouncerEnableHold(c), 'hold on: a session').toBe(true);
       if (opts.subs?.length) {
         c.send(`METADATA * SUB ${opts.subs.join(' ')}`);
@@ -716,6 +738,12 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       await awaitHeld(nick);
     }
 
+    /** The case is over: hold off on @a c (the session ends). */
+    async function endSession(c: RawSocketClient, acct: string): Promise<void> {
+      expect(await bouncerDisableHold(c), 'hold off').toBe(true);
+      holding.delete(acct);
+    }
+
     /** CAP END alone on a reviving connection (NICK and USER were sent
      * before it); the welcome names the session's nick.  Returns after the
      * MOTD end: nothing else is sent in CAP END's write. */
@@ -740,7 +768,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       await revive(c, nick);
       expect((await subs(c, false)).sort(), "exactly the reviving connection's, none of the previous socket's")
         .toEqual(['mbr.a.new1', 'mbr.a.new2']);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive: a reviving connection that subscribed to nothing has none', async () => {
@@ -750,7 +778,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const { c } = await preregClient({ acct, nick: 'mbrn' });
       await revive(c, nick);
       expect(await subs(c, false), "none of the previous socket's").toEqual([]);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive: a reviving connection without the metadata capability leaves no subscriptions', async () => {
@@ -770,7 +798,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const r = await c.capReq(['draft/metadata-2']);
       expect(r.nak, 'the capability after registration').toEqual([]);
       expect(await subs(c, false), "none of the previous socket's").toEqual([]);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive with NICK deferred: the -sub batch names *, and the subscriptions are on the revived client', async () => {
@@ -789,7 +817,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
         .toEqual([['770', '*', 'mbr.d.new1'], ['770', '*', 'mbr.d.new2']]);
       await revive(c, nick);
       expect((await subs(c, false)).sort(), 'on the revived client').toEqual(['mbr.d.new1', 'mbr.d.new2']);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive: a batch processed on the previous socket seconds before does not refuse the first batch after the revive', async () => {
@@ -818,7 +846,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       await fence(c);
       expect(failsSince(c, mark), 'no FAIL BATCH (METADATA_BATCH_COOLDOWN)').toEqual([]);
       expect(a.sub!.map(m => `${m.command} ${m.params[m.params.length - 1]}`)).toEqual(['770 mbr.e.after']);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive: a METADATA line tagged with a batch refused before registration, arriving after the revive, is ignored', async () => {
@@ -840,7 +868,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       expect(c.allParsedLines.slice(late).filter(m => ['770', '771', 'FAIL', 'BATCH'].includes(m.command)).map(m => m.raw),
         'the tagged line is ignored: no 770, no FAIL').toEqual([]);
       expect(await subs(c, false), 'nothing subscribed').toEqual([]);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 60000);
 
     it('revive: lines tagged with a batch still open at CAP END (failed there), sent after the revive, are ignored and not fake-lagged one by one', async () => {
@@ -873,12 +901,14 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
         pongMs = Date.now() - sentAt;
       } catch { /* held back */ }
       console.log(`[metadata-batch-before-connect] 24 lines behind the failed batch after the revive: PONG after ${pongMs === null ? '> 3000' : pongMs} ms`);
+      // Held back: wait for the PONG (so the session can still be ended
+      // in order), then fail.
+      if (pongMs === null) await c.waitForLine(new RegExp(`PONG .*${token}`), 90000).catch(() => undefined);
       expect(pongMs, 'PONG within 3 s: the lines were not charged one by one (at least 18 s if they were)').not.toBeNull();
       expect(c.allParsedLines.slice(late).filter(m => ['770', '771', 'FAIL', 'BATCH'].includes(m.command)).map(m => m.raw),
         'the tagged lines are ignored').toEqual([]);
-      if (pongMs === null) await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
       expect(await subs(c, false), 'nothing subscribed').toEqual([]);
-      await bouncerDisableHold(c);
+      await endSession(c, acct);
     }, 150000);
 
     it('a held session\'s client keeps no subscriptions: after two holds, a revive by a connection that subscribed to nothing lists none of the keys either previous socket had', async () => {
@@ -900,7 +930,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const { c: third } = await preregClient({ acct, nick: 'mbrn' });
       await revive(third, nick);
       expect(await subs(third, false), 'none of either previous socket').toEqual([]);
-      await bouncerDisableHold(third);
+      await endSession(third, acct);
     }, 90000);
 
     it('revive: the batch opening count is the reviving connection\'s (a multiline opening is accepted after the previous socket exhausted the limit)', async () => {
@@ -929,7 +959,44 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
         await c.waitForParsedLine(m => m.command === 'PRIVMSG' && m.params[m.params.length - 1] === text && at(c, m) >= mark, 10000);
         await fence(c);
         expect(failsSince(c, mark), 'no FAIL BATCH (RATE_LIMIT_EXCEEDED)').toEqual([]);
-        await bouncerDisableHold(c);
+        await endSession(c, acct);
+      } finally {
+        await reset('BATCH_RATE_LIMIT');
+      }
+    }, 60000);
+
+    it('revive: the batch opening count is the reviving connection\'s, not zeroed (its metadata openings before registration use up the limit; its first multiline opening after the revive is refused RATE_LIMIT_EXCEEDED)', async () => {
+      // The complement of the case above: a count zeroed at the hold or the
+      // revive passes that one, and fails this one.
+      await setting('BATCH_RATE_LIMIT', '2');
+      try {
+        const acct = await freshAccount();
+        const { c: first, nick } = await primaryWithHold(acct, { caps: ['draft/multiline'] });
+        await dropToHold(first, nick);
+        const { c } = await preregClient({ acct, nick: 'mbrn', caps: ['draft/multiline'] });
+        // Two counted openings before registration: the first applied (48
+        // keys of 40 characters: a 7 s cooldown), the second refused for that
+        // cooldown (counted: it got past the BATCH_RATE_LIMIT block); a third
+        // is over the limit.
+        const keys = Array.from({ length: 48 }, (_, i) => `mbr.k.${String(i).padStart(2, '0')}`.padEnd(40, 'x'));
+        const pm = c.allParsedLines.length;
+        sendBatch(c, newRef(), '*', Array.from({ length: 6 }, (_, i) => `SUB ${keys.slice(i * 8, i * 8 + 8).join(' ')}`));
+        sendBatch(c, newRef(), '*', ['SUB mbr.k.two']);
+        const third = newRef();
+        sendBatch(c, third, '*', ['SUB mbr.k.three']);
+        await awaitMetadataBatchAnswer(c, pm, [METADATA_BATCH_SUB], 10000);
+        await fencePre(c);
+        expect(failsSince(c, pm), 'before registration: the cooldown refusal, then over the limit')
+          .toEqual([['BATCH', 'METADATA_BATCH_COOLDOWN'], ['BATCH', 'RATE_LIMIT_EXCEEDED']]);
+        await revive(c, nick);
+        const mark = c.allParsedLines.length;
+        const ref = `mre${uniqueId().slice(0, 5)}`;
+        c.send(`BATCH +${ref} draft/multiline ${nick}`);
+        await fence(c);
+        const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+        expect(fails.map(m => m.params.slice(0, 3)), "the revived client's first multiline opening")
+          .toEqual([['BATCH', 'RATE_LIMIT_EXCEEDED', ref]]);
+        await endSession(c, acct);
       } finally {
         await reset('BATCH_RATE_LIMIT');
       }
