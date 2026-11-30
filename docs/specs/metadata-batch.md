@@ -464,18 +464,22 @@ This section is non-normative.
 
 A batch is bounded by `max-lines` and `max-bytes`. A client with more to send
 than one batch allows sends several batches, one after another. After a batch
-has been processed the server may refuse the next for a time the client
-cannot know in advance (`METADATA_BATCH_COOLDOWN <seconds>`), and it may
-refuse any batch when too many were opened in a period. The commands of a
-refused batch were not processed and need to be sent again in a new batch.
-Commands the client had already sent behind the refused `BATCH +` are
-ordinary commands as far as flood protection goes: on a server that delays
-or disconnects clients that send too fast, a whole batch sent behind a
-refused `BATCH +` can hold the connection back for minutes or end it. A
-client that has had a batch processed on the connection should therefore
-send the next `BATCH +` alone and send the batch's commands only once it
-knows the open was not refused, for example when a `PING` sent after the
-`BATCH +` is answered with no `FAIL BATCH` before it.
+has been processed the server may refuse the next for a time the client cannot
+know in advance (`METADATA_BATCH_COOLDOWN <seconds>`), and it may refuse any
+batch when too many were opened in a period. The commands of a refused batch
+were not processed and need to be sent again in a new batch. Commands the
+client had already sent behind the refused `BATCH +` are ignored. A server need
+not charge them one by one against flood protection; it may instead lengthen
+the time before it takes the next batch, so the `<seconds>` of
+`METADATA_BATCH_COOLDOWN` is a minimum and can grow when the client keeps
+sending commands of a refused batch. A server may still charge commands beyond
+what one batch may hold as ordinary commands, and on a server that delays or
+disconnects clients that send too fast those can hold the connection back or
+end it. Sending the next `BATCH +` alone and sending the batch's commands only
+once the client knows the open was not refused, for example when a `PING` sent
+after the `BATCH +` is answered with no `FAIL BATCH` before it, is therefore
+still the cheapest for a client that has had a batch processed on the
+connection.
 
 A `SUB` command names several keys, so a client can subscribe to several
 hundred keys in a few dozen lines. `draft/metadata-3` advises no more than 12
@@ -526,28 +530,38 @@ limits only how soon the next metadata batch may be opened. Other commands are
 not delayed by that cooldown. An empty batch is processed like any other: it
 is charged and starts the cooldown.
 
-A batch that fails as a whole, or is abandoned, has done none of the work the
-cooldown is there to price: nothing was stored, nothing was relayed to other
-servers, and no client was notified. It need not start a cooldown or add the
-per-batch charge, so that a client that made a mistake can correct the batch
-and send it again at once. That does not make it free, and a server should
-make sure a failing batch cannot be used to send input at no cost:
+A batch that is abandoned has done none of the work the cooldown is there to
+price: nothing was stored, nothing was relayed to other servers, and no client
+was notified. It need not start a cooldown or add the per-batch charge. A batch
+that fails as a whole has done none of that work either, but a client may have
+sent the whole batch behind its `BATCH +` before it could read the failure, and
+charging those commands one by one can hold the client back for minutes or
+disconnect it for one refused batch. A server can leave the commands tagged
+with a failed batch's reference uncharged, within the size a batch may have,
+and price the failure instead with a short cooldown before the next batch,
+sized by the bytes of the failed batch and of those commands; a client that
+made a mistake then waits only briefly before it sends the corrected batch.
+That does not make a failure free, and a server should make sure a failing
+batch cannot be used to send input at no cost:
 
 * The opening `BATCH` command is an ordinary command and is charged as one,
   whatever becomes of the batch.
-* The number of batches a client may open in a period should be limited
-  whether or not they succeed. That bounds what a client can make the server
-  read and throw away to that number of batches, each holding at most
-  `max-bytes` as counted here plus the one command that fails it. The tags
-  of the held commands are not counted in `max-bytes` and come on top. A
-  server that sets no such limit leaves only the charge on each opening
-  `BATCH` command to bound it.
-* Commands that arrive tagged with the reference of a batch that has failed
-  or ended are ordinary commands as far as flood protection goes, and are
-  charged as usual; the `METADATA` ones among them are ignored as Errors
-  describes.
-* Only commands that belong to the open batch escape the per-command charge.
-  Anything else a client sends while a batch is open is charged as usual.
+* The number of batches a client may open in a period should be limited whether
+  or not they succeed, and only an opening counted against that limit should
+  leave the commands behind its failure uncharged. That bounds what a client
+  can make the server read and throw away to that number of batches, each
+  holding at most `max-bytes` as counted here, as much again sent behind its
+  failure, and the one command that fails it. The tags of those commands are
+  not counted in `max-bytes` and come on top. A server that sets no such limit
+  leaves only the charge on each opening `BATCH` command to bound it.
+* Commands that arrive tagged with the reference of a failed batch beyond what
+  one batch may hold, commands tagged with the reference of a batch that ended,
+  and commands other than `METADATA` and the batch's closing `BATCH -` are
+  ordinary commands as far as flood protection goes, and are charged as usual;
+  the `METADATA` ones among them are ignored as Errors describes.
+* Apart from those behind a failed batch, only commands that belong to the
+  open batch escape the per-command charge. Anything else a client sends while
+  a batch is open is charged as usual.
 
 A server that keeps one record of failed or ended references for all its
 client batch types may ignore other commands tagged with such a reference too,
@@ -623,10 +637,12 @@ client no access it did not already have. In particular the limits on keys and
 subscriptions for a connection that is not logged in to an account apply
 unchanged.
 
-The batch does relax flood protection, on purpose and within stated bounds.
-The bounds are `max-lines`, `max-bytes`, the cooldown between batches that
-were carried out, and a limit on how many batches may be opened in a period,
-which is what bounds batches that fail.
+The batch does relax flood protection, on purpose and within stated bounds. The
+bounds are `max-lines`, `max-bytes`, the cooldown between batches that were
+carried out, and a limit on how many batches may be opened in a period, which
+is what bounds batches that fail; the commands a server leaves uncharged behind
+a failed batch are bounded by the size a batch may have, and the failure by a
+cooldown of its own.
 Without a cooldown, a client could use consecutive batches to write far faster
 than the server intends to allow, and each write may be relayed to other
 servers and to subscribed clients.
