@@ -47,8 +47,16 @@
  * _COOLDOWN, or the client-batch framework's TIMEOUT and RATE_LIMIT_EXCEEDED
  * -- with nothing applied, no -set or -sub batch, and every later line tagged
  * with its reference ignored. An applied batch starts the metadata batch's
- * own cooldown (not multiline's, nor multiline's this one); a failed one
- * starts none. Its own lines escape per-line fake lag; nothing else does.
+ * own cooldown (not multiline's, nor multiline's this one). Its own lines
+ * escape per-line fake lag, and so do, after a batch fails, the METADATA
+ * lines tagged with its reference -- up to its max-lines and max-bytes more
+ * -- and its BATCH - once, when its opening got past the BATCH_RATE_LIMIT
+ * block (an accepted batch that failed, an opening refused for the cooldown
+ * or its target); the failure is priced instead as a cooldown
+ * (failCooldownSeconds(): the later of what was left and the price of the
+ * batch's bytes and those lines' from the failure). Lines past that bound,
+ * those of a batch that ended, those behind a refusal before the count
+ * (RATE_LIMIT_EXCEEDED), and every other line are charged.
  * The fake-lag cases run on port 6675 (class RequireSASL, the default fake
  * lag: 2 s + bytes/120 per line, a 10 s window, POSTREG_GRACE credit); the
  * rest on the default port, whose class has no fake lag. The settings these
@@ -59,8 +67,9 @@
  *
  * Also pinned: an opening with no target fails as a batch
  * (METADATA_BATCH_INVALID); a whole batch pipelined behind an opening the
- * cooldown refuses is ignored and its lines are fake-lagged as ordinary
- * lines; a setter subscribed to its own keys gets one untagged METADATA
+ * cooldown refuses is ignored and its lines are not fake-lagged (the
+ * cooldown grows by their price instead); a BATCH + tagged with the open
+ * batch's reference fails it; a setter subscribed to its own keys gets one untagged METADATA
  * notification per changed key besides the answer; a batch applied on the
  * hub is read from the leaf; a mode-synced key's MODE is never in the -set
  * batch (untagged when unlabeled, in the labeled-response batch when
@@ -99,6 +108,15 @@ function cooldownSeconds(bytes: number, discount: number = DEFAULT_DISCOUNT): nu
   return Math.floor(((COOLDOWN_BASE + Math.floor(bytes / COOLDOWN_BYTES_PER_SEC)) * d) / 100);
 }
 
+/** The price of a FAILED batch: the same formula at
+ * METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT (default 10), on the bytes the batch
+ * held plus those of the lines sent behind it free, counted from the
+ * failure; the cooldown becomes the later of what was left and that. */
+const FAIL_DEFAULT_DISCOUNT = 10;
+function failCooldownSeconds(bytes: number, discount: number = FAIL_DEFAULT_DISCOUNT): number {
+  return cooldownSeconds(bytes, discount);
+}
+
 /** What @a lines ("SET k :v", ...) on @a target add to max-bytes: "METADATA"
  * plus 1 and the length of each parameter, the ':' before the last
  * parameter not counted. */
@@ -123,6 +141,7 @@ async function resetSettings(oper: RawSocketClient): Promise<void> {
   oper.send('RESET BATCH_RATE_LIMIT');
   oper.send('RESET CLIENT_BATCH_TIMEOUT');
   oper.send('RESET METADATA_BATCH_COOLDOWN_DISCOUNT');
+  oper.send('RESET METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT');
   await operSyncOf(oper);
 }
 
@@ -1213,7 +1232,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       await closeAnswersNothing(c, ref);
     }, 60000);
 
-    it('a foreign line: METADATA * CLEAR fails it with METADATA_BATCH_INVALID; nothing applied, later lines ignored, no cooldown', async () => {
+    it('a foreign line: METADATA * CLEAR fails it with METADATA_BATCH_INVALID; nothing applied, later lines ignored; the failure price of its 44 bytes is 0 s', async () => {
       const { c } = await accountClient(await freshAccount(), 'mbff');
       const ref = openWith(c, '*', ['METADATA * SET mb.f1 :1', 'METADATA * CLEAR', 'METADATA * SET mb.f2 :2']);
       const f = await c.waitForParsedLine(isFailBatch, 10000);
@@ -1222,7 +1241,12 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       await closeAnswersNothing(c, ref);
       expect(await mdGet(c, 'mb.f1'), 'a line before the failure').toBeNull();
       expect(await mdGet(c, 'mb.f2'), 'a line after the failure, ignored').toBeNull();
-      // A failed batch starts no cooldown: the next one opens at once.
+      // The failure is priced on the bytes the batch held (SET mb.f1) and
+      // those of the line taken free after it (SET mb.f2): 44 bytes, 0 s at
+      // the default failure discount -- the next one opens at once.
+      const held = countedBytes(['SET mb.f1 :1', 'SET mb.f2 :2']);
+      expect(held, 'held + taken free').toBe(44);
+      expect(failCooldownSeconds(held), '(2 + 0) x 10 / 100').toBe(0);
       const a = await runBatch(c, '*', ['SET mb.f3 :3']);
       expect(a.set!.map(shape)).toEqual(['761 mb.f3']);
     }, 60000);
@@ -1453,9 +1477,14 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(await mdGet(c, 'mb.r2')).toBe('2');
     }, 60000);
 
-    it('failing batches are bounded: with BATCH_RATE_LIMIT 3 the fourth open in the minute is refused; the failures start no cooldown', async () => {
+    /* Each failure here holds no bytes and has none taken free after it
+     * (the CLEAR that fails the batch is not held, and BATCH - adds
+     * nothing): failCooldownSeconds(0) is 0, so the failures start no
+     * cooldown. */
+    it('failing batches are bounded: with BATCH_RATE_LIMIT 3 the fourth open in the minute is refused; the failures, of 0 bytes, start no cooldown', async () => {
       await setting('BATCH_RATE_LIMIT', '3');
       try {
+        expect(failCooldownSeconds(0), 'a failure of 0 bytes').toBe(0);
         const { c } = await accountClient(await freshAccount(), 'mbfn');
         const t0 = Date.now();
         for (let i = 0; i < 3; i++) {
@@ -1480,7 +1509,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       }
     }, 120000);
 
-    it('lines after a failure are ordinary: ignored, and held back by fake lag like any 20 commands', async () => {
+    it('lines after a failure are taken free: ignored, and not held back by fake lag as 20 commands would be', async () => {
       const acct = await freshAccount();
       const { c } = await accountClient(acct, 'mbfa', { port: LAG_PORT });
       const other = await accountClient(acct, 'mbfb');   // the same account, without fake lag
@@ -1491,66 +1520,236 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       for (const k of keys) c.send(`@batch=${ref} METADATA * SET ${k} :x`);
       const token = `mbl${uniqueId().slice(0, 6)}`;
       c.send(`PING :${token}`);
-      let early: string | null = null;
-      try { early = await c.waitForLine(new RegExp(`PONG .*${token}`), 3000); } catch { /* held back */ }
-      expect(early, 'PONG within 3 s: the 20 ignored lines were not charged').toBeNull();
-      await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+      // 20 charged lines are about 40 s of fake lag (the "past the bound"
+      // case below sees it); inside the failed batch's window they cost none.
+      await c.waitForLine(new RegExp(`PONG .*${token}`), 3000);
       for (const k of [keys[0], keys[10], keys[19]]) expect(await mdGet(other.c, k), k).toBeNull();
-    }, 150000);
+    }, 60000);
 
     /* A client cannot know the cooldown an applied batch starts (at least
      * 2 s) except by being refused.  One that sends its next batch whole --
-     * BATCH +, its lines, BATCH - -- is refused at BATCH +, and each line it
-     * had already sent is then an ordinary line, charged as one (the
-     * owner's rule: lines with a dead reference are charged), ignored, never
-     * applied.  Pinned here on the fake-lagged class with a second batch of
-     * 20 short lines, which stays well under the class's receive allowance
-     * (its recvq, CLIENT_FLOOD 1024 here, plus one maximum-size line: about
-     * 9.7 KB); what the connection experiences is the lag: a PING sent after
-     * the batch is answered only once some 20 lines' worth of fake lag (2 s
-     * each) has run down.  A full batch of 100 short lines would hold the
-     * connection back for about 200 s; a remainder whose bytes pass the
-     * receive allowance when they are read (100 lines of 300-byte values,
-     * say) would end the connection with "Excess Flood" -- not exercised
-     * here, so that no client is dropped for the pin. */
-    it('a batch pipelined behind a refused open: FAIL BATCH METADATA_BATCH_COOLDOWN, nothing set, and its lines held back by fake lag', async () => {
-      const acct = await freshAccount();
-      const { c } = await accountClient(acct, 'mbpl', { port: LAG_PORT });
-      const other = await accountClient(acct, 'mbpm');   // the same account, without fake lag
-      // A first batch of about 5000 counted bytes: a cooldown of
-      // cooldownSeconds(bytes) s (about 20 at the default discount), so the
-      // second opening certainly falls inside it.
-      const first = Array.from({ length: 16 }, (_, i) => `SET mb.w0 :${String(i).padStart(2, '0')}${'w'.repeat(288)}`);
+     * BATCH +, its lines, BATCH - -- is refused at BATCH +.  Its lines are
+     * then ignored, never applied, and -- inside the failed batch's window
+     * (up to max-lines and max-bytes more after the failure, and its
+     * BATCH - once) -- not charged fake lag one by one: charged, a full
+     * batch of 100 lines would hold the connection back for 200 s or more
+     * (2 s a line on this class, less its 10 s allowance), or end it with
+     * "Excess Flood".  The failure is priced instead as the metadata batch
+     * cooldown (failCooldownSeconds()).  Pinned on the fake-lagged class. */
+
+    /** @a n SET lines of 120-byte values, each counting
+     * 8 + 2 + 4 + (1 + 6) + 121 = 142 bytes. */
+    function pipelinedLines(n: number, key: string): string[] {
+      return Array.from({ length: n }, (_, i) => `SET ${key}${String(i).padStart(2, '0')} :${'q'.repeat(120)}`);
+    }
+
+    /** A first batch, applied: 1204 bytes, a 5 s cooldown at the default
+     * discount, so the next opening certainly falls inside it. */
+    async function startCooldown(c: RawSocketClient): Promise<number> {
+      const first = pricedLines(4, 'mb.w');
       const a = await runBatch(c, '*', first);
-      expect(a.set!.filter(m => m.command === '761').length, 'the first batch applied').toBe(16);
-      // The next batch at once, whole, as a pipelining client sends it.
-      const LINES = 20;
-      const keys = Array.from({ length: LINES }, (_, i) => `mb.q${i}`);
+      expect(a.set!.filter(m => m.command === '761').length, 'the first batch applied').toBe(4);
+      return cooldownSeconds(countedBytes(first));
+    }
+
+    /** BATCH +<ref>, then @a lines tagged with it, then BATCH -<ref> and a
+     * PING, all at once; the FAIL BATCH that answers the opening and how many
+     * ms after the send the PONG came (null: not within @a withinMs). */
+    async function pipelineBehind(c: RawSocketClient, lines: string[], withinMs: number):
+        Promise<{ f: Msg; ref: string; pongMs: number | null; mark: number }> {
       const ref = newRef();
       const token = `mbpl${uniqueId().slice(0, 6)}`;
       const mark = c.allParsedLines.length;
       c.send(`BATCH +${ref} ${CAP} *`);
-      for (const k of keys) c.send(`@batch=${ref} METADATA * SET ${k} :x`);
+      for (const l of lines) c.send(`@batch=${ref} METADATA * ${l}`);
       c.send(`BATCH -${ref}`);
       const sentAt = Date.now();
       c.send(`PING :${token}`);
-      const f = await c.waitForParsedLine(isFailBatch, 15000);
+      const f = await c.waitForParsedLine(m => isFailBatch(m) && c.allParsedLines.indexOf(m) >= mark, 15000);
+      let pongMs: number | null = null;
+      try {
+        await c.waitForLine(new RegExp(`PONG .*${token}`), withinMs);
+        pongMs = Date.now() - sentAt;
+      } catch { /* held back */ }
+      return { f, ref, pongMs, mark };
+    }
+
+    it('(1) a full batch of 100 lines pipelined behind an opening refused METADATA_BATCH_COOLDOWN: one FAIL BATCH, nothing set, and a PING after it answered within 5 s', async () => {
+      const acct = await freshAccount();
+      const { c } = await accountClient(acct, 'mbpl', { port: LAG_PORT });
+      const other = await accountClient(acct, 'mbpm');   // the same account, without fake lag
+      const left = await startCooldown(c);
+      const lines = pipelinedLines(100, 'mb.q');
+      // What fake lag would have cost: at least 2 s a line, less the 10 s allowance.
+      const wouldCost = lines.length * 2 - 10;
+      const { f, pongMs, mark } = await pipelineBehind(c, lines, 5000);
       expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
-      const firstBytes = countedBytes(first);
-      expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeGreaterThanOrEqual(cooldownSeconds(firstBytes) - 3);
-      expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeLessThanOrEqual(cooldownSeconds(firstBytes));
-      let early: string | null = null;
-      try { early = await c.waitForLine(new RegExp(`PONG .*${token}`), 8000); } catch { /* held back */ }
-      expect(early, 'PONG within 8 s: the refused batch\'s lines were not charged').toBeNull();
-      await c.waitForLine(new RegExp(`PONG .*${token}`), 150000);
-      const lag = (Date.now() - sentAt) / 1000;
+      expect(Number(f.params[2]), `seconds: ${f.params[2]}`).toBeLessThanOrEqual(left);
+      console.log(`[metadata-batch] 100 lines behind a refused open: the PING after them answered after `
+        + `${pongMs === null ? '> 5000' : pongMs} ms (charged one by one: at least ${wouldCost} s)`);
+      expect(pongMs, `PONG within 5 s (fake lag would have cost at least ${wouldCost} s)`).not.toBeNull();
       const after = c.allParsedLines.slice(mark);
-      console.log(`[metadata-batch] pipelined behind a refused open: ${f.raw}; the PING after its ${LINES} lines `
-        + `answered after ${lag.toFixed(1)} s; lines received meanwhile: ${after.map(m => m.raw).join(' | ')}`);
       expect(after.filter(isFailBatch).map(m => m.raw), 'FAIL BATCH lines').toHaveLength(1);
       expect(after.filter(m => m.command === 'BATCH' || m.command === '761' || m.command === 'ERROR').map(m => m.raw)).toEqual([]);
-      for (const k of [keys[0], keys[LINES / 2], keys[LINES - 1]]) expect(await mdGet(other.c, k), k).toBeNull();
-    }, 240000);
+      for (const k of ['mb.q00', 'mb.q50', 'mb.q99']) expect(await mdGet(other.c, k), k).toBeNull();
+    }, 90000);
+
+    it('(2) after them the cooldown is the later of what was left and their failure price from the failure; a batch opened when it ends is accepted', async () => {
+      expect(await getFeature(oper, 'METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT'), 'the default failure discount').toBe(String(FAIL_DEFAULT_DISCOUNT));
+      const { c } = await accountClient(await freshAccount(), 'mbpk', { port: LAG_PORT });
+      const left = await startCooldown(c);
+      const lines = pipelinedLines(100, 'mb.k');
+      const bytes = countedBytes(lines);
+      expect(bytes, '100 lines of 142 bytes').toBe(14200);
+      const price = failCooldownSeconds(bytes);
+      expect(price, '(2 + 110) x 10 / 100').toBe(11);
+      expect(left, 'what the applied batch left: (2 + 9) x 50 / 100').toBe(5);
+      const failedAt = Date.now();
+      const { f, pongMs } = await pipelineBehind(c, lines, 5000);
+      expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+      const before = Number(f.params[2]);
+      expect(pongMs, 'the lines were not fake-lagged').not.toBeNull();
+      // The next opening reports the later of the two: the price, from the failure.
+      c.send(`BATCH +${newRef()} ${CAP} *`);
+      const g = await c.waitForParsedLine(m => isFailBatch(m) && m !== f, 10000);
+      expect(g.params.slice(0, 2), g.raw).toEqual(['BATCH', 'METADATA_BATCH_COOLDOWN']);
+      const n = Number(g.params[2]);
+      const elapsed = Math.ceil((Date.now() - failedAt) / 1000);
+      const want = Math.max(before, price);
+      console.log(`[metadata-batch] cooldown before the pipelined lines ${before} s, failure price ${price} s, reported after ${elapsed} s: ${n} s`);
+      expect(n, 'longer than what was left before the lines').toBeGreaterThan(before);
+      expect(n, `at most max(${before}, ${price})`).toBeLessThanOrEqual(want);
+      expect(n, `at least the price less the time since the failure (${elapsed} s)`).toBeGreaterThanOrEqual(price - elapsed - 1);
+      await sleep(n * 1000 + 1100);
+      const a = await runBatch(c, '*', ['SET mb.k :after']);
+      expect(a.set!.map(shape)).toEqual(['761 mb.k']);
+    }, 90000);
+
+    it('(3) a batch that fails mid-way (METADATA_BATCH_MAX_LINES 50 of 100 pipelined): the lines after the failure are not fake-lagged; nothing is set', async () => {
+      await setting('METADATA_BATCH_MAX_LINES', '50');
+      try {
+        const acct = await freshAccount();
+        const { c } = await accountClient(acct, 'mbpf', { port: LAG_PORT });
+        const other = await accountClient(acct, 'mbpg');
+        const lines = Array.from({ length: 100 }, (_, i) => `SET mb.h${i} :x`);
+        const { f, pongMs, mark } = await pipelineBehind(c, lines, 5000);
+        expect(f.params.slice(0, 3), f.raw).toEqual(['BATCH', 'METADATA_BATCH_MAX_LINES', '50']);
+        expect(pongMs, 'PONG within 5 s: the 49 lines after the failure were not charged (about 98 s if they were)').not.toBeNull();
+        expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'FAIL BATCH lines').toHaveLength(1);
+        for (const k of ['mb.h0', 'mb.h49', 'mb.h50', 'mb.h99']) expect(await mdGet(other.c, k), k).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 90000);
+
+    it('(4) the bound: lines with a failed reference past max-lines more after the failure ARE fake-lagged (METADATA_BATCH_MAX_LINES 5)', async () => {
+      await setting('METADATA_BATCH_MAX_LINES', '5');
+      try {
+        const acct = await freshAccount();
+        const { c } = await accountClient(acct, 'mbpb', { port: LAG_PORT });
+        const other = await accountClient(acct, 'mbpc');
+        // 5 held, the 6th fails the batch, 5 more free, then 20 past the bound.
+        const lines = Array.from({ length: 6 + 5 + 20 }, (_, i) => `SET mb.b${i} :x`);
+        const { f, pongMs } = await pipelineBehind(c, lines, 3000);
+        expect(f.params.slice(0, 3), f.raw).toEqual(['BATCH', 'METADATA_BATCH_MAX_LINES', '5']);
+        expect(pongMs, 'no PONG within 3 s: the 20 lines past the bound were charged').toBeNull();
+        const token = `mbpb${uniqueId().slice(0, 6)}`;
+        c.send(`PING :${token}`);
+        await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+        for (const k of ['mb.b0', 'mb.b10', 'mb.b30']) expect(await mdGet(other.c, k), k).toBeNull();
+      } finally {
+        await reset('METADATA_BATCH_MAX_LINES');
+      }
+    }, 150000);
+
+    it('(5) lines tagged with the reference of a batch that ENDED and was applied are charged as ordinary lines (and ignored)', async () => {
+      const acct = await freshAccount();
+      const { c } = await accountClient(acct, 'mbpe', { port: LAG_PORT });
+      const other = await accountClient(acct, 'mbpd');
+      const ref = newRef();
+      c.send(`BATCH +${ref} ${CAP} *`);
+      c.send(`@batch=${ref} METADATA * SET mb.e :applied`);
+      c.send(`BATCH -${ref}`);
+      await c.waitForParsedLine(m => m.command === '761' && m.params[2] === 'mb.e', 10000);
+      const token = `mbpe${uniqueId().slice(0, 6)}`;
+      for (let i = 0; i < 20; i++) c.send(`@batch=${ref} METADATA * SET mb.e${i} :x`);
+      c.send(`PING :${token}`);
+      let early: string | null = null;
+      try { early = await c.waitForLine(new RegExp(`PONG .*${token}`), 3000); } catch { /* held back */ }
+      expect(early, 'no PONG within 3 s: the 20 lines of an ended batch were charged').toBeNull();
+      await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+      expect(await mdGet(other.c, 'mb.e'), 'the batch itself').toBe('applied');
+      for (const k of ['mb.e0', 'mb.e19']) expect(await mdGet(other.c, k), k).toBeNull();
+    }, 150000);
+
+    it('(6) METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT 0: no cooldown after a failed batch with lines behind it; the lines still not fake-lagged', async () => {
+      const lines = pipelinedLines(60, 'mb.z');
+      expect(countedBytes(lines), '60 lines of 142 bytes').toBe(8520);
+      expect(failCooldownSeconds(countedBytes(lines)), 'at the default: (2 + 66) x 10 / 100').toBe(6);
+      expect(failCooldownSeconds(countedBytes(lines), 0), 'at 0').toBe(0);
+      await setting('METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT', '0');
+      try {
+        const { c } = await accountClient(await freshAccount(), 'mbpz', { port: LAG_PORT });
+        // A batch that fails at its first line (a CLEAR), the 60 lines behind it.
+        const { f, pongMs } = await pipelineBehind(c, ['CLEAR', ...lines], 5000);
+        expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'METADATA_BATCH_INVALID']);
+        expect(pongMs, 'PONG within 5 s: the lines were not charged').not.toBeNull();
+        const a = await runBatch(c, '*', ['SET mb.z :next']);   // opens at once: no cooldown
+        expect(a.set!.map(shape)).toEqual(['761 mb.z']);
+      } finally {
+        await reset('METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT');
+      }
+    }, 90000);
+
+    it('a refusal before the BATCH_RATE_LIMIT count (RATE_LIMIT_EXCEEDED) still charges the lines behind it as ordinary lines', async () => {
+      await setting('BATCH_RATE_LIMIT', '1');
+      try {
+        const acct = await freshAccount();
+        const { c } = await accountClient(acct, 'mbpr', { port: LAG_PORT });
+        const other = await accountClient(acct, 'mbps');
+        await runBatch(c, '*', ['SET mb.rl0 :0']);   // the one batch of the minute
+        const lines = Array.from({ length: 20 }, (_, i) => `SET mb.rl${i + 1} :x`);
+        const { f, pongMs } = await pipelineBehind(c, lines, 3000);
+        expect(f.params.slice(0, 2), f.raw).toEqual(['BATCH', 'RATE_LIMIT_EXCEEDED']);
+        expect(pongMs, 'no PONG within 3 s: the 20 lines were charged').toBeNull();
+        const token = `mbpr${uniqueId().slice(0, 6)}`;
+        c.send(`PING :${token}`);
+        await c.waitForLine(new RegExp(`PONG .*${token}`), 90000);
+        for (const k of ['mb.rl1', 'mb.rl20']) expect(await mdGet(other.c, k), k).toBeNull();
+      } finally {
+        await reset('BATCH_RATE_LIMIT');
+      }
+    }, 150000);
+
+    /* What this pins (owed from an earlier review): client-batch forbids a
+     * batch inside a client batch.  A BATCH + tagged with the open metadata
+     * batch's reference is a line the batch may not hold
+     * (md_batch_foreign_line(), parse.c): the batch fails with
+     * METADATA_BATCH_INVALID and the line is not run, so the nested opening
+     * opens nothing; nothing of the open batch is applied. */
+    it('(7) a BATCH + tagged with the open batch\'s reference fails it with METADATA_BATCH_INVALID; the nested BATCH opens nothing; nothing applied', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbpn');
+      const outer = newRef();
+      const inner = newRef();
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${outer} ${CAP} *`);
+      c.send(`@batch=${outer} METADATA * SET mb.n1 :1`);
+      c.send(`@batch=${outer} BATCH +${inner} ${CAP} *`);
+      c.send(`@batch=${outer} METADATA * SET mb.n2 :2`);
+      c.send(`BATCH -${inner}`);
+      c.send(`BATCH -${outer}`);
+      await sync(c);
+      await sleep(1000);
+      const since = c.allParsedLines.slice(mark);
+      const fails = since.filter(isFailBatch);
+      expect(fails.map(m => m.params.slice(0, 2)), 'FAIL BATCH lines').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      expect(since.filter(m => m.command === 'BATCH' || m.command === '761').map(m => m.raw), 'no answer, no batch opened').toEqual([]);
+      expect(await mdGet(c, 'mb.n1'), 'held before the nested line').toBeNull();
+      expect(await mdGet(c, 'mb.n2'), 'after it, ignored').toBeNull();
+      // The nested opening opened nothing: a batch opened now is accepted at once.
+      const a = await runBatch(c, '*', ['SET mb.n3 :3']);
+      expect(a.set!.map(shape)).toEqual(['761 mb.n3']);
+    }, 60000);
 
     it('flood: on a fake-lagged class a batch of 100 SETs is answered within 5 s of its close; five in a row, each after the cooldown of the one before, within four cooldowns and five answers', async () => {
       const { c } = await accountClient(await freshAccount(), 'mbfd', { port: LAG_PORT });
