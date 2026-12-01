@@ -4,8 +4,9 @@
  * (owner's rule, 2026-11-30, with its amendment the same day):
  *
  *  - a PUBLIC entry: everyone who may see the target;
- *  - a PRIVATE entry of a USER: the owner (in the notification fan-out,
- *    the sessions of the same account) and opers;
+ *  - a PRIVATE entry of a USER: the owner's own connections -- the same
+ *    client, or any client logged in to the owner's (non-empty) account,
+ *    a bouncer device included -- and opers;
  *  - a PRIVATE entry of a CHANNEL: opers, and members who are chanop or
  *    halfop.  Writing one (a new private key, any change or delete of a
  *    private key, turning a public key private) is a chanop's (and what an
@@ -30,6 +31,7 @@ import {
   createClientOnServer, RawSocketClient, PRIMARY_SERVER, SECONDARY_SERVER,
   isSecondaryServerAvailable, uniqueId, uniqueNick, IRC_OPER, type ServerConfig,
   getTestAccount, releaseTestAccount, authenticateSaslPlain, bouncerDisableHold,
+  createSaslBouncerClient, bouncerEnableHold,
 } from '../helpers/index.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
@@ -465,6 +467,113 @@ describe('a channel\'s private keys are written by its chanops', () => {
     expect(about(o, chan, prv).filter(l => / 766 /.test(l)), 'the chanop\'s CLEAR lists it').toHaveLength(1);
     expect((await getList(op, chan, prv)).get766, 'and it is gone').toBe(true);
   }, 60000);
+});
+
+/* ------------------------------------------------------------------ */
+/* 7. A user's private entry is its account's                           */
+/* ------------------------------------------------------------------ */
+
+/** A metadata-aware client logged in by SASL PLAIN to @a acct, its hold off. */
+async function saslMd(acct: { account: string; password: string }, prefix: string): Promise<Who> {
+  const c = await createClientOnServer(PRIMARY_SERVER);
+  cleanup.push(() => { try { c.send('QUIT'); } catch { /* */ } c.close(); });
+  await c.capLs();
+  expect((await c.capReq([...CAPS, 'sasl'])).nak).toEqual([]);
+  const res = await authenticateSaslPlain(c, acct.account, acct.password);
+  expect(res.success, `SASL PLAIN: ${res.error ?? res.numeric}`).toBe(true);
+  c.capEnd();
+  const nick = uniqueNick(prefix);
+  c.register(nick);
+  const w = await c.waitForNumeric('001', 20000);
+  await c.waitForNumeric(['376', '422'], 15000).catch(() => undefined);
+  await sleep(300);
+  await bouncerDisableHold(c);
+  return { c, nick: w.params[0] || nick };
+}
+
+describe('a user\'s private entry is viewable by its account\'s connections', () => {
+  it('another session of the same account reads it by SYNC, LIST and GET; a client of another account does not', async () => {
+    const acct = await getTestAccount();
+    const acct2 = await getTestAccount();
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.sprv${tag}`, pub = `mv.spub${tag}`;
+    const one = await saslMd(acct, 'mvs1');
+    cleanup.push(async () => {
+      await ex(one.c, `METADATA * SET ${prv}`).catch(() => undefined);
+      await ex(one.c, `METADATA * SET ${pub}`).catch(() => undefined);
+      releaseTestAccount(acct.account);
+      releaseTestAccount(acct2.account);
+    });
+    await setOk(one.c, '*', `${prv} private :own-secret-${tag}`);
+    await setOk(one.c, '*', `${pub} :own-open-${tag}`);
+
+    const two = await saslMd(acct, 'mvs2');
+    expect(two.nick, 'a second login of its own (not a device)').not.toBe(one.nick);
+    const stranger = await saslMd(acct2, 'mvsx');
+    for (const w of [two, stranger]) await ex(w.c, `METADATA * SUB ${prv} ${pub}`);
+
+    const s2 = await ex(two.c, `METADATA ${one.nick} SYNC`);
+    expect(notes(s2, one.nick, prv), `SYNC: ${s2.join(' | ')}`).toEqual([`private :own-secret-${tag}`]);
+    expect(kv(await ex(two.c, `METADATA ${one.nick} LIST`), one.nick, prv), 'LIST').toBe(`private :own-secret-${tag}`);
+    expect(kv(await ex(two.c, `METADATA ${one.nick} GET ${prv}`), one.nick, prv), 'GET').toBe(`private :own-secret-${tag}`);
+
+    const sx = await ex(stranger.c, `METADATA ${one.nick} SYNC`);
+    expect(notes(sx, one.nick, pub), 'control: the other account gets the public key').toEqual([`* :own-open-${tag}`]);
+    expect(has(sx, `own-secret-${tag}`), 'SYNC: not the private one').toBe(false);
+    const lx = await ex(stranger.c, `METADATA ${one.nick} LIST`);
+    expect(kv(lx, one.nick, pub), 'control: LIST shows the public key').toBe(`* :own-open-${tag}`);
+    expect(has(lx, `own-secret-${tag}`), 'LIST: not the private one').toBe(false);
+    const gx = await ex(stranger.c, `METADATA ${one.nick} GET ${prv}`);
+    expect(about(gx, one.nick, prv).join(' '), 'GET: 766').toMatch(/ 766 /);
+    expect(has(gx, `own-secret-${tag}`)).toBe(false);
+  }, 120000);
+
+  it('a bouncer device reads its account\'s private key with SYNC of its own nick; a channel SYNC names the session once', async () => {
+    const acct = await getTestAccount();
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.dvprv${tag}`, pub = `mv.dvpub${tag}`;
+    const primary = await createSaslBouncerClient(acct.account, acct.password,
+      { nick: uniqueNick('mvdp'), extraCaps: CAPS });
+    const p: Who = { c: primary.client, nick: primary.nick };
+    cleanup.push(async () => {
+      await ex(p.c, `METADATA * SET ${prv}`).catch(() => undefined);
+      await ex(p.c, `METADATA * SET ${pub}`).catch(() => undefined);
+      await bouncerDisableHold(p.c).catch(() => false);
+      try { p.c.send('QUIT'); } catch { /* */ }
+      p.c.close();
+      releaseTestAccount(acct.account);
+    });
+    expect(await bouncerEnableHold(p.c), 'hold on (a second login attaches as a device)').toBe(true);
+    const chan = `#mv-${uniqueId()}`;
+    await join(p, chan);
+    await setOk(p.c, '*', `${prv} private :dev-secret-${tag}`);
+    await setOk(p.c, '*', `${pub} :dev-open-${tag}`);
+
+    const device = await createSaslBouncerClient(acct.account, acct.password,
+      { nick: uniqueNick('mvdd'), extraCaps: CAPS });
+    const d: Who = { c: device.client, nick: device.nick };
+    cleanup.push(async () => {
+      await bouncerDisableHold(d.c).catch(() => false);
+      try { d.c.send('QUIT'); } catch { /* */ }
+      d.c.close();
+    });
+    expect(d.nick, 'the device carries the session\'s nick').toBe(p.nick);
+    await sleep(800);
+
+    await ex(d.c, `METADATA * SUB ${prv} ${pub}`);
+    const s = await ex(d.c, `METADATA ${d.nick} SYNC`);
+    expect(notes(s, d.nick, pub), `control: the public key: ${s.join(' | ')}`).toEqual([`* :dev-open-${tag}`]);
+    expect(notes(s, d.nick, prv), 'the device reads the private key, marked').toEqual([`private :dev-secret-${tag}`]);
+
+    // Another member's SYNC of the channel: the session's public key once
+    // (the device's membership is not a second member).
+    const m = await md('mvdm');
+    await join(m, chan);
+    await ex(m.c, `METADATA * SUB ${pub}`);
+    const cs = await ex(m.c, `METADATA ${chan} SYNC`);
+    expect(notes(cs, p.nick, pub), `channel SYNC: ${cs.join(' | ')}`).toEqual([`* :dev-open-${tag}`]);
+    expect(has(cs, `dev-secret-${tag}`)).toBe(false);
+  }, 120000);
 });
 
 /* ------------------------------------------------------------------ */
