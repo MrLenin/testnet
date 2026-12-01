@@ -141,7 +141,7 @@ A `SET` names the visibility before the value: `*` (public, also when none is na
 Who is sent an entry — its value, or any sign that it exists:
 
 - **Public**: everyone who may see the target (any user; a channel that is not `+s`/`+p`, or one the client is in).
-- **Private, of a user**: that client itself and IRC operators. A change is also notified to the other connections logged in to the same account.
+- **Private, of a user**: the owner's own connections — every connection logged in to the same account (a bouncer device included; an empty account name matches nobody) — and IRC operators. A change is notified to those of them that are subscribed.
 - **Private, of a channel**: IRC operators and the channel's chanops and halfops (oplevels are not taken into account). Nobody is notified of a change.
 
 Anyone else learns nothing of a private entry: `GET` answers `766` as for a key that is not set, and `LIST`, `SYNC`, `WHOIS` and `HISTORY GET` (which answers the server default) leave it out. `SYNC` of a channel covers the members `NAMES` would show the client: a client that is not in the channel is not told of its `+i` members. A delete made on another server is notified as the entry it removed was visible, and not at all when there was no entry.
@@ -150,7 +150,7 @@ Who may write a channel's keys:
 
 - **Public** keys: its chanops and halfops (and an IRC operator in the channel).
 - **Private** keys — setting a new one, changing or deleting one, or making a public key private: its chanops (and an IRC operator in the channel) only. A halfop is refused `FAIL METADATA KEY_NO_PERMISSION` and nothing changes.
-- **`CLEAR`**: a chanop's removes every key; a halfop's removes the public keys and its `766` list names only those, and the private keys stay.
+- **`CLEAR`**: a chanop's removes every key; a halfop's removes the public keys and its `766` list names only those, and the private keys stay. Because a halfop's `CLEAR` leaves keys behind, it does not mark the channel as cleared: a public key written on another server just before it, and not yet seen here, survives it (a chanop's `CLEAR` removes that one too when it arrives).
 
 A channel's stored keys are read only while it is registered (`+R`): a channel that emptied and was created again does not show what the earlier one held.
 
