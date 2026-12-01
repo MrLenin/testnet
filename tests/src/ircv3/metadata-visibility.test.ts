@@ -569,9 +569,12 @@ describe('a user\'s private entry is viewable by its account\'s connections', ()
     // (the device's membership is not a second member).
     const m = await md('mvdm');
     await join(m, chan);
-    await ex(m.c, `METADATA * SUB ${pub}`);
+    // Subscribed to both names: the private key is withheld by visibility,
+    // not by subscription (m is a plain member logged in to no account).
+    await ex(m.c, `METADATA * SUB ${pub} ${prv}`);
     const cs = await ex(m.c, `METADATA ${chan} SYNC`);
     expect(notes(cs, p.nick, pub), `channel SYNC: ${cs.join(' | ')}`).toEqual([`* :dev-open-${tag}`]);
+    expect(notes(cs, p.nick, prv), 'another member: not the session\'s private key').toEqual([]);
     expect(has(cs, `dev-secret-${tag}`)).toBe(false);
   }, 120000);
 });
