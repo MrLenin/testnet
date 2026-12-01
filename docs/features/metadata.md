@@ -136,14 +136,29 @@ METADATA <target> UNSUB <key> [key...]
 
 ### Visibility
 
-- `*` - Public (visible to everyone)
-- `P` - Private (visible only to owner and opers)
+A `SET` names the visibility before the value: `*` (public, also when none is named) or `private`. Every reply and notification that carries a value says which (`761`, `760`, `METADATA` lines).
+
+Who is sent an entry — its value, or any sign that it exists:
+
+- **Public**: everyone who may see the target (any user; a channel that is not `+s`/`+p`, or one the client is in).
+- **Private, of a user**: that client itself and IRC operators. A change is also notified to the other connections logged in to the same account.
+- **Private, of a channel**: IRC operators and the channel's chanops and halfops (oplevels are not taken into account). Nobody is notified of a change.
+
+Anyone else learns nothing of a private entry: `GET` answers `766` as for a key that is not set, and `LIST`, `SYNC`, `WHOIS` and `HISTORY GET` (which answers the server default) leave it out. `SYNC` of a channel covers the members `NAMES` would show the client: a client that is not in the channel is not told of its `+i` members. A delete made on another server is notified as the entry it removed was visible, and not at all when there was no entry.
+
+Who may write a channel's keys:
+
+- **Public** keys: its chanops and halfops (and an IRC operator in the channel).
+- **Private** keys — setting a new one, changing or deleting one, or making a public key private: its chanops (and an IRC operator in the channel) only. A halfop is refused `FAIL METADATA KEY_NO_PERMISSION` and nothing changes.
+- **`CLEAR`**: a chanop's removes every key; a halfop's removes the public keys and its `766` list names only those, and the private keys stay.
+
+A channel's stored keys are read only while it is registered (`+R`): a channel that emptied and was created again does not show what the earlier one held.
 
 ### Examples
 
 ```
 METADATA * SET avatar * :https://example.com/photo.jpg
-METADATA * SET email P :user@example.com
+METADATA * SET email private :user@example.com
 METADATA #channel SET url * :https://example.com
 METADATA * GET avatar
 METADATA johndoe LIST
