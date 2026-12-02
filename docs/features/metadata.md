@@ -134,6 +134,8 @@ METADATA <target> SUB <key> [key...]
 METADATA <target> UNSUB <key> [key...]
 ```
 
+The target `*` is the requester itself, and only the exact `*`: a target such as `*bob` is no target for `GET`, `LIST`, `SYNC` and `CLEAR`, which answer `FAIL METADATA INVALID_TARGET` and read or clear nothing. `METADATA *<account> SET <key> …` is the IRC operators' form for writing an account's key directly, online or not (anyone else is answered `FAIL METADATA KEY_NO_PERMISSION`).
+
 ### Visibility
 
 A `SET` names the visibility before the value: `*` (public, also when none is named) or `private`. Every reply and notification that carries a value says which (`761`, `760`, `METADATA` lines).
@@ -142,9 +144,9 @@ Who is sent an entry — its value, or any sign that it exists:
 
 - **Public**: everyone who may see the target (any user; a channel that is not `+s`/`+p`, or one the client is in).
 - **Private, of a user**: the owner's own connections — every connection logged in to the same account (a bouncer device included; an empty account name matches nobody) — and IRC operators. A change is notified only to the connections logged in to that account that are subscribed to the key (for an owner logged in to no account, to that client alone); IRC operators are not notified.
-- **Private, of a channel**: IRC operators and the channel's chanops and halfops (oplevels are not taken into account). Nobody is notified of a change.
+- **Private, of a channel**: IRC operators and the channel's chanops and halfops (oplevels are not taken into account). A change — a set, a change, a delete, a `CLEAR`, the `-R` that wipes a registered channel's keys — is notified, as `METADATA <channel> <key> private [:<value>]`, to the members subscribed to the key who may view it: its chanops and halfops, and an IRC operator who is in the channel. An IRC operator who is not in the channel is not notified (as IRC operators are not notified of users' private keys). Nothing is sent when a member gains op or halfop: a client that has just been opped or halfopped asks with `METADATA <channel> SYNC`.
 
-Anyone else learns nothing of a private entry: `GET` answers `766` as for a key that is not set, and `LIST`, `SYNC`, `WHOIS` and `HISTORY GET` (which answers the server default) leave it out. `SYNC` of a channel covers the members `NAMES` would show the client: a client that is not in the channel is not told of its `+i` members. A delete made on another server is notified as the entry it removed was visible, and not at all when there was no entry.
+Anyone else learns nothing of a private entry: `GET` answers `766` as for a key that is not set, and `LIST`, `SYNC`, `WHOIS` and `HISTORY GET` (which answers the server default) leave it out. Nor does it learn that an account it cannot see online holds private keys: `GET` on a name that is not an online nick reads the stored keys of the account of that name, and that name is a target only for a requester that may view one of them — any key for a connection logged in to that account and for IRC operators, a public key for anyone else. An account with no stored key, or (for anyone else) with only private ones, is answered `FAIL METADATA INVALID_TARGET <name> :No such target`, the same line as for a name nobody has used; an account with a public key answers the `metadata` batch, `761` for the public key and `766` for a private or absent one. `SYNC` of a channel covers the members `NAMES` would show the client: a client that is not in the channel is not told of its `+i` members. A delete made on another server is notified as the entry it removed was visible, and not at all when there was no entry.
 
 Who may write a channel's keys:
 
