@@ -185,43 +185,82 @@ async function gone(c: RawSocketClient, chan: string): Promise<boolean> {
 let leafUp = false;
 beforeAll(async () => { leafUp = await isSecondaryServerAvailable(); }, 20000);
 
+/** Whether the leaf is linked to the hub: an oper's LINKS on the hub
+ * names the server SECONDARY_SERVER answers as. */
+async function leafLinked(oper: RawSocketClient): Promise<boolean> {
+  if (!leafUp) return false;
+  const o = await createClientOnServer(SECONDARY_SERVER);
+  let name = '';
+  try {
+    o.register(uniqueNick('rfln').slice(0, 15));
+    const w = await o.waitForNumeric('001', 15000);
+    name = w.source?.full ?? w.source?.nick ?? '';
+  } finally {
+    try { o.send('QUIT'); } catch { /* */ }
+    o.close();
+  }
+  if (!name) return false;
+  return (await ex(oper, 'LINKS')).some(l => / 364 /.test(l) && l.split(' ').includes(name));
+}
+
+/** A metadata-aware IRC oper on the leaf. */
+async function leafOper(): Promise<RawSocketClient> {
+  const o = await createClientOnServer(SECONDARY_SERVER);
+  cleanup.push(() => { try { o.send('QUIT'); } catch { /* */ } o.close(); });
+  await o.capLs();
+  await o.capReq(CAPS);
+  o.capEnd();
+  o.register(uniqueNick('rflf').slice(0, 15));
+  await o.waitForNumeric('001', 15000);
+  o.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+  await o.waitForNumeric('381', 20000);
+  return o;
+}
+
+/** Leave @a chan's earlier registration's rows stored on every server
+ * without the channel existing: @a A (the admin) registers it, sets a
+ * public and a private key, suspends it (X3 leaves), parts (the channel
+ * is destroyed) and unregisters it while it is gone -- X3's MODE -R
+ * names a channel the ircd does not have and is dropped. */
+async function staleRows(A: { c: X3Client; nick: string }, chan: string, pub: string, priv: string, tag: string): Promise<void> {
+  let registered = false;
+  cleanup.push(async () => { if (registered) await unregister(A.c, chan); });
+  await join(A, chan);
+  await register(A, chan);
+  registered = true;
+  await setOk(A.c, chan, `${pub} :A-open-${tag}`);
+  await setOk(A.c, chan, `${priv} private :A-SECRET-${tag}`);
+  expect(await get(A.c, chan, priv), 'precondition: the private key is set').toBe(`private :A-SECRET-${tag}`);
+  const susp = await x3(A.c, `CSUSPEND ${chan} 1h metadata-registration-fresh`);
+  expect(susp.join(' | '), 'CSUSPEND').toMatch(/suspended/i);
+  await sleep(500);
+  await part(A, chan);
+  await sleep(1000);
+  expect(await gone(A.c, chan), `precondition: ${chan} no longer exists on the hub`).toBe(true);
+  const unreg = await x3(A.c, `UNREGISTER ${chan}`);
+  expect(unreg.join(' | '), 'UNREGISTER').toMatch(/has been unregistered/i);
+  registered = false;
+  await sleep(1000);
+}
+
 describe('A new channel registration starts without metadata stored under an earlier one', () => {
-  it('a registration dropped while the channel was gone leaves no metadata to the next registrant', async () => {
+  it('a registration dropped while the channel was gone leaves no metadata to the next registrant (hub and leaf)', async (ctx) => {
     const tag = uniqueId();
     const chan = `#mdfr-${tag}`;
     const pub = `fr-pub-${tag}`, priv = `fr-priv-${tag}`;
     const A = await admin();
-    let registeredByB = false;
+    if (!(await leafLinked(A.c))) {
+      console.log('[skip] stale case: the leaf is not linked to the hub; this case checks the leaf too');
+      ctx.skip();
+      return;
+    }
     const acct = await getTestAccount();
     cleanup.push(() => releaseTestAccount(acct.account));
     const B = await client('rfb', acct);
+    let registeredByB = false;
     cleanup.push(async () => { if (registeredByB) await unregister(B.c, chan); });
-    let registeredByA = false;
-    cleanup.push(async () => { if (registeredByA) await unregister(A.c, chan); });
 
-    // A registers the channel and sets a public and a private key.
-    await join(A, chan);
-    await register(A, chan);
-    registeredByA = true;
-    await setOk(A.c, chan, `${pub} :A-open-${tag}`);
-    await setOk(A.c, chan, `${priv} private :A-SECRET-${tag}`);
-    expect(await get(A.c, chan, priv), 'precondition: the private key is set').toBe(`private :A-SECRET-${tag}`);
-
-    // The channel loses its presence on the ircd: suspended (X3 leaves),
-    // then its last member parts.
-    const susp = await x3(A.c, `CSUSPEND ${chan} 1h metadata-registration-fresh`);
-    expect(susp.join(' | '), 'CSUSPEND').toMatch(/suspended/i);
-    await sleep(500);
-    await part(A, chan);
-    await sleep(1000);
-    expect(await gone(A.c, chan), `precondition: ${chan} no longer exists on the hub`).toBe(true);
-
-    // The registration is dropped while the channel does not exist: X3's
-    // MODE -R names a channel the ircd does not have.
-    const unreg = await x3(A.c, `UNREGISTER ${chan}`);
-    expect(unreg.join(' | '), 'UNREGISTER').toMatch(/has been unregistered/i);
-    registeredByA = false;
-    await sleep(1000);
+    await staleRows(A, chan, pub, priv, tag);
 
     // B creates the channel again and registers it.
     await join(B, chan);
@@ -235,28 +274,17 @@ describe('A new channel registration starts without metadata stored under an ear
     const bPriv = await get(B.c, chan, priv);
     const bList = await list(B.c, chan);
     const aPriv = await get(A.c, chan, priv);   // an oper, not a member
-    let leaf: string[] = [];
-    if (leafUp) {
-      const o = await createClientOnServer(SECONDARY_SERVER);
-      cleanup.push(() => { try { o.send('QUIT'); } catch { /* */ } o.close(); });
-      await o.capLs();
-      await o.capReq(CAPS);
-      o.capEnd();
-      const on = uniqueNick('rflf').slice(0, 15);
-      o.register(on);
-      await o.waitForNumeric('001', 15000);
-      o.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
-      await o.waitForNumeric('381', 20000);
-      leaf = [await get(o, chan, pub), await get(o, chan, priv)];
-    }
+    const o = await leafOper();
+    const leaf = [await get(o, chan, pub), await get(o, chan, priv)];
+    const leafList = await list(o, chan);
 
     // One comparison, so a failure shows every answer.
-    const got = { flips, bPub, bPriv, bList, aPriv, leaf };
+    const got = { flips, bPub, bPriv, bList, aPriv, leaf, leafList };
     expect(got, 'X3\'s R flips at B\'s REGISTER; B\'s GET of A\'s public and private key; B\'s LIST; '
-      + `an oper's GET of the private key (hub); an oper's GETs on the leaf: ${JSON.stringify(got)}`)
+      + `an oper's GET of the private key (hub); an oper's GETs and LIST on the leaf: ${JSON.stringify(got)}`)
       .toEqual({
         flips: ['+R', '-R', '+R'], bPub: '766', bPriv: '766', bList: [], aPriv: '766',
-        leaf: leafUp ? ['766', '766'] : [],
+        leaf: ['766', '766'], leafList: [],
       });
   }, 180000);
 
@@ -359,4 +387,104 @@ describe('A new channel registration starts without metadata stored under an ear
     expect(await get(M.c, dst, pre), 'the key set on the target before the move').toBe('766');
     await part(A, src);
   }, 120000);
+
+  it('a suspended registration MOVEd onto a name nobody is in owes its re-mark: the first join gets +R, -R, +R and no earlier keys', async () => {
+    const tag = uniqueId();
+    const src = `#mdfr-${tag}-s`;
+    const dst = `#mdfr-${tag}`;
+    const pub = `fr-owe-${tag}`, priv = `fr-owep-${tag}`;
+    const A = await admin();
+    let at: string | null = null;
+    cleanup.push(async () => { if (at) await unregister(A.c, at); });
+    const U = await client('rfu');
+
+    await staleRows(A, dst, pub, priv, tag);
+
+    // A suspended registration (X3 out of it) is moved onto the name,
+    // which no server has: nothing can be marked there yet.
+    await join(A, src);
+    await register(A, src);
+    at = src;
+    const susp = await x3(A.c, `CSUSPEND ${src} 1h metadata-registration-fresh`);
+    expect(susp.join(' | '), 'CSUSPEND').toMatch(/suspended/i);
+    expect(await gone(A.c, dst), `precondition: ${dst} does not exist`).toBe(true);
+    const mv = await x3(A.c, `MOVE ${src} ${dst}`);
+    expect(mv.join(' | '), 'MOVE').toMatch(/has been moved/i);
+    at = dst;
+    await part(A, src);
+    await sleep(1000);
+    expect(await gone(A.c, dst), `precondition: ${dst} still does not exist after the MOVE`).toBe(true);
+
+    // Any user creates it: X3 marks it now.
+    const from = U.c.allLines.length;
+    await join(U, dst);
+    await x3(U.c, 'rf-fence');   // X3 answered the JOIN before this
+    await sleep(500);
+    const lines = U.c.allLines.slice(from);
+    const flips = rFlips(lines, dst);
+    const uPub = await get(U.c, dst, pub);
+    const uPriv = await get(U.c, dst, priv);   // U created it: a chanop
+    const uList = await list(U.c, dst);
+    const aPriv = await get(A.c, dst, priv);   // an oper
+    const got = { flips, uPub, uPriv, uList, aPriv };
+    expect(got, `the first member's R lines, GETs and LIST; an oper's GET: ${JSON.stringify(got)} `
+      + `(R lines: ${lines.filter(l => rFlips([l], dst).length).join(' | ')})`)
+      .toEqual({ flips: ['+R', '-R', '+R'], uPub: '766', uPriv: '766', uList: [], aPriv: '766' });
+  }, 180000);
+
+  it('control: a suspended registration MOVEd onto a fresh name nobody is in is marked registered at the first join', async () => {
+    const tag = uniqueId();
+    const src = `#mdfr-${tag}-s`;
+    const dst = `#mdfr-${tag}`;
+    const A = await admin();
+    let at: string | null = null;
+    cleanup.push(async () => { if (at) await unregister(A.c, at); });
+    const U = await client('rfu');
+
+    await join(A, src);
+    await register(A, src);
+    at = src;
+    const susp = await x3(A.c, `CSUSPEND ${src} 1h metadata-registration-fresh`);
+    expect(susp.join(' | '), 'CSUSPEND').toMatch(/suspended/i);
+    const mv = await x3(A.c, `MOVE ${src} ${dst}`);
+    expect(mv.join(' | '), 'MOVE').toMatch(/has been moved/i);
+    at = dst;
+    await part(A, src);
+
+    const from = U.c.allLines.length;
+    await join(U, dst);
+    await x3(U.c, 'rf-fence');
+    await sleep(500);
+    const flips = rFlips(U.c.allLines.slice(from), dst);
+    expect(flips[flips.length - 1], `X3's last R line at the first join: ${flips.join(' ')}`).toBe('+R');
+    const modes = await ex(U.c, `MODE ${dst}`);
+    expect(modes.join(' | '), 'the channel is +R').toMatch(/ 324 \S+ \S+ \+\S*R/);
+    const uns = await x3(A.c, `CUNSUSPEND ${dst}`);
+    expect(uns.join(' | '), 'CUNSUSPEND').toMatch(/restored/i);
+  }, 120000);
+
+  it('a registration MOVEd from a live channel onto a name nobody is in: the join of X3 creates it and the earlier keys are gone', async () => {
+    const tag = uniqueId();
+    const src = `#mdfr-${tag}-s`;
+    const dst = `#mdfr-${tag}`;
+    const pub = `fr-mvn-${tag}`, priv = `fr-mvnp-${tag}`;
+    const A = await admin();
+    let at: string | null = null;
+    cleanup.push(async () => { if (at) await unregister(A.c, at); });
+
+    await staleRows(A, dst, pub, priv, tag);
+    await join(A, src);
+    await register(A, src);
+    at = src;
+    const mv = await x3(A.c, `MOVE ${src} ${dst}`);
+    expect(mv.join(' | '), 'MOVE').toMatch(/has been moved/i);
+    at = dst;
+    await part(A, src);
+    await sleep(1000);
+    // X3's join created it; A (an oper) joins and reads.
+    await join(A, dst);
+    const got = { aPub: await get(A.c, dst, pub), aPriv: await get(A.c, dst, priv), list: await list(A.c, dst) };
+    expect(got, `an oper's GETs and LIST after the move: ${JSON.stringify(got)}`)
+      .toEqual({ aPub: '766', aPriv: '766', list: [] });
+  }, 180000);
 });
