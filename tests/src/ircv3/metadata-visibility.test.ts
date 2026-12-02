@@ -25,6 +25,15 @@
  * key), so no case passes by silence.  Fresh nicks, channels and keys per
  * case; a +R set by OPMODE is taken off again (-R also wipes the channel's
  * stored rows); no KILL.
+ *
+ * Follow-ups (owner, 2026-12-02): a change of a channel's private key --
+ * set, changed, deleted, cleared -- is notified to the subscribed members
+ * who may view it (chanops, halfops, an oper who is a member; on every
+ * server), and nothing is pushed when a member gains op or halfop (it
+ * asks with SYNC); an offline account is a GET target only for a
+ * requester that may view one of its stored rows (a stranger is answered
+ * INVALID_TARGET for an account holding only private rows, as for a name
+ * that never existed); only the exact target `*` is the requester.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import {
@@ -648,4 +657,331 @@ describe('unchanged', () => {
     expect(ow.some(l => l.includes(`${prv} private :w-secret-${tag}`)), ow.join(' | ')).toBe(true);
     expect(ow.some(l => l.includes(`${pub} * :w-open-${tag}`))).toBe(true);
   }, 60000);
+});
+
+/* ------------------------------------------------------------------ */
+/* 8. A channel's private key changes are notified to its viewers       */
+/*    (owner, 2026-12-02: notify on change only, no push at +o/+h)      */
+/* ------------------------------------------------------------------ */
+
+const reKey = (s: string): string => s.replace(/[.*+?^${}()|[\]\\#]/g, '\\$&');
+
+/** Whether @a w is sent `METADATA <target> <key> <vis>[ :<value>]` within
+ * @a timeout (an unset when @a value is null). */
+async function told(w: Who, target: string, key: string, vis: string, value: string | null,
+  timeout = 8000): Promise<boolean> {
+  const tail = value === null ? '$' : ` :${reKey(value)}$`;
+  const re = new RegExp(` METADATA ${reKey(target)} ${reKey(key)} ${reKey(vis)}${tail}`, 'i');
+  return w.c.waitForLine(re, timeout).then(() => true, () => false);
+}
+
+/** The METADATA lines for @a key of @a target that @a w was sent since @a from. */
+function toldSince(w: Who, from: number, target: string, key: string): string[] {
+  return notes(w.c.allLines.slice(from), target, key);
+}
+
+/** Op (+o) or halfop (+h) @a who in @a chan by @a by, seen by @a who. */
+async function give(by: Who, chan: string, mode: string, who: Who): Promise<void> {
+  by.c.send(`MODE ${chan} ${mode} ${who.nick}`);
+  await who.c.waitForLine(new RegExp(`MODE ${reKey(chan)} ${reKey(mode)} ${reKey(who.nick)}`, 'i'), 15000);
+}
+
+describe('a channel\'s private key changes are notified to the members who may view it', () => {
+  it('another chanop\'s set, change and delete: a chanop and a halfop are told; a plain member and a non-member nothing (control: a public key)', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.nprv${tag}`, pub = `mv.npub${tag}`;
+    const setter = await md('mvx'), op = await md('mvo'), half = await md('mvh');
+    const mem = await md('mvm'), out = await md('mvn');
+    const chan = await channel(setter, half, [op, mem]);
+    await give(setter, chan, '+o', op);
+    for (const w of [op, half, mem, out]) await ex(w.c, `METADATA * SUB ${prv} ${pub}`);
+    const from = new Map([op, half, mem, out].map(w => [w, w.c.allLines.length] as const));
+
+    // Control: a public key's change reaches the members, as today (a
+    // non-member is not told of a channel's keys).
+    await setOk(setter.c, chan, `${pub} :open-${tag}`);
+    for (const [who, w] of [['chanop', op], ['halfop', half], ['plain member', mem]] as const)
+      expect(await told(w, chan, pub, '*', `open-${tag}`), `control: ${who} told of the public key`).toBe(true);
+
+    await setOk(setter.c, chan, `${prv} private :one-${tag}`);
+    for (const [who, w] of [['chanop', op], ['halfop', half]] as const)
+      expect(await told(w, chan, prv, 'private', `one-${tag}`), `${who} told of the set`).toBe(true);
+    await setOk(setter.c, chan, `${prv} private :two-${tag}`);
+    for (const [who, w] of [['chanop', op], ['halfop', half]] as const)
+      expect(await told(w, chan, prv, 'private', `two-${tag}`), `${who} told of the change`).toBe(true);
+    await setOk(setter.c, chan, `${prv}`);
+    for (const [who, w] of [['chanop', op], ['halfop', half]] as const)
+      expect(await told(w, chan, prv, 'private', null), `${who} told of the delete`).toBe(true);
+    await sleep(1500);
+
+    for (const [who, w] of [['chanop', op], ['halfop', half]] as const)
+      expect(toldSince(w, from.get(w)!, chan, prv), `${who}: the three, in order`)
+        .toEqual([`private :one-${tag}`, `private :two-${tag}`, 'private :']);
+    for (const [who, w] of [['plain member', mem], ['non-member', out]] as const) {
+      const got = w.c.allLines.slice(from.get(w)!);
+      expect(toldSince(w, from.get(w)!, chan, prv), `${who}: nothing of the private key: ${got.join(' | ')}`).toEqual([]);
+      expect(has(got, `one-${tag}`) || has(got, `two-${tag}`), `${who}: no private value`).toBe(false);
+    }
+    expect(toldSince(out, from.get(out)!, chan, pub), 'non-member: not told of the public key either (as today)').toEqual([]);
+  }, 120000);
+
+  it('an oper who is a member is told; an oper who is not a member is not', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.oprv${tag}`;
+    const setter = await md('mvx'), op = await md('mvo');
+    const inOper = await oper(), outOper = await oper();
+    const chan = await channel(setter, null, [op, inOper]);
+    await give(setter, chan, '+o', op);
+    for (const w of [op, inOper, outOper]) await ex(w.c, `METADATA * SUB ${prv}`);
+    const fromOut = outOper.c.allLines.length;
+
+    await setOk(setter.c, chan, `${prv} private :o-${tag}`);
+    expect(await told(op, chan, prv, 'private', `o-${tag}`), 'control: the chanop is told').toBe(true);
+    expect(await told(inOper, chan, prv, 'private', `o-${tag}`), 'the oper member (no channel status) is told').toBe(true);
+    await sleep(1500);
+    const got = outOper.c.allLines.slice(fromOut);
+    expect(has(got, `o-${tag}`), `the non-member oper: ${got.join(' | ')}`).toBe(false);
+  }, 90000);
+
+  it('two servers: a chanop on the leaf is told of a private key set on the hub; a plain member there is not', async () => {
+    if (!(await isSecondaryServerAvailable())) {
+      console.log('leaf not reachable; skipped');
+      return;
+    }
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.lprv${tag}`;
+    const setter = await md('mvx', PRIMARY_SERVER);
+    const leafOp = await md('mvlo', SECONDARY_SERVER), leafMem = await md('mvlm', SECONDARY_SERVER);
+    const chan = await channel(setter, null, [leafOp, leafMem]);
+    await give(setter, chan, '+o', leafOp);
+    for (const w of [leafOp, leafMem]) await ex(w.c, `METADATA * SUB ${prv}`);
+    await sleep(1500);
+    const fromMem = leafMem.c.allLines.length;
+
+    await setOk(setter.c, chan, `${prv} private :leaf-${tag}`);
+    expect(await told(leafOp, chan, prv, 'private', `leaf-${tag}`, 15000), 'the leaf chanop is told').toBe(true);
+    await setOk(setter.c, chan, `${prv}`);
+    expect(await told(leafOp, chan, prv, 'private', null, 15000), 'and of the delete').toBe(true);
+    await sleep(2000);
+    const got = leafMem.c.allLines.slice(fromMem);
+    expect(toldSince(leafMem, fromMem, chan, prv), `the leaf plain member: ${got.join(' | ')}`).toEqual([]);
+  }, 120000);
+
+  it('a chanop\'s CLEAR: the private key\'s unset reaches the chanop and the halfop only; the public one\'s every member', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.xprv${tag}`, pub = `mv.xpub${tag}`;
+    const setter = await md('mvx'), op = await md('mvo'), half = await md('mvh');
+    const mem = await md('mvm'), out = await md('mvn');
+    const chan = await channel(setter, half, [op, mem]);
+    await give(setter, chan, '+o', op);
+    await setOk(setter.c, chan, `${pub} :open-${tag}`);
+    await setOk(setter.c, chan, `${prv} private :SECRET-${tag}`);
+    for (const w of [op, half, mem, out]) await ex(w.c, `METADATA * SUB ${prv} ${pub}`);
+    const from = new Map([op, half, mem, out].map(w => [w, w.c.allLines.length] as const));
+
+    const c = await ex(setter.c, `METADATA ${chan} CLEAR`);
+    expect(about(c, chan, prv).filter(l => / 766 /.test(l)), `the CLEAR lists the private key: ${c.join(' | ')}`).toHaveLength(1);
+    for (const [who, w] of [['chanop', op], ['halfop', half]] as const) {
+      expect(await told(w, chan, prv, 'private', null), `${who}: the private key's unset`).toBe(true);
+      expect(await told(w, chan, pub, '*', null), `${who}: the public key's unset`).toBe(true);
+    }
+    expect(await told(mem, chan, pub, '*', null), 'control: the plain member is told of the public key\'s unset').toBe(true);
+    await sleep(1500);
+    expect(toldSince(mem, from.get(mem)!, chan, prv), 'the plain member: nothing of the private key').toEqual([]);
+    expect(toldSince(out, from.get(out)!, chan, prv), 'the non-member: nothing of the private key').toEqual([]);
+  }, 90000);
+
+  it('a plain member is told nothing; opped, nothing is pushed to it; then it is told of later changes', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.pprv${tag}`;
+    const setter = await md('mvx'), half = await md('mvh'), mem = await md('mvm');
+    const chan = await channel(setter, half, [mem]);
+    for (const w of [half, mem]) await ex(w.c, `METADATA * SUB ${prv}`);
+    const from = mem.c.allLines.length;
+
+    await setOk(setter.c, chan, `${prv} private :before-${tag}`);
+    expect(await told(half, chan, prv, 'private', `before-${tag}`), 'control: the halfop is told').toBe(true);
+    await sleep(1500);
+    expect(toldSince(mem, from, chan, prv), 'not yet: a plain member').toEqual([]);
+
+    // Opped: nothing about the key is sent at that moment (owner: notify
+    // on change only; a client that was just opped asks with SYNC).
+    const atOp = mem.c.allLines.length;
+    await give(setter, chan, '+o', mem);
+    await ex(mem.c, `METADATA * SUBS`);
+    await sleep(1500);
+    const pushed = mem.c.allLines.slice(atOp);
+    expect(has(pushed, `before-${tag}`), `nothing pushed when opped: ${pushed.join(' | ')}`).toBe(false);
+    expect(toldSince(mem, atOp, chan, prv), 'no METADATA line for the key').toEqual([]);
+    // It may ask (the control that it now may view the key).
+    const s = await ex(mem.c, `METADATA ${chan} SYNC`);
+    expect(notes(s, chan, prv), 'SYNC after being opped').toEqual([`private :before-${tag}`]);
+
+    await setOk(setter.c, chan, `${prv} private :after-${tag}`);
+    expect(await told(mem, chan, prv, 'private', `after-${tag}`), 'opped: told of the next change').toBe(true);
+  }, 90000);
+
+  it('a member that loses ops stops being told', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.dprv${tag}`;
+    const setter = await md('mvx'), op = await md('mvo'), half = await md('mvh');
+    const chan = await channel(setter, half, [op]);
+    await give(setter, chan, '+o', op);
+    for (const w of [op, half]) await ex(w.c, `METADATA * SUB ${prv}`);
+
+    await setOk(setter.c, chan, `${prv} private :one-${tag}`);
+    expect(await told(op, chan, prv, 'private', `one-${tag}`), 'opped: told').toBe(true);
+    await give(setter, chan, '-o', op);
+    const from = op.c.allLines.length;
+    await setOk(setter.c, chan, `${prv} private :two-${tag}`);
+    expect(await told(half, chan, prv, 'private', `two-${tag}`), 'control: the halfop is told').toBe(true);
+    await sleep(1500);
+    const got = op.c.allLines.slice(from);
+    expect(has(got, `two-${tag}`), `de-opped: not told: ${got.join(' | ')}`).toBe(false);
+  }, 90000);
+
+  it('a bouncer device of a chanop is told', async () => {
+    const acct = await getTestAccount();
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.bprv${tag}`;
+    const setter = await md('mvx');
+    const chan = await channel(setter, null, []);
+    const primary = await createSaslBouncerClient(acct.account, acct.password,
+      { nick: uniqueNick('mvbp'), extraCaps: CAPS });
+    const p: Who = { c: primary.client, nick: primary.nick };
+    cleanup.push(async () => {
+      await bouncerDisableHold(p.c).catch(() => false);
+      try { p.c.send('QUIT'); } catch { /* */ }
+      p.c.close();
+      releaseTestAccount(acct.account);
+    });
+    expect(await bouncerEnableHold(p.c), 'hold on (a second login attaches as a device)').toBe(true);
+    await join(p, chan);
+    await give(setter, chan, '+o', p);
+
+    const device = await createSaslBouncerClient(acct.account, acct.password,
+      { nick: uniqueNick('mvbd'), extraCaps: CAPS });
+    const d: Who = { c: device.client, nick: device.nick };
+    cleanup.push(async () => {
+      await bouncerDisableHold(d.c).catch(() => false);
+      try { d.c.send('QUIT'); } catch { /* */ }
+      d.c.close();
+    });
+    expect(d.nick, 'the device carries the session\'s nick').toBe(p.nick);
+    await sleep(800);
+    await ex(d.c, `METADATA * SUB ${prv}`);
+
+    await setOk(setter.c, chan, `${prv} private :dev-${tag}`);
+    expect(await told(d, chan, prv, 'private', `dev-${tag}`), 'the chanop\'s device is told').toBe(true);
+    await setOk(setter.c, chan, `${prv}`);
+    expect(await told(d, chan, prv, 'private', null), 'and of the delete').toBe(true);
+  }, 120000);
+});
+
+/* ------------------------------------------------------------------ */
+/* 9. An offline account is a GET target only for those who may view   */
+/*    one of its stored rows                                            */
+/* ------------------------------------------------------------------ */
+
+describe('METADATA GET of an offline account', () => {
+  /** Log in to @a acct, leave it holding no public row and the rows
+   * @a set (`<key> <vis> :<value>` each), and quit (hold off). */
+  async function prepare(acct: { account: string; password: string }, set: string[]): Promise<void> {
+    const w = await saslMd(acct, 'mvoa');
+    // A pool account may hold other runs' keys: its public ones go.
+    const l = await ex(w.c, `METADATA * LIST`);
+    for (const line of l) {
+      const m = line.match(/ 761 \S+ \S+ (\S+) \* :/);
+      if (m) await ex(w.c, `METADATA * SET ${m[1]}`);
+    }
+    for (const s of set) await setOk(w.c, '*', s);
+    const l2 = await ex(w.c, `METADATA * LIST`);
+    const publics = l2.filter(x => / 761 \S+ \S+ \S+ \* :/.test(x));
+    const want = set.filter(s => / \* :/.test(s)).length;
+    expect(publics.length, `bed precondition: the public rows are the case's own: ${l2.join(' | ')}`).toBe(want);
+    w.c.send('QUIT');
+    await sleep(1500);
+  }
+
+  const failLine = (lines: string[], name: string): string | null => {
+    const f = lines.find(x => /FAIL METADATA INVALID_TARGET/.test(x));
+    return f ? f.replace(/^@\S+ /, '').replace(name, '<name>') : null;
+  };
+
+  it('only private rows: a stranger is answered as for a name that never existed; the account\'s own connection and an oper read it', async () => {
+    const acct = await getTestAccount();
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.oprv${tag}`;
+    const op = await oper();
+    cleanup.push(async () => {
+      await ex(op.c, `METADATA *${acct.account} SET ${prv}`).catch(() => undefined);
+      releaseTestAccount(acct.account);
+    });
+    await prepare(acct, [`${prv} private :off-secret-${tag}`]);
+
+    const stranger = await md('mvst');
+    const never = `nx${tag}nobody`;
+    const g = await ex(stranger.c, `METADATA ${acct.account} GET ${prv}`);
+    const n = await ex(stranger.c, `METADATA ${never} GET ${prv}`);
+    expect(failLine(n, never), `control: a name that never existed: ${n.join(' | ')}`).not.toBeNull();
+    expect(failLine(g, acct.account), `the stranger: ${g.join(' | ')}`).toBe(failLine(n, never));
+    expect(g.some(x => / 76[16] |BATCH/.test(x)), 'no batch, no 761/766').toBe(false);
+
+    const ga = await ex(op.c, `METADATA ${acct.account} GET ${prv}`);
+    expect(kv(ga, acct.account, prv), `an oper: ${ga.join(' | ')}`).toBe(`private :off-secret-${tag}`);
+
+    const own = await saslMd(acct, 'mvob');
+    const go = await ex(own.c, `METADATA ${acct.account} GET ${prv}`);
+    expect(kv(go, acct.account, prv), `the account's own connection: ${go.join(' | ')}`).toBe(`private :off-secret-${tag}`);
+  }, 120000);
+
+  it('a public and a private row: a stranger gets the batch, 761 for the public key and 766 for the private one', async () => {
+    const acct = await getTestAccount();
+    const tag = uniqueId().slice(0, 6);
+    const prv = `mv.oprv${tag}`, pub = `mv.opub${tag}`;
+    const op = await oper();
+    cleanup.push(async () => {
+      await ex(op.c, `METADATA *${acct.account} SET ${prv}`).catch(() => undefined);
+      await ex(op.c, `METADATA *${acct.account} SET ${pub}`).catch(() => undefined);
+      releaseTestAccount(acct.account);
+    });
+    await prepare(acct, [`${pub} * :off-open-${tag}`, `${prv} private :off-secret-${tag}`]);
+
+    const stranger = await md('mvst');
+    const g = await ex(stranger.c, `METADATA ${acct.account} GET ${pub} ${prv}`);
+    expect(kv(g, acct.account, pub), `the public key: ${g.join(' | ')}`).toBe(`* :off-open-${tag}`);
+    expect(about(g, acct.account, prv).filter(x => / 766 /.test(x)), 'the private key: 766').toHaveLength(1);
+    expect(has(g, `off-secret-${tag}`)).toBe(false);
+  }, 120000);
+});
+
+/* ------------------------------------------------------------------ */
+/* 10. Only the exact target `*` is the requester                       */
+/* ------------------------------------------------------------------ */
+
+describe('the target *', () => {
+  it('a non-oper\'s *<name> is INVALID_TARGET for GET, LIST, SYNC and CLEAR, and nothing is cleared; * still works for all four', async () => {
+    const tag = uniqueId().slice(0, 6);
+    const k = `mv.skey${tag}`;
+    const w = await md('mvsk');
+    await setOk(w.c, '*', `${k} :mine-${tag}`);
+    await ex(w.c, `METADATA * SUB ${k}`);
+    const bob = `*bob${tag}`;
+
+    for (const sub of [`GET ${k}`, 'LIST', 'SYNC', 'CLEAR']) {
+      const r = await ex(w.c, `METADATA ${bob} ${sub}`);
+      expect(r.some(x => /FAIL METADATA INVALID_TARGET/.test(x)), `${sub} ${bob}: ${r.join(' | ')}`).toBe(true);
+      expect(has(r, `mine-${tag}`), `${sub} ${bob}: nothing of the requester's keys`).toBe(false);
+      expect(about(r, w.nick, k), `${sub} ${bob}: no reply about the key`).toEqual([]);
+    }
+    expect(kv(await ex(w.c, `METADATA * GET ${k}`), w.nick, k), 'the key is still there').toBe(`* :mine-${tag}`);
+
+    // The exact * is the requester, for each of the four.
+    expect(kv(await ex(w.c, `METADATA * LIST`), w.nick, k), 'LIST *').toBe(`* :mine-${tag}`);
+    const sy = await ex(w.c, `METADATA * SYNC`);
+    expect([...notes(sy, '*', k), ...notes(sy, w.nick, k)], `SYNC *: ${sy.join(' | ')}`).toEqual([`* :mine-${tag}`]);
+    const c = await ex(w.c, `METADATA * CLEAR`);
+    expect(about(c, w.nick, k).filter(x => / 766 /.test(x)), `CLEAR *: ${c.join(' | ')}`).toHaveLength(1);
+    expect(about(await ex(w.c, `METADATA * GET ${k}`), w.nick, k).join(' '), 'cleared').toMatch(/ 766 /);
+  }, 90000);
 });
