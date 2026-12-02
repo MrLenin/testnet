@@ -16,7 +16,9 @@ import * as path from 'node:path';
 import type { RawSocketClient } from './ircv3-client.js';
 
 export { LEAF_NAME } from './s2s-wire.js';
-import { LEAF_NAME } from './s2s-wire.js';
+import { LEAF_NAME, createIrcOper, linkedServers, splitAndHeal } from './s2s-wire.js';
+import { PRIMARY_SERVER, createClientOnServer } from './ircv3-client.js';
+import { uniqueId } from './cap-bundles.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -115,4 +117,258 @@ export async function acrossLeafSplit(hubOper: RawSocketClient, during: () => Pr
   }
   expect(await leafLinkWithin(hubOper, true, 60000), 'the link came back').toBe(true);
   await sleep(5000); // EOB settles
+}
+
+// ---------------------------------------------------------------------------
+// Staging: restart X3, split the leaf, read what X3 saved.  Disruptive: only
+// from a test gated by RUN_RESTART_TESTS, alone, under the bed lock.
+// ---------------------------------------------------------------------------
+
+/** The servers the hub's LINKS lists on the normal bed (lower-case). */
+export const BED_LINKS: readonly string[] = [
+  'leaf.fractalrealities.net',
+  'upstream.fractalrealities.net',
+  'x3.services',
+];
+
+async function closeQuietly(c: RawSocketClient | undefined): Promise<void> {
+  if (!c) return;
+  try { c.send('QUIT'); } catch { /* gone */ }
+  try { c.close(); } catch { /* gone */ }
+}
+
+/** The names the hub's LINKS lists now, or null while LINKS goes unanswered. */
+async function hubLinks(oper: RawSocketClient): Promise<Set<string> | null> {
+  try {
+    return await linkedServers(oper, 10_000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Wait until an oper on the hub sees all of BED_LINKS in LINKS, and ChanServ
+ * answers (a message to `X3` comes back as a NOTICE naming its token).
+ * Throws naming what is missing.
+ */
+export async function assertBedLinks(timeoutMs = 120_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let oper: RawSocketClient | undefined;
+  let user: RawSocketClient | undefined;
+  let missing: string[] = [...BED_LINKS];
+  try {
+    for (;;) {
+      try {
+        oper ??= await createIrcOper(PRIMARY_SERVER);
+        const seen = await hubLinks(oper);
+        if (seen) {
+          missing = BED_LINKS.filter((n) => !seen.has(n));
+          if (missing.length === 0) break;
+        }
+      } catch (e) {
+        missing = [`(hub oper: ${(e as Error).message})`];
+        await closeQuietly(oper);
+        oper = undefined;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`the bed's links are not all up after ${timeoutMs} ms; missing: ${missing.join(', ')}`);
+      }
+      await sleep(3000);
+    }
+    // the links are there: ChanServ must answer too
+    let answered = false;
+    while (!answered) {
+      try {
+        if (!user) {
+          user = await createClientOnServer(PRIMARY_SERVER);
+          user.register(`bl${uniqueId()}`.slice(0, 15));
+          await user.waitForNumeric('001', 15_000);
+          await sleep(500);
+        }
+        const tok = `bl${uniqueId()}`;
+        user.send(`PRIVMSG X3 :${tok}`);
+        const stopAt = Math.min(deadline, Date.now() + 3000);
+        while (Date.now() < stopAt) {
+          if (user.allLines.some((l) => / NOTICE /.test(l) && l.includes(tok))) { answered = true; break; }
+          await sleep(100);
+        }
+      } catch {
+        await closeQuietly(user);
+        user = undefined;
+      }
+      if (!answered && Date.now() >= deadline) {
+        throw new Error(`the bed's links are up but ChanServ (X3) did not answer within ${timeoutMs} ms`);
+      }
+      if (!answered) await sleep(300);
+    }
+  } finally {
+    await closeQuietly(oper);
+    await closeQuietly(user);
+  }
+}
+
+/** Poll the hub's LINKS until x3.services is present (`want`) or absent. */
+async function waitX3Listed(want: boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  let oper: RawSocketClient | undefined;
+  try {
+    while (Date.now() < deadline) {
+      try {
+        oper ??= await createIrcOper(PRIMARY_SERVER);
+        const seen = await hubLinks(oper);
+        if (seen && seen.has('x3.services') === want) return true;
+      } catch {
+        await closeQuietly(oper);
+        oper = undefined;
+      }
+      await sleep(2000);
+    }
+    return false;
+  } finally {
+    await closeQuietly(oper);
+  }
+}
+
+/**
+ * Stop X3, run `whileDown`, start X3 again (always), and wait until the bed is
+ * whole.  `flushKey` is a string X3's database holds once written (the channel
+ * the test registered): X3 is made to write first, since `docker stop` gives
+ * it 10 s, it spends them squitting and SIGKILL lands before any write.  Never
+ * `docker restart`.
+ */
+export async function withX3Down(flushKey: string, whileDown: () => Promise<void>): Promise<void> {
+  if (!isRunning('nefarious-upstream')) throw new Error('nefarious-upstream is not running (X3\'s only uplink)');
+  if (!isRunning('x3')) throw new Error('x3 is not running');
+  await assertBedLinks(15_000);
+  await flushX3Saxdb(flushKey);
+  run('docker', ['stop', 'x3']);
+  try {
+    if (!(await waitX3Listed(false, 60_000))) throw new Error('x3.services stayed in LINKS 60 s after docker stop x3');
+    await whileDown();
+  } finally {
+    run('docker', ['start', 'x3']);
+    if (!(await waitX3Listed(true, 180_000))) throw new Error('x3.services did not return to LINKS within 180 s of docker start x3');
+    await assertBedLinks();
+    await sleep(5000);   // X3's own end of burst
+  }
+}
+
+/**
+ * Split the leaf off the hub, run `during`, and link it back (always); then
+ * wait until the bed is whole.
+ */
+export async function withLeafSplit(during: () => Promise<void>): Promise<void> {
+  const oper = await createIrcOper(PRIMARY_SERVER);
+  try {
+    await splitAndHeal(oper, LEAF_NAME, during);
+  } finally {
+    await closeQuietly(oper);
+  }
+  await assertBedLinks();
+}
+
+const X3_DB = '/x3/data/x3.db';
+
+function x3DbStamp(): string {
+  return run('docker', ['exec', 'x3', 'stat', '-c', '%i %y', X3_DB]).trim();
+}
+
+/**
+ * Make X3 write its databases and wait until it has: SIGQUIT is its
+ * write-databases signal (the write comes when its main loop next comes
+ * round, ~23 s on a quiet bed); a write replaces the file, so its inode or
+ * mtime changes.  X3 saves a channel timestamp only in these ordinary writes.
+ */
+export async function writeX3Databases(timeoutMs = 120_000): Promise<void> {
+  const before = x3DbStamp();
+  run('docker', ['kill', '-s', 'QUIT', 'x3']);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(500);
+    if (x3DbStamp() !== before) return;
+  }
+  throw new Error(`X3 did not write ${X3_DB} within ${timeoutMs} ms of SIGQUIT`);
+}
+
+type SaxTok = { k: 'str'; v: string } | { k: '{' | '}' | '(' | ')' | ';' | ',' };
+
+function saxTokens(text: string): SaxTok[] {
+  const out: SaxTok[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      let v = '';
+      for (i++; i < text.length && text[i] !== '"'; i++) {
+        if (text[i] === '\\' && i + 1 < text.length) i++;
+        v += text[i];
+      }
+      out.push({ k: 'str', v });
+    } else if (ch === '{' || ch === '}' || ch === '(' || ch === ')' || ch === ';' || ch === ',') {
+      out.push({ k: ch });
+    }
+  }
+  return out;
+}
+
+type SaxNode = string | SaxNode[] | { [key: string]: SaxNode };
+
+/** One saxdb value starting at `pos`: a string, a ( list ) or a { record }. */
+function saxValue(t: SaxTok[], pos: number): [SaxNode, number] {
+  const tok = t[pos];
+  if (!tok) throw new Error('x3.db: ends inside a record');
+  if (tok.k === 'str') return [tok.v, pos + 1];
+  if (tok.k === '(') {
+    const list: SaxNode[] = [];
+    pos++;
+    while (t[pos] && t[pos].k !== ')') {
+      if (t[pos].k === ',') { pos++; continue; }
+      const [v, next] = saxValue(t, pos);
+      list.push(v);
+      pos = next;
+    }
+    return [list, pos + 1];
+  }
+  if (tok.k === '{') {
+    const rec: { [key: string]: SaxNode } = {};
+    pos++;
+    while (t[pos] && t[pos].k !== '}') {
+      const key = t[pos];
+      if (key.k !== 'str') { pos++; continue; }
+      const [v, next] = saxValue(t, pos + 1);
+      rec[key.v.toLowerCase()] = v;
+      pos = next;
+      if (t[pos]?.k === ';') pos++;
+    }
+    return [rec, pos + 1];
+  }
+  throw new Error(`x3.db: unexpected ${tok.k}`);
+}
+
+/**
+ * The `channel_ts` X3 saved for `channel`'s registration, or null when the
+ * registration or the key is absent.  Makes X3 write its databases, copies
+ * x3.db into a temporary directory (it holds password hashes) that is removed
+ * again, and reads the key inside that channel's own record:
+ * "ChanServ" -> "channels" -> "<name>" -> "channel_ts".
+ */
+export async function x3SavedChannelTs(channel: string): Promise<number | null> {
+  await writeX3Databases();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'x3ts-'));
+  try {
+    const copy = path.join(dir, 'x3.db');
+    run('docker', ['cp', `x3:${X3_DB}`, copy]);
+    const toks = saxTokens(fs.readFileSync(copy, 'utf8'));
+    const [root] = saxValue([{ k: '{' }, ...toks, { k: '}' }], 0);
+    const cs = (root as { [k: string]: SaxNode }).chanserv;
+    if (!cs || typeof cs !== 'object' || Array.isArray(cs)) return null;
+    const chans = (cs as { [k: string]: SaxNode }).channels;
+    if (!chans || typeof chans !== 'object' || Array.isArray(chans)) return null;
+    const rec = (chans as { [k: string]: SaxNode })[channel.toLowerCase()];
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+    const ts = (rec as { [k: string]: SaxNode }).channel_ts;
+    if (typeof ts !== 'string' || !/^\d+$/.test(ts)) return null;
+    return Number(ts);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
