@@ -13,15 +13,18 @@
  * memory first goes to the store under each row's own stamp, then the store
  * comes back into memory -- so the newer interim rows used to overwrite the
  * registration's stored ones.  Now each server that applies such a MODE
- * drops its in-memory metadata first (subscribers told of each key's unset),
- * and the load restores the registration's rows.  A re-date without +R, and
+ * drops its in-memory metadata first, the load restores the registration's
+ * rows, and its subscribers are told what each key is now (the restored
+ * value, or the unset of a key the registration does not have; a key only
+ * the registration has, with its value).  A re-date without +R, and
  * a +R at the channel's own timestamp, keep the keys as before.
  *
  * The server MODEs come from the fake leaf (`fuzz.fractalrealities.net`,
  * numeric Fz), not from X3: no ChanServ command is used.  A is a hub client
- * (the channel's creator and chanop), B a client of the leaf.  Each +R set
- * here is removed again with a -R from the fake leaf, which wipes the
- * channel's stored rows on every fork server.  No KILL.
+ * (the channel's creator and chanop), B a client of the leaf.  Each channel
+ * marked +R here is wiped again by the fake leaf's +R then -R (the -R wipes
+ * its stored rows on every fork server), re-created first if it is gone.
+ * No KILL.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
@@ -116,15 +119,66 @@ async function serverMode(chan: string, modes: string, ts: number,
   })()));
 }
 
-/** -R from the fake leaf at the channel's current timestamp (the fork
- * servers then wipe its stored rows), if the channel still exists. */
-async function unmark(w: { c: RawSocketClient }, chan: string): Promise<void> {
-  const ts = await channelTs(w.c, chan);
-  if (ts === null || !fake?.alive) return;
+/** Wipe @a chan's stored rows on every fork server, whatever the channel's
+ * state: the fake leaf's +R then -R at the channel's current timestamp (a
+ * -R flip wipes the store; the +R makes sure there is one to flip).  A
+ * channel that no longer exists is first re-created by @a w's JOIN.
+ * Nothing can be done once the fake leaf's link is gone. */
+async function wipeStored(w: { c: RawSocketClient; nick: string }, chan: string): Promise<void> {
+  if (!fake?.alive) return;
+  let ts = await channelTs(w.c, chan);
+  if (ts === null) {
+    await join(w, chan);
+    ts = await channelTs(w.c, chan);
+    if (ts === null) return;
+  }
+  fake.send(`${fake.numeric} M ${chan} +R ${ts}`);
+  await fake.roundTrip();
   fake.send(`${fake.numeric} M ${chan} -R ${ts}`);
   await fake.roundTrip();
   await sleep(500);
 }
+
+/** A registration taken back after users re-created its channel: A
+ * creates @a chan (T1), the fake leaf marks it +R at T1, A sets each of
+ * @a stored; everybody leaves (403: destroyed, its stored rows stay);
+ * 2 s; A re-creates it (T2 > T1, not +R) and B, subscribed to @a subs,
+ * joins it from the leaf.  The store is wiped again by the case's cleanup,
+ * pushed right after the first +R. */
+async function recreated(chan: string, stored: Array<[string, string]>, subs: string[]): Promise<{
+  A: { c: RawSocketClient; nick: string }; B: { c: RawSocketClient; nick: string }; t1: number;
+}> {
+  const A = await hubClient(cleanup, 'ria', CAPS);
+  await join(A, chan);
+  const t1 = await channelTs(A.c, chan);
+  expect(t1, `precondition: ${chan} exists (329)`).not.toBeNull();
+  await serverMode(chan, '+R', t1!, [A]);
+  cleanup.push(() => wipeStored(A, chan));
+  for (const [k, v] of stored) {
+    await setOk(A.c, chan, `${k} :${v}`);
+    expect(await get(A.c, chan, k), `precondition: ${k} is set`).toBe(`* :${v}`);
+  }
+
+  // Everybody leaves: the channel is destroyed, its stored rows stay.
+  await ex(A.c, `PART ${chan}`);
+  await sleep(1000);
+  expect(await channelTs(A.c, chan), `precondition: ${chan} is gone (403)`).toBeNull();
+  await sleep(2000);
+
+  // Re-created at T2, not +R.
+  const B = await leafClient();
+  await join(A, chan);
+  for (const k of subs) await ex(B.c, `METADATA * SUB ${k}`);
+  await join(B, chan);
+  const t2 = await channelTs(A.c, chan);
+  expect(t2, `precondition: ${chan} re-created later than ${t1}`).toBeGreaterThan(t1!);
+  return { A, B, t1: t1! };
+}
+
+/** Whether @a lines hold the METADATA line telling of @a key of @a chan:
+ * `rest` is ` * :<value>` for a value, ` *` for an unset. */
+const told = (lines: string[], chan: string, key: string, rest: string): boolean =>
+  lines.some(l => new RegExp(` METADATA ${escRe(chan)} ${escRe(key)}${escRe(rest)}$`, 'i').test(l));
 
 describe('a server MODE that re-dates a channel and sets +R', () => {
   it("a key set in the re-created channel is gone and the registration's stored key is back", async (ctx) => {
@@ -134,32 +188,9 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
       return;
     }
     const chan = `#rdmd-${uniqueId()}`;
-    const A = await hubClient(cleanup, 'ria', CAPS);
+    const { A, B, t1 } = await recreated(chan, [['k1', 'reg']], ['k1', 'k2']);
 
-    // The registration: #c created at T1, marked +R at its own timestamp,
-    // k1 stored.
-    await join(A, chan);
-    const t1 = await channelTs(A.c, chan);
-    expect(t1, `precondition: ${chan} exists (329)`).not.toBeNull();
-    await serverMode(chan, '+R', t1!, [A]);
-    await setOk(A.c, chan, 'k1 :reg');
-    expect(await get(A.c, chan, 'k1'), 'precondition: k1 is set').toBe('* :reg');
-
-    // Everybody leaves: the channel is destroyed, its stored rows stay.
-    await ex(A.c, `PART ${chan}`);
-    await sleep(1000);
-    expect(await channelTs(A.c, chan), `precondition: ${chan} is gone (403)`).toBeNull();
-    await sleep(2000);
-
-    // Re-created at T2, not +R; the chanop sets interim keys.
-    const B = await leafClient();
-    await join(A, chan);
-    cleanup.push(() => unmark(A, chan));
-    await ex(B.c, 'METADATA * SUB k1');
-    await ex(B.c, 'METADATA * SUB k2');
-    await join(B, chan);
-    const t2 = await channelTs(A.c, chan);
-    expect(t2, `precondition: ${chan} re-created later than ${t1}`).toBeGreaterThan(t1!);
+    // The chanop of the re-created channel sets interim keys.
     await setOk(A.c, chan, 'k1 :interim');
     await setOk(A.c, chan, 'k2 :interim2');
     await sleep(1000);
@@ -167,7 +198,7 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
 
     // Taken back: the registration's timestamp and +R.
     const bMark = B.c.allLines.length;
-    await serverMode(chan, '+R', t1!, [A, B]);
+    await serverMode(chan, '+R', t1, [A, B]);
     await sleep(1000);
 
     const bSince = B.c.allLines.slice(bMark);
@@ -176,7 +207,9 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
       k1Leaf: await get(B.c, chan, 'k1'),
       k2Hub: await get(A.c, chan, 'k2'),
       k2Leaf: await get(B.c, chan, 'k2'),
-      bToldK2Unset: bSince.some(l => new RegExp(` METADATA ${escRe(chan)} k2 \\*$`, 'i').test(l)),
+      bToldK1Reg: told(bSince, chan, 'k1', ' * :reg'),
+      bToldK1Unset: told(bSince, chan, 'k1', ' *'),
+      bToldK2Unset: told(bSince, chan, 'k2', ' *'),
       ts: await channelTs(A.c, chan),
     };
     expect(seen, JSON.stringify(seen)).toEqual({
@@ -184,8 +217,41 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
       k1Leaf: '* :reg',
       k2Hub: '766',
       k2Leaf: '766',
+      bToldK1Reg: true,
+      bToldK1Unset: false,
       bToldK2Unset: true,
       ts: t1,
+    });
+  }, 120_000);
+
+  it('a key only the registration has is announced with its value when the channel is taken back', async (ctx) => {
+    if (!leafUp) {
+      console.log('[skip] the leaf is not reachable; this case checks the leaf too');
+      ctx.skip();
+      return;
+    }
+    const chan = `#rdmd-${uniqueId()}`;
+    const { A, B, t1 } = await recreated(chan, [['k3', 'regonly']], ['k3']);
+    // A GET would answer from the store (a channel's GET falls back to the
+    // stored rows of its name, +R or not); LIST shows what the channel holds.
+    const listed = (await ex(B.c, `METADATA ${chan} LIST`))
+      .map(x => x.match(/ 761 \S+ \S+ (\S+) /)?.[1]).filter((k): k is string => !!k);
+    expect(listed, 'precondition: the re-created channel holds no k3').not.toContain('k3');
+
+    const bMark = B.c.allLines.length;
+    await serverMode(chan, '+R', t1, [A, B]);
+    await sleep(1000);
+
+    const bSince = B.c.allLines.slice(bMark);
+    const seen = {
+      bToldK3: told(bSince, chan, 'k3', ' * :regonly'),
+      k3Leaf: await get(B.c, chan, 'k3'),
+      k3Hub: await get(A.c, chan, 'k3'),
+    };
+    expect(seen, JSON.stringify(seen)).toEqual({
+      bToldK3: true,
+      k3Leaf: '* :regonly',
+      k3Hub: '* :regonly',
     });
   }, 120_000);
 
@@ -205,7 +271,7 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
     const chan = `#rdmd-${uniqueId()}`;
     const A = await hubClient(cleanup, 'ria', CAPS);
     await join(A, chan);
-    cleanup.push(() => unmark(A, chan));
+    cleanup.push(() => wipeStored(A, chan));
     const t = await channelTs(A.c, chan);
     expect(t, `precondition: ${chan} exists (329)`).not.toBeNull();
     await setOk(A.c, chan, 'k :v');
