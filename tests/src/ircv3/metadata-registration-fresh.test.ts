@@ -425,11 +425,13 @@ describe('A new channel registration starts without metadata stored under an ear
     const uPub = await get(U.c, dst, pub);
     const uPriv = await get(U.c, dst, priv);   // U created it: a chanop
     const uList = await list(U.c, dst);
-    const aPriv = await get(A.c, dst, priv);   // an oper
-    const got = { flips, uPub, uPriv, uList, aPriv };
-    expect(got, `the first member's R lines, GETs and LIST; an oper's GET: ${JSON.stringify(got)} `
+    const aPub = await get(A.c, dst, pub);     // an oper
+    const aPriv = await get(A.c, dst, priv);
+    const aList = await list(A.c, dst);
+    const got = { flips, uPub, uPriv, uList, aPub, aPriv, aList };
+    expect(got, `the first member's R lines, GETs and LIST; an oper's GETs and LIST: ${JSON.stringify(got)} `
       + `(R lines: ${lines.filter(l => rFlips([l], dst).length).join(' | ')})`)
-      .toEqual({ flips: ['+R', '-R', '+R'], uPub: '766', uPriv: '766', uList: [], aPriv: '766' });
+      .toEqual({ flips: ['+R', '-R', '+R'], uPub: '766', uPriv: '766', uList: [], aPub: '766', aPriv: '766', aList: [] });
   }, 180000);
 
   it('control: a suspended registration MOVEd onto a fresh name nobody is in is marked registered at the first join', async () => {
