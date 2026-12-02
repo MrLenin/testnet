@@ -680,6 +680,16 @@ function toldSince(w: Who, from: number, target: string, key: string): string[] 
   return notes(w.c.allLines.slice(from), target, key);
 }
 
+/** Every METADATA line for @a key that @a w was sent since @a from, whatever
+ * its target, as "<target> <vis> :<value>". */
+function keyNotes(w: Who, from: number, key: string): string[] {
+  const re = new RegExp(` METADATA (\\S+) ${reKey(key)} (\\S+)(?: :(.*))?$`, 'i');
+  return w.c.allLines.slice(from)
+    .map(l => l.match(re))
+    .filter((m): m is RegExpMatchArray => m !== null)
+    .map(m => `${m[1]} ${m[2]} :${m[3] ?? ''}`);
+}
+
 /** Op (+o) or halfop (+h) @a who in @a chan by @a by, seen by @a who. */
 async function give(by: Who, chan: string, mode: string, who: Who): Promise<void> {
   by.c.send(`MODE ${chan} ${mode} ${who.nick}`);
@@ -753,6 +763,9 @@ describe('a channel\'s private key changes are notified to the members who may v
     const setter = await md('mvx', PRIMARY_SERVER);
     const leafOp = await md('mvlo', SECONDARY_SERVER), leafMem = await md('mvlm', SECONDARY_SERVER);
     const chan = await channel(setter, null, [leafOp, leafMem]);
+    // The hub must have the leaf members' JOINs before it can op one.
+    for (const w of [leafOp, leafMem])
+      await setter.c.waitForLine(new RegExp(`:${reKey(w.nick)}!\\S+ JOIN :?${reKey(chan)}`, 'i'), 15000);
     await give(setter, chan, '+o', leafOp);
     for (const w of [leafOp, leafMem]) await ex(w.c, `METADATA * SUB ${prv}`);
     await sleep(1500);
@@ -1041,6 +1054,9 @@ describe('a public key made private is unset for those who may no longer view it
     const setter = await md('mvx', PRIMARY_SERVER);
     const leafOp = await md('mvlo', SECONDARY_SERVER), leafMem = await md('mvlm', SECONDARY_SERVER);
     const chan = await channel(setter, null, [leafOp, leafMem]);
+    // The hub must have the leaf members' JOINs before it can op one.
+    for (const w of [leafOp, leafMem])
+      await setter.c.waitForLine(new RegExp(`:${reKey(w.nick)}!\\S+ JOIN :?${reKey(chan)}`, 'i'), 15000);
     await give(setter, chan, '+o', leafOp);
     for (const w of [leafOp, leafMem]) await ex(w.c, `METADATA * SUB ${k}`);
     await sleep(1500);
@@ -1082,12 +1098,43 @@ describe('a public key made private is unset for those who may no longer view it
     await sleep(2000);
 
     const got = sh.c.allLines.slice(fromSh);
-    expect(toldSince(sh, fromSh, u.nick, k), `the sharer: the value, one unset, nothing at the delete: ${got.join(' | ')}`)
-      .toEqual([`* :v1-${tag}`, '* :']);
+    expect(keyNotes(sh, fromSh, k), `the sharer, every target: the value, one unset, nothing at the delete: ${got.join(' | ')}`)
+      .toEqual([`${u.nick} * :v1-${tag}`, `${u.nick} * :`]);
     expect(has(got, `v2-${tag}`)).toBe(false);
     const u2lines = u2.c.allLines.slice(fromU2).filter(l => new RegExp(` METADATA \\S+ ${reKey(k)} `, 'i').test(l) || new RegExp(` METADATA \\S+ ${reKey(k)}$`, 'i').test(l));
     expect(u2lines.some(l => new RegExp(` METADATA \\S+ ${reKey(k)} \\*$`, 'i').test(l)), `the other session: no unset at the change: ${u2lines.join(' | ')}`).toBe(false);
   }, 120000);
+
+  for (const writer of ['the user', 'the oper'] as const) {
+    it(`a user's key made private by ${writer}: an oper sharing a channel is sent nothing (no unset, no value) and GET reads the private value`, async () => {
+      const acct = await getTestAccount();
+      const tag = uniqueId().slice(0, 6);
+      const k = `mv.tokey${tag}`;
+      const u = await saslMd(acct, 'mvu1');
+      cleanup.push(async () => {
+        await ex(u.c, `METADATA * SET ${k}`).catch(() => undefined);
+        releaseTestAccount(acct.account);
+      });
+      const o = await oper();
+      const sh = await md('mvsh');
+      await channel(u, null, [o, sh]);
+      for (const w of [o, sh]) await ex(w.c, `METADATA * SUB ${k}`);
+      const fromO = o.c.allLines.length;
+
+      await setOk(u.c, '*', `${k} :v1-${tag}`);
+      expect(await told(o, u.nick, k, '*', `v1-${tag}`), 'control: the oper told the public value').toBe(true);
+      expect(await told(sh, u.nick, k, '*', `v1-${tag}`), 'control: the plain sharer told the public value').toBe(true);
+      if (writer === 'the user') await setOk(u.c, '*', `${k} private :v2-${tag}`);
+      else await setOk(o.c, u.nick, `${k} private :v2-${tag}`);
+      expect(await told(sh, u.nick, k, '*', null), 'control: the plain sharer is sent the unset').toBe(true);
+      await sleep(1500);
+      const got = o.c.allLines.slice(fromO);
+      expect(keyNotes(o, fromO, k), `the oper, every target: the public value only: ${got.join(' | ')}`)
+        .toEqual([`${u.nick} * :v1-${tag}`]);
+      expect(kv(await ex(o.c, `METADATA ${u.nick} GET ${k}`), u.nick, k), 'the oper reads the private value')
+        .toBe(`private :v2-${tag}`);
+    }, 120000);
+  }
 
   it('pin: private made public tells everyone the public value once', async () => {
     const tag = uniqueId().slice(0, 6);
