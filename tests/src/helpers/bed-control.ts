@@ -189,7 +189,7 @@ export async function assertBedLinks(timeoutMs = 120_000): Promise<void> {
         user.send(`PRIVMSG X3 :${tok}`);
         const stopAt = Math.min(deadline, Date.now() + 3000);
         while (Date.now() < stopAt) {
-          if (user.allLines.some((l) => / NOTICE /.test(l) && l.includes(tok))) { answered = true; break; }
+          if (user.allLines.some((l) => /^:X3!\S* NOTICE /.test(l) && l.includes(tok))) { answered = true; break; }
           await sleep(100);
         }
       } catch {
@@ -241,15 +241,33 @@ export async function withX3Down(flushKey: string, whileDown: () => Promise<void
   if (!isRunning('x3')) throw new Error('x3 is not running');
   await assertBedLinks(15_000);
   await flushX3Saxdb(flushKey);
-  run('docker', ['stop', 'x3']);
+  let bodyError: unknown;
+  let failed = false;
   try {
+    run('docker', ['stop', 'x3']);
     if (!(await waitX3Listed(false, 60_000))) throw new Error('x3.services stayed in LINKS 60 s after docker stop x3');
     await whileDown();
-  } finally {
-    run('docker', ['start', 'x3']);
+  } catch (e) {
+    failed = true;
+    bodyError = e;
+  }
+  // restore: every step is attempted, in order, whatever the body did
+  const restoreErrors: unknown[] = [];
+  const step = async (f: () => Promise<void> | void): Promise<void> => {
+    try { await f(); } catch (e) { restoreErrors.push(e); }
+  };
+  await step(() => { run('docker', ['start', 'x3']); });
+  await step(async () => {
     if (!(await waitX3Listed(true, 180_000))) throw new Error('x3.services did not return to LINKS within 180 s of docker start x3');
-    await assertBedLinks();
-    await sleep(5000);   // X3's own end of burst
+  });
+  await step(() => assertBedLinks());
+  await step(() => sleep(5000));   // X3's own end of burst
+  if (failed || restoreErrors.length > 0) {
+    const all = failed ? [bodyError, ...restoreErrors] : restoreErrors;
+    if (all.length === 1) throw all[0];
+    const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+    throw new AggregateError(all, `withX3Down: ${failed ? `the body failed (${msg(bodyError)}); ` : ''}`
+      + `${restoreErrors.length ? `restoring the bed failed (${restoreErrors.map(msg).join('; ')})` : 'the bed was restored'}`);
   }
 }
 
@@ -345,13 +363,15 @@ function saxValue(t: SaxTok[], pos: number): [SaxNode, number] {
 }
 
 /**
- * The `channel_ts` X3 saved for `channel`'s registration, or null when the
- * registration or the key is absent.  Makes X3 write its databases, copies
- * x3.db into a temporary directory (it holds password hashes) that is removed
- * again, and reads the key inside that channel's own record:
- * "ChanServ" -> "channels" -> "<name>" -> "channel_ts".
+ * What X3's saved database says about `channel`'s registration: whether its
+ * record is there, and the `channel_ts` inside it (null when the key is
+ * absent).  Makes X3 write its databases, copies x3.db into a temporary
+ * directory (it holds password hashes) that is removed again, and reads the
+ * key inside that channel's own record:
+ * "ChanServ" -> "channels" -> "<name>" -> "channel_ts".  Errors name the
+ * structure only, never content.
  */
-export async function x3SavedChannelTs(channel: string): Promise<number | null> {
+export async function x3SavedChannel(channel: string): Promise<{ recordFound: boolean; ts: number | null }> {
   await writeX3Databases();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'x3ts-'));
   try {
@@ -359,16 +379,23 @@ export async function x3SavedChannelTs(channel: string): Promise<number | null> 
     run('docker', ['cp', `x3:${X3_DB}`, copy]);
     const toks = saxTokens(fs.readFileSync(copy, 'utf8'));
     const [root] = saxValue([{ k: '{' }, ...toks, { k: '}' }], 0);
-    const cs = (root as { [k: string]: SaxNode }).chanserv;
-    if (!cs || typeof cs !== 'object' || Array.isArray(cs)) return null;
-    const chans = (cs as { [k: string]: SaxNode }).channels;
-    if (!chans || typeof chans !== 'object' || Array.isArray(chans)) return null;
-    const rec = (chans as { [k: string]: SaxNode })[channel.toLowerCase()];
-    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+    const section = (n: SaxNode | undefined, what: string): { [k: string]: SaxNode } => {
+      if (!n || typeof n !== 'object' || Array.isArray(n)) throw new Error(`x3.db: section "${what}" not found`);
+      return n as { [k: string]: SaxNode };
+    };
+    const cs = section((root as { [k: string]: SaxNode }).chanserv, 'ChanServ');
+    const chans = section(cs.channels, 'ChanServ/channels');
+    const rec = chans[channel.toLowerCase()];
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return { recordFound: false, ts: null };
     const ts = (rec as { [k: string]: SaxNode }).channel_ts;
-    if (typeof ts !== 'string' || !/^\d+$/.test(ts)) return null;
-    return Number(ts);
+    return { recordFound: true, ts: typeof ts === 'string' && /^\d+$/.test(ts) ? Number(ts) : null };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** The `channel_ts` X3 saved for `channel`'s registration, or null when the
+ * registration or the key is absent. */
+export async function x3SavedChannelTs(channel: string): Promise<number | null> {
+  return (await x3SavedChannel(channel)).ts;
 }

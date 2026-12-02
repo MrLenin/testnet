@@ -11,7 +11,7 @@ import { describe, it, expect, afterAll, afterEach } from 'vitest';
 import { PRIMARY_SERVER, uniqueId, type RawSocketClient } from '../helpers/index.js';
 import { createIrcOper, linkedServers, LEAF_NAME } from '../helpers/s2s-wire.js';
 import {
-  BED_LINKS, assertBedLinks, withX3Down, withLeafSplit, x3SavedChannelTs,
+  BED_LINKS, assertBedLinks, withX3Down, withLeafSplit, x3SavedChannel,
 } from '../helpers/bed-control.js';
 import {
   adminClient, registerChannel, unregisterChannel, x3Cmd, channelTs,
@@ -55,18 +55,15 @@ describe('the bed staging helpers', () => {
   it.runIf(RESTART)('withX3Down brings X3 back', async () => {
     const chan = `#bst-${uniqueId()}`;
     const w = await adminClient(cleanup, CAPS);
-    let registered = false;
-    cleanup.push(async () => { if (registered) await unregisterChannel(w.c, chan); });
+    cleanup.push(() => unregisterChannel(w.c, chan));   // tolerates "not registered"
     await joinChannel(w, chan);
     await registerChannel(w, chan);
-    registered = true;
     let listedInside = true;
     await withX3Down(chan, async () => { listedInside = await x3Listed(); });
     expect(listedInside, 'x3.services in LINKS while X3 was down').toBe(false);
     const info = (await x3Cmd(w.c, `INFO ${chan}`)).join('\n');
     expect(info, 'ChanServ answers INFO').toContain(chan);
     await unregisterChannel(w.c, chan);
-    registered = false;
     w.c.send(`PART ${chan}`);
     let ts: number | null = 0;
     for (let i = 0; i < 20 && ts !== null; i++) {
@@ -97,15 +94,14 @@ describe('the bed staging helpers', () => {
   it.runIf(RESTART)('x3SavedChannelTs is null for a registration without the key', async () => {
     const chan = `#bst-${uniqueId()}`;
     const w = await adminClient(cleanup, CAPS);
-    let registered = false;
-    cleanup.push(async () => { if (registered) await unregisterChannel(w.c, chan); });
+    cleanup.push(() => unregisterChannel(w.c, chan));   // tolerates "not registered"
     await joinChannel(w, chan);
     await registerChannel(w, chan);
-    registered = true;
     // today's X3 saves no channel_ts: the record is there, the key is not
-    expect(await x3SavedChannelTs(chan.toUpperCase())).toBeNull();
-    expect(await x3SavedChannelTs(`#nobody-${uniqueId()}`)).toBeNull();
+    const saved = await x3SavedChannel(chan.toUpperCase());
+    expect(saved.recordFound, 'the registration is in the saved database').toBe(true);
+    expect(saved.ts, 'no channel_ts key').toBeNull();
+    expect((await x3SavedChannel(`#nobody-${uniqueId()}`)).recordFound, 'a never-registered name').toBe(false);
     await unregisterChannel(w.c, chan);
-    registered = false;
   }, 300_000);
 });
