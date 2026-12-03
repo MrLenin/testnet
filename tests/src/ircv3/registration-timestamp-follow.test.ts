@@ -29,7 +29,7 @@
  */
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import {
-  RawSocketClient, X3Client, SECONDARY_SERVER, uniqueId, uniqueNick,
+  RawSocketClient, X3Client, SECONDARY_SERVER, OPSERV_NICK, uniqueId, uniqueNick,
 } from '../helpers/index.js';
 import { FakeServer, linkFakeServer } from '../helpers/fake-server.js';
 import { SLOT, connectClient, ownNick, parsedServerLines } from '../helpers/s2s-wire.js';
@@ -283,11 +283,12 @@ describe('a registered channel never takes a newer timestamp, and follows an old
       prefix: await nickPrefix(A.c, chan, M.nick),
       stamps: distinct(x3.stamps),
       x3SentV: hasModeChar(x3.lines, chan, '+v'),
+      saved: await x3SavedChannelTs(chan),
     };
     expect(got, `got=${JSON.stringify(got)}; T=${t}; X3: ${x3.lines.join(' | ')}`).toEqual({
-      voiced: true, prefix: '+', stamps: [t - 50], x3SentV: true,
+      voiced: true, prefix: '+', stamps: [t - 50], x3SentV: true, saved: t - 50,
     });
-  }, 120_000);
+  }, 300_000);
 
   it('a JOIN with an older timestamp wipes a registered channel: X3 follows and puts +R and its op back', async () => {
     const { A, chan, t } = await registered('rtf');
@@ -305,9 +306,40 @@ describe('a registered channel never takes a newer timestamp, and follows an old
       tsHub: await channelTs(A.c, chan),
       tsStock: await channelTs(S.c, chan),
       stamps: distinct(x3.stamps),
+      saved: await x3SavedChannelTs(chan),
     };
     expect(got, `got=${JSON.stringify(got)}; T=${t}; modes ${modes}; X3: ${x3.lines.join(' | ')}`).toEqual({
-      r: true, x3Hub: '@', tsHub: t - 50, tsStock: t - 50, stamps: [t - 50],
+      r: true, x3Hub: '@', tsHub: t - 50, tsStock: t - 50, stamps: [t - 50], saved: t - 50,
+    });
+  }, 300_000);
+
+  it('after a JOIN with an older timestamp wiped a registered channel, UP gives a user with access their op back', async () => {
+    const { A, chan, t } = await registered('rtf');
+    const tag = uniqueId();
+    const ban = `*!*@rtf-${tag}.example`;
+    const topic = `rtf topic ${tag}`;
+    // A (the owner, opped) sets a topic and a ban: the ircd's JOIN wipe keeps both.
+    A.c.send(`TOPIC ${chan} :${topic}`);
+    A.c.send(`MODE ${chan} +b ${ban}`);
+    expect(await seesMode(A.c, 0, chan, new RegExp(escRe(`+b ${ban}`)), 5000), 'precondition: the ban is set').toBe(true);
+    await sleep(1000);
+    const { fake, num } = await fakeWithUser();
+    fake.send(`${num} J ${chan} ${t - 50}`);
+    await fake.roundTrip();
+    await sleep(3000);
+    const aWiped = await nickPrefix(A.c, chan, A.nick);
+    const info = (await x3Cmd(A.c, `CHANINFO ${chan}`, OPSERV_NICK)).join('\n');
+    const up = (await x3Cmd(A.c, `UP ${chan}`)).join(' | ');
+    await sleep(1500);
+    const got = {
+      aWiped,
+      x3KeepsBan: info.includes(ban),
+      x3KeepsTopic: info.includes(topic),
+      up: /already opped/i.test(up) ? up : 'not refused',
+      aAfterUp: await nickPrefix(A.c, chan, A.nick),
+    };
+    expect(got, `got=${JSON.stringify(got)}; T=${t}; X3's CHANINFO: ${info}`).toEqual({
+      aWiped: '', x3KeepsBan: true, x3KeepsTopic: true, up: 'not refused', aAfterUp: '@',
     });
   }, 120_000);
 
@@ -332,11 +364,12 @@ describe('a registered channel never takes a newer timestamp, and follows an old
       prefix: await nickPrefix(A.c, chan, M.nick),
       stamps: distinct(x3.stamps),
       x3SentV: hasModeChar(x3.lines, chan, '+v'),
+      saved: await x3SavedChannelTs(chan),
     };
     expect(got, `got=${JSON.stringify(got)}; T=${t}; X3: ${x3.lines.join(' | ')}`).toEqual({
-      voiced: true, prefix: '+', stamps: [t - 50], x3SentV: true,
+      voiced: true, prefix: '+', stamps: [t - 50], x3SentV: true, saved: t - 50,
     });
-  }, 120_000);
+  }, 300_000);
 
   it('a channel registered under a timestamp X3 held too new ends marked, with ChanServ opped', async () => {
     const chan = `#rtf-${uniqueId()}`;
@@ -350,9 +383,14 @@ describe('a registered channel never takes a newer timestamp, and follows an old
     await fake.roundTrip();
     await sleep(1500);
     expect(await channelTs(A.c, chan), 'precondition: the network took the older timestamp').toBe(t! - 50);
+    // The channel lacks +n, which the registration's mode lock (+nt) holds.
+    const mFrom = A.c.allLines.length;
+    A.c.send(`MODE ${chan} -n`);
+    expect(await seesMode(A.c, mFrom, chan, /^-n/, 5000), 'precondition: -n').toBe(true);
 
     // X3's copy of the unregistered channel still holds T: its REGISTER
-    // lines are stamped T, and the stock server bounces them.
+    // lines (the lock, ChanServ's op, the marker) are stamped T, and the
+    // stock server bounces them.
     const at = since();
     const from = A.c.allLines.length;
     const ans = await x3Cmd(A.c, `REGISTER ${chan}`);
@@ -363,12 +401,13 @@ describe('a registered channel never takes a newer timestamp, and follows an old
     const modes = await modesOf(A.c, chan);
     const got = {
       r: (modes ?? '').includes('R'),
+      lockN: (modes ?? '').includes('n'),
       x3Hub: await nickPrefix(A.c, chan, X3),
       lastStamp: x3.stamps[x3.stamps.length - 1] ?? null,
       saved: await x3SavedChannelTs(chan),
     };
     expect(got, `got=${JSON.stringify(got)}; T=${t}; modes ${modes}; X3: ${x3.lines.join(' | ')}`).toEqual({
-      r: true, x3Hub: '@', lastStamp: t! - 50, saved: t! - 50,
+      r: true, lockN: true, x3Hub: '@', lastStamp: t! - 50, saved: t! - 50,
     });
   }, 300_000);
 
@@ -390,11 +429,12 @@ describe('a registered channel never takes a newer timestamp, and follows an old
       tsStock: await channelTs(S.c, chan),
       stamps: distinct(x3.stamps),
       minusR: hasModeChar(x3.lines, chan, '-R'),
+      saved: await x3SavedChannelTs(chan),
     };
     expect(got, `got=${JSON.stringify(got)}; T=${t}; modes ${modes}; X3: ${x3.lines.join(' | ')}`).toEqual({
-      r: true, x3Hub: '@', tsHub: t - 100, tsStock: t - 100, stamps: [t - 100], minusR: false,
+      r: true, x3Hub: '@', tsHub: t - 100, tsStock: t - 100, stamps: [t - 100], minusR: false, saved: t - 100,
     });
-  }, 120_000);
+  }, 300_000);
 
   it('a JOIN with a newer timestamp is the first member of a registered channel X3 holds empty: no re-date, X3 takes that timestamp', async () => {
     const { A, chan, t: s, state } = await registered('rtf');
