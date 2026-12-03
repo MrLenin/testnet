@@ -13,22 +13,28 @@ import { setFeature } from '../helpers/trim-stats.js';
  * A client is dropped with "Excess Flood" when its unparsed input passes
  * its class's receive queue plus one full message (9,727 bytes on the
  * bed), decided on every read BEFORE the lines are parsed.  A legal
- * draft/multiline batch can be about 47 KB as sent.  A connection using
+ * draft/multiline batch can be about 61 KB as sent.  A connection using
  * draft/multiline gets room for ONE batch (batch_meter_room_multiline():
- * 100 x 307 + 16,384 + 362 = 47,446 bytes) on top of that, only while a
- * batch is in flight: one is open, or its opening line waits in the
+ * max-lines members at their largest, 609 bytes -- a 512-byte body with
+ * "@batch=<64-byte reference>;draft/multiline-concat " in front and CR LF
+ * -- plus 363 for an untagged opening and closing line: 100 x 609 + 363 =
+ * 61,263 bytes; with the normal size, 70,990) on top of that, only while
+ * a batch is in flight: one is open, or its opening line waits in the
  * unparsed queue (found by one scan of the queue; input queued ahead of it
  * is held to the normal size), or a batch just stopped and its lines are
  * still arriving (its tail).  With no batch in flight the normal size
- * applies, capability or not.  The same figure bounds a batch: members
- * whose size as sent passes it fail it, FAIL BATCH MULTILINE_MAX_BYTES.
+ * applies, capability or not.  There is no limit on a batch's total size
+ * as sent beyond max-lines and the draft's max-bytes (text only); a
+ * single member longer than a member can be (607 bytes without its line
+ * ending) fails the batch, FAIL BATCH MULTILINE_INVALID.
  *
  * Every batch here is written with ONE socket write (oneWrite()), so the
- * server may read it in one go, as TLS hands it over.  Cases 2, 3 and 4
- * need fake lag (port 6675, class RequireSASL, 2 and 120, logged in by
- * SASL): the lines wait unparsed behind the 10-second gate there.  The
- * others send from 6667 (no fake lag, not logged in): the account pool
- * holds ten accounts and a lagged sender keeps its own until afterAll.
+ * server may read it in one go, as TLS hands it over.  Cases 2-6 need
+ * fake lag (port 6675, class RequireSASL, 2 and 120, logged in by SASL):
+ * the lines wait unparsed behind the 10-second gate there, five pool
+ * accounts in all.  The others send from 6667 (no fake lag, not logged
+ * in): the account pool holds ten accounts and a lagged sender keeps its
+ * own until afterAll.
  */
 
 const LAG_PORT = 6675;
@@ -320,94 +326,95 @@ describe('Excess Flood: room for one batch in flight', () => {
     expect(err).toMatch(/Excess Flood/);
   }, 60000);
 
-  it('5 members padded past the batch\'s wire size fail it', async () => {
-    // A tag other than batch and draft/multiline-concat fails a batch by
-    // itself, so the padding is a long source prefix (a client's is
-    // ignored): 100 members of 516 bytes as sent (518 with the line ending,
-    // which the limit counts, as it counts the opening line), 20 bytes of
-    // text each (2,099 of max-bytes), 51.8 KB in all against a room of
-    // 47,446: the 92nd crosses it.  Written in pieces under the normal size, a short
-    // pause between them (no fake lag here: each is parsed as it comes):
-    // the limit is the batch's own, not the receive queue's.
-    const chan = uniqueChannel('bf5');
-    const w = await plain('bf5w', chan);
-    const s = await plain('bf5s', chan);
-    const ref = newRef();
-    const mem: string[] = [];
-    for (let i = 0; i < 100; i++) {
-      const text = `f5-${String(i).padStart(2, '0')} ${'z'.repeat(14)}`;   // 20 bytes
-      const tail = ` PRIVMSG ${chan} :${text}`;
-      const body = `:${'p'.repeat(500 - 1 - tail.length)}${tail}`;          // 500 bytes
-      mem.push(`@batch=${ref} ${body}`);
-    }
-    expect(mem.every(l => Buffer.byteLength(l) === 516), 'each member 516 bytes').toBe(true);
-    const lines = batch(ref, chan, mem);
+  it('5 a batch of members at their largest, queued whole, fits the room and is delivered', async () => {
+    // The room holds max-lines members at their largest by construction.
+    // Every member here is 607 bytes as sent (609 with CR LF): a 64-byte
+    // reference, draft/multiline-concat, and a 512-byte body padded with an
+    // (ignored) source prefix, 20 bytes of text.  100 of them with the
+    // opening and the end: about 61.1 KB, written at once behind a closed
+    // gate, so the whole batch waits unparsed together (deterministic,
+    // whatever the reads).  The meter is off for the case (its price,
+    // about 12 min, would stay on the pool account).
+    await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
+      const chan = uniqueChannel('bf5');
+      const w = await plain('bf5w', chan);
+      const s = await lagged('bf5s', chan);
+      const ref = `bf5${uniqueId()}`.padEnd(64, 'r');
+      const mem: string[] = [];
+      for (let i = 0; i < 100; i++) {
+        const text = `f5-${String(i).padStart(2, '0')} ${'z'.repeat(14)}`;   // 20 bytes
+        const tail = ` PRIVMSG ${chan} :${text}`;
+        const body = `:${'p'.repeat(512 - 1 - tail.length)}${tail}`;          // 512 bytes
+        mem.push(`@batch=${ref};draft/multiline-concat ${body}`);
+      }
+      expect(mem.every(l => Buffer.byteLength(l) === 607), 'each member 607 bytes').toBe(true);
+      const lines = batch(ref, chan, mem);
+      expect(bytes(lines), 'over the normal size, within the room').toBeGreaterThan(61000);
+      await closeGate(s);
+      const mark = s.allParsedLines.length;
+      oneWrite(s, lines);
+      const outcome = await killedOr(s, receivedLine(w, chan, 'f5', 99, 30000), 30000);
+      expect(outcome, 'delivered, not killed').toBe('done');
+      expect(received(w, chan, 'f5').length, 'all 100 lines delivered').toBe(100);
+      expect(failsBatch(s, mark).map(m => m.raw), 'no FAIL BATCH').toEqual([]);
+      expect(errors(s), 'no ERROR').toEqual([]);
+    });
+  }, 120000);
+
+  it('6 two full batches written at once behind a closed gate are an Excess Flood', async () => {
+    // Room for ONE batch (option A).  Two batches of 100 members of 400
+    // bytes (about 40.3 KB each, 80.6 KB both) wait unparsed together
+    // behind a closed gate: either alone is far within the normal size plus
+    // the room (70,990), the two pass it, and the client is dropped for
+    // Excess Flood.  The meter is off for the case.
+    await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
+      const chan = uniqueChannel('bf6');
+      await plain('bf6w', chan);
+      const s = await lagged('bf6s', chan);
+      const all: string[][] = [];
+      for (const tag of ['g1', 'g2']) {
+        const ref = newRef();
+        all.push(batch(ref, chan, members(ref, chan, tag, 100, 400)));
+      }
+      const one = Math.max(bytes(all[0]), bytes(all[1]));
+      const both = bytes(all[0]) + bytes(all[1]);
+      expect(one + 100, 'either batch alone (and a waiting PING) fits').toBeLessThan(70990);
+      expect(both, 'the two do not').toBeGreaterThan(70990);
+      await closeGate(s);
+      oneWrite(s, [...all[0], ...all[1]]);
+      const outcome = await killedOr(s, pingPong(s, 30000), 30000);
+      expect(outcome, 'dropped for Excess Flood').toBe('killed (Excess Flood)');
+    });
+  }, 120000);
+
+  it('7 a member longer than a member can be fails the batch', async () => {
+    // 608 bytes as sent, one more than a member can be: "batch" given twice
+    // (both naming the batch: the tag rule checks keys only) in front of a
+    // 465-byte body.  The batch fails with FAIL BATCH MULTILINE_INVALID, no
+    // context parameter, the description naming the reference; nothing of
+    // it is delivered.
+    const chan = uniqueChannel('bf7');
+    const w = await plain('bf7w', chan);
+    const s = await plain('bf7s', chan);
+    const ref = `bf7${uniqueId()}`.padEnd(64, 'r');
+    const tags = `@batch=${ref};batch=${ref} `;
+    const text = 'f7-01 long';
+    const tail = ` PRIVMSG ${chan} :${text}`;
+    const long = `${tags}:${'p'.repeat(608 - tags.length - 1 - tail.length)}${tail}`;
+    expect(Buffer.byteLength(long)).toBe(608);
     const mark = s.allParsedLines.length;
-    for (let i = 0; i < lines.length; i += 15) {
-      oneWrite(s, lines.slice(i, i + 15));          // about 7.8 KB
-      await sleep(150);
-    }
+    oneWrite(s, batch(ref, chan, [`@batch=${ref} PRIVMSG ${chan} :f7-00 short`, long]));
     const outcome = await killedOr(s, pingPong(s, 15000), 15000);
-    expect(outcome, 'a PING after the batch is answered, the client not killed').toBe('done');
-    expect(errors(s), 'no ERROR').toEqual([]);
+    expect(outcome, 'a PING after the batch is answered').toBe('done');
     const fails = failsBatch(s, mark);
-    expect(fails.map(m => m.params.slice(1, 3)), `the batch fails: ${fails.map(m => m.raw).join(' | ')}`)
-      .toEqual([['MULTILINE_MAX_BYTES', '16384']]);
+    expect(fails.length, `one FAIL BATCH: ${fails.map(m => m.raw).join(' | ')}`).toBe(1);
+    expect(fails[0].params.slice(0, 2), fails[0].raw).toEqual(['BATCH', 'MULTILINE_INVALID']);
+    expect(fails[0].params.length, `no context parameter: ${fails[0].raw}`).toBe(3);
+    expect(fails[0].params[2], fails[0].raw).toContain(ref);
     const ctl = `ctl${uniqueId().slice(0, 6)}`;
     s.send(`PRIVMSG ${chan} :${ctl}`);
     await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '') === ctl, 10000);
-    expect(received(w, chan, 'f5'), 'nothing of the failed batch').toEqual([]);
+    expect(received(w, chan, 'f7'), 'nothing of the failed batch').toEqual([]);
+    expect(errors(s), 'no ERROR').toEqual([]);
   }, 60000);
-
-  it('6 two full batches written at once', async () => {
-    // Room for ONE batch (option A).  Each batch is as large as a legal
-    // batch gets on the wire here: 100 members to a 190-byte channel with a
-    // 64-byte reference, 162 bytes of text each (16,299 of max-bytes): about
-    // 43.7 KB each, 87 KB both, written at once.  A read takes at most
-    // 61,440 bytes.  If one read brings more than the normal size plus one
-    // batch (57,173), the client is killed, and then for Excess Flood;
-    // otherwise both batches are answered: delivered whole, or a FAIL BATCH
-    // under that batch's own label (each opening is labelled).  The outcome
-    // is logged.
-    const chan = `#bf6-${uniqueId()}-`.padEnd(190, 'c');
-    expect(chan.length).toBe(190);
-    const w = await plain('bf6w', chan);
-    const s = await plain('bf6s', chan, ['labeled-response']);
-    const mkRef = (k: string): string => `${k}${uniqueId()}`.padEnd(64, 'r');
-    const label: Record<string, string> = {};
-    const all: string[] = [];
-    for (const tag of ['g1', 'g2']) {
-      const ref = mkRef(tag);
-      label[tag] = `bf6${tag}${uniqueId().slice(0, 6)}`;
-      const mem = members(ref, chan, tag, 100, 7 + 64 + 1 + 8 + 190 + 2 + 162);
-      expect(mem.every(l => Buffer.byteLength(l) === 434)).toBe(true);
-      const lines = batch(ref, chan, mem);
-      lines[0] = `@label=${label[tag]} ${lines[0]}`;
-      all.push(...lines);
-    }
-    expect(bytes(all)).toBeGreaterThan(61440);
-    const mark = s.allParsedLines.length;
-    oneWrite(s, all);
-    // Whichever comes first: the ERROR, or every line read (a PING behind
-    // them answered) with the second batch's last line delivered or a FAIL.
-    const outcome = await killedOr(s, (async () => {
-      await pingPong(s, 30000);
-      if (failsBatch(s, mark).length === 0)
-        await receivedLine(w, chan, 'g2', 99, 10000);
-    })(), 40000);
-    const fails = failsBatch(s, mark).map(m => m.raw);
-    console.log(`[case 6] two full batches at once: ${outcome}; g1 ${received(w, chan, 'g1').length}/100, `
-      + `g2 ${received(w, chan, 'g2').length}/100 delivered; FAIL BATCH: ${fails.join(' | ') || 'none'}`);
-    expect(outcome, 'killed or answered').not.toBe('timeout');
-    if (outcome.startsWith('killed')) {
-      expect(outcome).toMatch(/Excess Flood/);
-    } else {
-      // Each batch answered: delivered whole, or a FAIL BATCH under its label.
-      for (const t of ['g1', 'g2']) {
-        const failed = failsBatch(s, mark).some(m => m.tags.label === label[t]);
-        expect(received(w, chan, t).length === 100 || failed, `${t} delivered whole or failed`).toBe(true);
-      }
-      expect(errors(s), 'no ERROR').toEqual([]);
-    }
-  }, 90000);
 });
