@@ -1471,9 +1471,13 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       await c.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('mbm19-'), 10000);
       const a = await runBatch(c, '*', ['SET mb.m1 :1']);
       expect(a.set!.map(shape)).toEqual(['761 mb.m1']);
+      // The multiline meter judges a batch at its BATCH -, never at its
+      // BATCH + (and this port's class has no fake lag: no price, no
+      // refusal): the opening is not refused.
+      const mlMark = c.allParsedLines.length;
       c.send(`BATCH +m${uniqueId().slice(0, 6)} draft/multiline ${nick}`);
-      const f = await c.waitForParsedLine(isFailBatch, 10000);
-      expect(f.params[1]).toBe('MULTILINE_COOLDOWN');
+      await sync(c);
+      expect(c.allParsedLines.slice(mlMark).filter(isFailBatch).map(m => m.raw)).toEqual([]);
     }, 60000);
 
     it('left open: FAIL BATCH TIMEOUT <ref> after the batch timeout; nothing set', async () => {

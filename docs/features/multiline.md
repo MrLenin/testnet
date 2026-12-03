@@ -43,11 +43,9 @@ Clients     Clients     Servers
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `FEAT_MULTILINE_LAG_DISCOUNT` | 50 | % lag for DMs (0-100) |
-| `FEAT_MULTILINE_CHANNEL_LAG_DISCOUNT` | 75 | % lag for channels |
-| `FEAT_MULTILINE_MAX_LAG` | 30 | Max accumulated lag (seconds) |
-| `FEAT_MULTILINE_RECIPIENT_DISCOUNT` | TRUE | Extra discount when all recipients support multiline |
-| `FEAT_BATCH_RATE_LIMIT` | 10 | Max batches/minute (0 = disabled) |
+| `FEAT_MULTILINE_METER_WINDOW` | 360 | Seconds of multiline debt the meter allows (0 = meter off); see "The meter" |
+| `FEAT_MULTILINE_COOLDOWN_DISCOUNT` | 50 | Obsolete: accepted and ignored (the cooldown is gone) |
+| `FEAT_BATCH_RATE_LIMIT` | 10 | Max batch openings/minute per connection (0 = disabled) |
 | `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Incomplete batch timeout |
 
 ### Echo Protection
@@ -117,18 +115,30 @@ ABAAB ML abc123 #channel :Middle line
 ABAAB ML -abc123 #channel :Last line
 ```
 
-## Lag Discounting
+## The meter
 
-Instead of full fake lag per line, multiline batches get discounted lag:
+A batch is admitted or refused once, at its `BATCH -`, before anything of
+it is delivered; there is no refusal for rate at `BATCH +`.
 
-1. Lag accumulates during batch
-2. On batch close, discount applied
-3. `LAG_DISCOUNT=50` means 50% of normal lag
+- **Price**: what its lines would cost alone as ordinary commands. Per
+  line, the class's fake-lag minimum plus the line's size as received (tags
+  included) divided by the class's fake-lag factor, in whole seconds
+  (`2 + bytes/120` at the defaults). A class without fake lag pays nothing.
+- **Debt**: a clock per account and per connection, draining one second
+  per second; a batch is judged against the larger. The account is the
+  logged-in account (the SASL account before registration), so a reconnect
+  does not clear it.
+- **Admission**: when there is no debt, or debt + price is within
+  `MULTILINE_METER_WINDOW` (a batch dearer than the window still goes when
+  there is no debt). Its price is then added to both clocks.
+- **Refusal**: the whole batch, `FAIL BATCH MULTILINE_COOLDOWN <seconds>`
+  under the batch's label, `<seconds>` being the wait after which that same
+  batch would be admitted. Nothing is delivered and nothing is charged.
+- A batch the target refuses (no such channel, `+m`, a ban, ...) is not
+  charged. Per server; nothing is sent between servers.
 
-**Example** (4 lines, 100ms lag each):
-- Normal: 400ms lag
-- Multiline (50%): 200ms lag
-- Multiline + recipient discount (25%): 100ms lag
+**Example** (default class, window 360): a 10-line batch of 100-byte lines
+costs 20 s; with 350 s of debt it is refused with a wait of 10.
 
 ## Legacy Fallback
 
@@ -181,8 +191,7 @@ features {
     "CAP_multiline" = "TRUE";
     "MULTILINE_MAX_BYTES" = "4096";
     "MULTILINE_MAX_LINES" = "24";
-    "MULTILINE_LAG_DISCOUNT" = "50";
-    "MULTILINE_CHANNEL_LAG_DISCOUNT" = "75";
+    "MULTILINE_METER_WINDOW" = "360";
     "MULTILINE_ECHO_PROTECT" = "TRUE";
     "MULTILINE_LEGACY_THRESHOLD" = "3";
     "MULTILINE_LEGACY_MAX_LINES" = "5";
