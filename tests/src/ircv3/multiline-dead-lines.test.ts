@@ -13,10 +13,12 @@ import { setFeature } from '../helpers/trim-stats.js';
  * `batch` tag names anything but the open multiline batch, and a `BATCH -`
  * that does not name it, are dropped: never run, never delivered.  Each is
  * charged by its SIZE (one second per 120 bytes as sent, at least one) to
- * the connection's multiline meter clock, not the ordinary fake-lag clock
- * -- until that clock is a full window ahead (one window's worth of input
- * read and thrown away); past it, thrown-away input lands on the ordinary
- * clock and the client is lagged like any flooder.  A batch that ends
+ * the connection's multiline meter clock (it delays the connection's own
+ * next batch), not the ordinary fake-lag clock -- until one window's worth
+ * of input has been read and thrown away, which the connection's separate
+ * clock for thrown-away input counts (delivered batches never count toward
+ * it); past that point, thrown-away input lands on the ordinary clock and
+ * the client is lagged like any flooder.  A batch that ends
  * without being delivered (failed, timed out, replaced, dropped with its
  * capability, refused at its close -- by the meter too) is charged the
  * same way, once, and its FAIL is its answer.  A labelled line with no
