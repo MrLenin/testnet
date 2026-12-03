@@ -46,7 +46,7 @@ Clients     Clients     Servers
 | `FEAT_MULTILINE_METER_WINDOW` | 360 | Seconds of multiline debt the meter allows (0 = meter off); see "The meter" |
 | `FEAT_MULTILINE_COOLDOWN_DISCOUNT` | 50 | Obsolete: accepted and ignored (the cooldown is gone) |
 | `FEAT_BATCH_RATE_LIMIT` | 10 | Max batch openings/minute per connection (0 = disabled) |
-| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Incomplete batch timeout |
+| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds an incomplete batch may stay open (then `FAIL BATCH TIMEOUT`), and the lines behind a refused or failed batch are dropped quietly. Below 1 acts as 1: there is no "never"; the floor only keeps a batch from staying open forever and is not a recommended value; under 5 s is not sensible (a refused batch's remaining lines keep their Excess Flood room only this long) |
 
 ### Echo Protection
 

@@ -76,6 +76,22 @@ describe('Excess Flood: room for one batch in flight', () => {
     }
   }
 
+  /** Push @a s's fake-lag clock to the 10-second gate: PINGs (2 s each)
+   * one at a time, each answered at once, until one is not answered within
+   * 1.5 s -- that one then waits behind the gate.  How many depends on the
+   * 20 s post-registration credit left after the commands of the set-up
+   * (about 8 PINGs to spend it), then 5 more to put the clock 10 s ahead.
+   * At most 30.
+   * @return How many PINGs were sent. */
+  async function closeGate(s: RawSocketClient): Promise<number> {
+    let sent = 0;
+    let gated = false;
+    for (; sent < 30 && !gated; sent++)
+      gated = !(await pongWithin(s, 1500));
+    expect(gated, `the gate closed after ${sent} PINGs`).toBe(true);
+    return sent;
+  }
+
   /** @a lines in ONE socket write. */
   function oneWrite(c: RawSocketClient, lines: string[]): void {
     c.send(lines.join('\r\n'));
@@ -120,11 +136,11 @@ describe('Excess Flood: room for one batch in flight', () => {
 
   /** A client on 6667 (no fake lag), not logged in, using draft/multiline,
    * in @a chan. */
-  async function plain(prefix: string, chan: string): Promise<RawSocketClient> {
+  async function plain(prefix: string, chan: string, extraCaps: string[] = []): Promise<RawSocketClient> {
     const c = await createClientOnServer(PRIMARY_SERVER);
     clients.push(c);
     await c.capLs();
-    const r = await c.capReq(['batch', 'draft/multiline', 'message-tags']);
+    const r = await c.capReq(['batch', 'draft/multiline', 'message-tags', ...extraCaps]);
     expect(r.nak, 'CAP REQ').toEqual([]);
     c.capEnd();
     c.register(uniqueNick(prefix));
@@ -232,16 +248,7 @@ describe('Excess Flood: room for one batch in flight', () => {
       const chan = uniqueChannel('bf2');
       const w = await plain('bf2w', chan);
       const s = await lagged('bf2s', chan);
-      // Push the clock to the 10-second gate: PINGs (2 s each) one at a
-      // time, each answered at once, until one is not answered within 1.5 s.
-      // How many depends on the 20 s post-registration credit left after
-      // the hold command and the JOIN (about 8 PINGs to spend it), then 5
-      // more to put the clock 10 s ahead.  At most 30.
-      let sent = 0;
-      let gated = false;
-      for (; sent < 30 && !gated; sent++)
-        gated = !(await pongWithin(s, 1500));
-      expect(gated, `the gate closed after ${sent} PINGs`).toBe(true);
+      await closeGate(s);
       // One more PING waits behind it, so the clock is still past the gate
       // when the batch arrives; then the whole batch in one write.
       s.send('PING :bf2-ahead');
@@ -258,6 +265,16 @@ describe('Excess Flood: room for one batch in flight', () => {
   }, 120000);
 
   it('3 the lines of a failed batch arriving at once do not kill the client', async () => {
+    // The room of a batch's TAIL: a batch has stopped (here its opening is
+    // refused by the limit on openings) and its lines are still arriving.
+    // Behind a closed gate: the refused opening is reached only once the
+    // gate opens; its own ordinary charge (2 s) closes the gate again, and
+    // its 60 lines (250 bytes: 2 s each as dead ones, all absorbed by the
+    // thrown-away clock's window of 360) and its end wait, about 15.3 KB
+    // over the normal size, while no batch is open and no opening waits:
+    // only the tail gives them room.  The process timer (every 2 s) and a
+    // PING sent after them make the check run while they wait.  Without
+    // the tail's room the client is dropped for Excess Flood there.
     await withSetting('BATCH_RATE_LIMIT', 1, async () => {
       const chan = uniqueChannel('bf3');
       const w = await plain('bf3w', chan);
@@ -266,28 +283,24 @@ describe('Excess Flood: room for one batch in flight', () => {
       const first = newRef();
       oneWrite(s, batch(first, chan, members(first, chan, 'f3a', 2, 100)));
       await receivedLine(w, chan, 'f3a', 1, 10000);
-      await sleep(3000);   // past the cooldown an older build puts after a batch
-      // The next opening is refused by the limit; its 60 lines (250 bytes:
-      // 4 s each as ordinary lines, 2 s each as dead ones) and its end come
-      // in the same write: about 15.4 KB unparsed.
+      await closeGate(s);
       const mark = s.allParsedLines.length;
       const ref = newRef();
       const lines = batch(ref, chan, members(ref, chan, 'f3b', 60, 250));
-      expect(bytes(lines)).toBeGreaterThan(9727);
+      expect(bytes(lines) - Buffer.byteLength(lines[0]) - 2, 'what follows the opening').toBeGreaterThan(9727);
       oneWrite(s, lines);
-      const outcome = await killedOr(s, pingPong(s, 15000), 15000);
+      const outcome = await killedOr(s, pingPong(s, 30000), 30000);
       expect(outcome, 'a PING after them is answered, the client not killed').toBe('done');
       expect(errors(s), 'no ERROR').toEqual([]);
       const fails = failsBatch(s, mark);
       expect(fails.length, `one FAIL BATCH: ${fails.map(m => m.raw).join(' | ')}`).toBe(1);
-      const refused = fails[0];
-      expect(refused.params.slice(1, 3), refused.raw).toEqual(['RATE_LIMIT_EXCEEDED', ref]);
+      expect(fails[0].params.slice(1, 3), fails[0].raw).toEqual(['RATE_LIMIT_EXCEEDED', ref]);
       const ctl = `ctl${uniqueId().slice(0, 6)}`;
       s.send(`PRIVMSG ${chan} :${ctl}`);
-      await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '') === ctl, 10000);
+      await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '') === ctl, 30000);
       expect(received(w, chan, 'f3b'), 'nothing of the refused batch').toEqual([]);
     });
-  }, 120000);
+  }, 150000);
 
   it('4 without a batch the normal size still applies', async () => {
     // draft/multiline negotiated, no batch: 50 PRIVMSGs of 400 bytes to
@@ -310,9 +323,10 @@ describe('Excess Flood: room for one batch in flight', () => {
   it('5 members padded past the batch\'s wire size fail it', async () => {
     // A tag other than batch and draft/multiline-concat fails a batch by
     // itself, so the padding is a long source prefix (a client's is
-    // ignored): 100 members of 516 bytes as sent, 20 bytes of text each
-    // (2,099 of max-bytes), 51.6 KB in all against a room of 47,446: the
-    // 92nd crosses it.  Written in pieces under the normal size, a short
+    // ignored): 100 members of 516 bytes as sent (518 with the line ending,
+    // which the limit counts, as it counts the opening line), 20 bytes of
+    // text each (2,099 of max-bytes), 51.8 KB in all against a room of
+    // 47,446: the 92nd crosses it.  Written in pieces under the normal size, a short
     // pause between them (no fake lag here: each is parsed as it comes):
     // the limit is the batch's own, not the receive queue's.
     const chan = uniqueChannel('bf5');
@@ -348,26 +362,28 @@ describe('Excess Flood: room for one batch in flight', () => {
   it('6 two full batches written at once', async () => {
     // Room for ONE batch (option A).  Each batch is as large as a legal
     // batch gets on the wire here: 100 members to a 190-byte channel with a
-    // 63-byte reference, 162 bytes of text each (16,299 of max-bytes): about
-    // 43.6 KB each, 87 KB both, written at once.  (63, not the 64 a
-    // reference may have: the server keeps only 63 bytes of the open
-    // batch's reference -- m_batch.c, ircd_strncpy() with sizeof - 1 -- so a
-    // 64-byte one matches none of its members' tags.)  A read takes at most
+    // 64-byte reference, 162 bytes of text each (16,299 of max-bytes): about
+    // 43.7 KB each, 87 KB both, written at once.  A read takes at most
     // 61,440 bytes.  If one read brings more than the normal size plus one
     // batch (57,173), the client is killed, and then for Excess Flood;
-    // otherwise both batches are answered (delivered, or a FAIL).  The
-    // outcome is logged.
+    // otherwise both batches are answered: delivered whole, or a FAIL BATCH
+    // under that batch's own label (each opening is labelled).  The outcome
+    // is logged.
     const chan = `#bf6-${uniqueId()}-`.padEnd(190, 'c');
     expect(chan.length).toBe(190);
     const w = await plain('bf6w', chan);
-    const s = await plain('bf6s', chan);
-    const mkRef = (k: string): string => `${k}${uniqueId()}`.padEnd(63, 'r');
+    const s = await plain('bf6s', chan, ['labeled-response']);
+    const mkRef = (k: string): string => `${k}${uniqueId()}`.padEnd(64, 'r');
+    const label: Record<string, string> = {};
     const all: string[] = [];
     for (const tag of ['g1', 'g2']) {
       const ref = mkRef(tag);
-      const mem = members(ref, chan, tag, 100, 7 + 63 + 1 + 8 + 190 + 2 + 162);
-      expect(mem.every(l => Buffer.byteLength(l) === 433)).toBe(true);
-      all.push(...batch(ref, chan, mem));
+      label[tag] = `bf6${tag}${uniqueId().slice(0, 6)}`;
+      const mem = members(ref, chan, tag, 100, 7 + 64 + 1 + 8 + 190 + 2 + 162);
+      expect(mem.every(l => Buffer.byteLength(l) === 434)).toBe(true);
+      const lines = batch(ref, chan, mem);
+      lines[0] = `@label=${label[tag]} ${lines[0]}`;
+      all.push(...lines);
     }
     expect(bytes(all)).toBeGreaterThan(61440);
     const mark = s.allParsedLines.length;
@@ -386,9 +402,11 @@ describe('Excess Flood: room for one batch in flight', () => {
     if (outcome.startsWith('killed')) {
       expect(outcome).toMatch(/Excess Flood/);
     } else {
-      // Each batch answered: delivered whole, or a FAIL BATCH.
-      for (const t of ['g1', 'g2'])
-        expect(received(w, chan, t).length === 100 || fails.length > 0, `${t} delivered whole or failed`).toBe(true);
+      // Each batch answered: delivered whole, or a FAIL BATCH under its label.
+      for (const t of ['g1', 'g2']) {
+        const failed = failsBatch(s, mark).some(m => m.tags.label === label[t]);
+        expect(received(w, chan, t).length === 100 || failed, `${t} delivered whole or failed`).toBe(true);
+      }
       expect(errors(s), 'no ERROR').toEqual([]);
     }
   }, 90000);
