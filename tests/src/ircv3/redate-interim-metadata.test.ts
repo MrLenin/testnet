@@ -19,9 +19,18 @@
  * the registration has, with its value).  A re-date without +R, and
  * a +R at the channel's own timestamp, keep the keys as before.
  *
+ * A channel's PRIVATE key is told only to the subscribed members who may
+ * view it -- chanops, halfops, an oper who is a member (the fork tip's
+ * rule): at the take-back a subscribed chanop is told a private key the
+ * registration holds, with its value, and a plain member nothing of it;
+ * a public interim key the registration holds as private is told to the
+ * chanop as private with the registration's value, and unset for the
+ * plain member, who was told the public value.
+ *
  * The server MODEs come from the fake leaf (`fuzz.fractalrealities.net`,
  * numeric Fz), not from X3: no ChanServ command is used.  A is a hub client
- * (the channel's creator and chanop), B a client of the leaf.  Each channel
+ * (the channel's creator and chanop), B a plain member on the leaf and C,
+ * in the cases about private keys, a chanop on the leaf.  Each channel
  * marked +R here is wiped again by the fake leaf's +R then -R (the -R wipes
  * its stored rows on every fork server), re-created first if it is gone.
  * No KILL.
@@ -88,14 +97,14 @@ async function join(w: { c: RawSocketClient; nick: string }, chan: string): Prom
 }
 
 /** A metadata-aware client on the leaf. */
-async function leafClient(): Promise<{ c: RawSocketClient; nick: string }> {
+async function leafClient(prefix = 'rib'): Promise<{ c: RawSocketClient; nick: string }> {
   const c = await createClientOnServer(SECONDARY_SERVER);
   cleanup.push(() => { try { c.send('QUIT'); } catch { /* */ } c.close(); });
   await c.capLs();
   const r = await c.capReq(CAPS);
   expect(r.nak, 'CAP REQ (leaf)').toEqual([]);
   c.capEnd();
-  const nick = uniqueNick('rib').slice(0, 15);
+  const nick = uniqueNick(prefix).slice(0, 15);
   c.register(nick);
   await c.waitForNumeric('001', 15000);
   await sleep(1000);   // welcome traffic
@@ -139,24 +148,27 @@ async function wipeStored(w: { c: RawSocketClient; nick: string }, chan: string)
   await sleep(500);
 }
 
+type Who = { c: RawSocketClient; nick: string };
+
 /** A registration taken back after users re-created its channel: A
  * creates @a chan (T1), the fake leaf marks it +R at T1, A sets each of
- * @a stored; everybody leaves (403: destroyed, its stored rows stay);
- * 2 s; A re-creates it (T2 > T1, not +R) and B, subscribed to @a subs,
- * joins it from the leaf.  The store is wiped again by the case's cleanup,
- * pushed right after the first +R. */
-async function recreated(chan: string, stored: Array<[string, string]>, subs: string[]): Promise<{
-  A: { c: RawSocketClient; nick: string }; B: { c: RawSocketClient; nick: string }; t1: number;
-}> {
+ * @a stored (`[key, value]`, or `[key, value, 'private']`); everybody
+ * leaves (403: destroyed, its stored rows stay); 2 s; A re-creates it
+ * (T2 > T1, not +R) and B, subscribed to @a subs, joins it from the leaf;
+ * with @a withChanop, so does C, subscribed to @a subs, and A ops C.  The
+ * store is wiped again by the case's cleanup, pushed right after the first
+ * +R. */
+async function recreated(chan: string, stored: Array<[string, string, 'private'?]>, subs: string[],
+  withChanop = false): Promise<{ A: Who; B: Who; C: Who | null; t1: number }> {
   const A = await hubClient(cleanup, 'ria', CAPS);
   await join(A, chan);
   const t1 = await channelTs(A.c, chan);
   expect(t1, `precondition: ${chan} exists (329)`).not.toBeNull();
   await serverMode(chan, '+R', t1!, [A]);
   cleanup.push(() => wipeStored(A, chan));
-  for (const [k, v] of stored) {
-    await setOk(A.c, chan, `${k} :${v}`);
-    expect(await get(A.c, chan, k), `precondition: ${k} is set`).toBe(`* :${v}`);
+  for (const [k, v, vis] of stored) {
+    await setOk(A.c, chan, vis ? `${k} ${vis} :${v}` : `${k} :${v}`);
+    expect(await get(A.c, chan, k), `precondition: ${k} is set`).toBe(`${vis ?? '*'} :${v}`);
   }
 
   // Everybody leaves: the channel is destroyed, its stored rows stay.
@@ -170,15 +182,41 @@ async function recreated(chan: string, stored: Array<[string, string]>, subs: st
   await join(A, chan);
   for (const k of subs) await ex(B.c, `METADATA * SUB ${k}`);
   await join(B, chan);
+  let C: Who | null = null;
+  if (withChanop) {
+    C = await leafClient('ric');
+    for (const k of subs) await ex(C.c, `METADATA * SUB ${k}`);
+    await join(C, chan);
+    // The hub must have C's JOIN before A can op it.
+    await A.c.waitForLine(new RegExp(`:${escRe(C.nick)}!\\S+ JOIN :?${escRe(chan)}`, 'i'), 15000);
+    A.c.send(`MODE ${chan} +o ${C.nick}`);
+    await C.c.waitForLine(new RegExp(` MODE ${escRe(chan)} \\+o ${escRe(C.nick)}`, 'i'), 15000);
+  }
   const t2 = await channelTs(A.c, chan);
   expect(t2, `precondition: ${chan} re-created later than ${t1}`).toBeGreaterThan(t1!);
-  return { A, B, t1: t1! };
+  return { A, B, C, t1: t1! };
 }
 
 /** Whether @a lines hold the METADATA line telling of @a key of @a chan:
  * `rest` is ` * :<value>` for a value, ` *` for an unset. */
 const told = (lines: string[], chan: string, key: string, rest: string): boolean =>
   lines.some(l => new RegExp(` METADATA ${escRe(chan)} ${escRe(key)}${escRe(rest)}$`, 'i').test(l));
+
+/** Every METADATA line of @a lines telling of @a key of @a chan, as
+ * "<visibility> :<value>" (an unset: "<visibility>"), in order. */
+const notes = (lines: string[], chan: string, key: string): string[] => lines
+  .map(l => l.match(new RegExp(` METADATA ${escRe(chan)} ${escRe(key)} (\\S+)(?: :(.*))?$`, 'i')))
+  .filter((m): m is RegExpMatchArray => m !== null)
+  .map(m => (m[2] === undefined ? m[1] : `${m[1]} :${m[2]}`));
+
+/** The keys a LIST of @a chan shows @a c; fails unless the LIST was
+ * answered (its metadata batch, no FAIL). */
+async function listKeys(c: RawSocketClient, chan: string): Promise<string[]> {
+  const l = await ex(c, `METADATA ${chan} LIST`);
+  expect(l.some(x => / BATCH \+\S+ metadata( |$)/i.test(x)) && !l.some(x => / FAIL /.test(x)),
+    `LIST ${chan} answered: ${l.join(' | ')}`).toBe(true);
+  return l.map(x => x.match(/ 761 \S+ \S+ (\S+) /)?.[1]).filter((k): k is string => !!k);
+}
 
 describe('a server MODE that re-dates a channel and sets +R', () => {
   it("a key set in the re-created channel is gone and the registration's stored key is back", async (ctx) => {
@@ -232,11 +270,10 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
     }
     const chan = `#rdmd-${uniqueId()}`;
     const { A, B, t1 } = await recreated(chan, [['k3', 'regonly']], ['k3']);
-    // A GET would answer from the store (a channel's GET falls back to the
-    // stored rows of its name, +R or not); LIST shows what the channel holds.
-    const listed = (await ex(B.c, `METADATA ${chan} LIST`))
-      .map(x => x.match(/ 761 \S+ \S+ (\S+) /)?.[1]).filter((k): k is string => !!k);
-    expect(listed, 'precondition: the re-created channel holds no k3').not.toContain('k3');
+    // LIST shows what the channel holds in memory (a GET falls back to the
+    // stored rows of its name only while the channel is +R, and the
+    // re-created one is not).
+    expect(await listKeys(B.c, chan), 'precondition: the re-created channel holds no k3').not.toContain('k3');
 
     const bMark = B.c.allLines.length;
     await serverMode(chan, '+R', t1, [A, B]);
@@ -252,6 +289,109 @@ describe('a server MODE that re-dates a channel and sets +R', () => {
       bToldK3: true,
       k3Leaf: '* :regonly',
       k3Hub: '* :regonly',
+    });
+  }, 120_000);
+
+  it('a private key the registration holds is told to a chanop at the take-back, not to a plain member', async (ctx) => {
+    if (!leafUp) {
+      console.log('[skip] the leaf is not reachable; this case checks the leaf too');
+      ctx.skip();
+      return;
+    }
+    const chan = `#rdmd-${uniqueId()}`;
+    const val = `regp-${uniqueId()}`;
+    const { A, B, C, t1 } = await recreated(chan, [['kp', val, 'private']], ['kp'], true);
+    expect(await listKeys(C!.c, chan), 'precondition: the re-created channel holds no kp').not.toContain('kp');
+
+    const bMark = B.c.allLines.length, cMark = C!.c.allLines.length;
+    await serverMode(chan, '+R', t1, [A, B, C!]);
+    await sleep(1000);
+
+    const bSince = B.c.allLines.slice(bMark), cSince = C!.c.allLines.slice(cMark);
+    const seen = {
+      cTold: notes(cSince, chan, 'kp'),
+      bTold: notes(bSince, chan, 'kp'),
+      bSawValue: bSince.some(l => l.includes(val)),
+      kpChanop: await get(C!.c, chan, 'kp'),
+      kpMember: await get(B.c, chan, 'kp'),
+    };
+    expect(seen, JSON.stringify(seen)).toEqual({
+      cTold: [`private :${val}`],
+      bTold: [],
+      bSawValue: false,
+      kpChanop: `private :${val}`,
+      kpMember: '766',
+    });
+  }, 120_000);
+
+  it('a public interim key the registration holds as private: the chanop is told the value, the plain member the unset', async (ctx) => {
+    if (!leafUp) {
+      console.log('[skip] the leaf is not reachable; this case checks the leaf too');
+      ctx.skip();
+      return;
+    }
+    const chan = `#rdmd-${uniqueId()}`;
+    const val = `regq-${uniqueId()}`;
+    const { A, B, C, t1 } = await recreated(chan, [['kq', val, 'private']], ['kq'], true);
+
+    // The re-created channel's chanop sets kq public; both are told it.
+    await setOk(A.c, chan, 'kq :interimq');
+    for (const [who, w] of [['plain member', B], ['chanop', C!]] as const)
+      expect(await w.c.waitForLine(new RegExp(` METADATA ${escRe(chan)} kq \\* :interimq$`, 'i'), 10000)
+        .then(() => true, () => false), `precondition: the ${who} is told the public value`).toBe(true);
+
+    const bMark = B.c.allLines.length, cMark = C!.c.allLines.length;
+    await serverMode(chan, '+R', t1, [A, B, C!]);
+    await sleep(1000);
+
+    const bSince = B.c.allLines.slice(bMark), cSince = C!.c.allLines.slice(cMark);
+    const seen = {
+      cTold: notes(cSince, chan, 'kq'),
+      bTold: notes(bSince, chan, 'kq'),
+      bSawValue: bSince.some(l => l.includes(val)),
+      kqChanop: await get(C!.c, chan, 'kq'),
+      kqMember: await get(B.c, chan, 'kq'),
+    };
+    expect(seen, JSON.stringify(seen)).toEqual({
+      cTold: [`private :${val}`],
+      bTold: ['*'],
+      bSawValue: false,
+      kqChanop: `private :${val}`,
+      kqMember: '766',
+    });
+  }, 120_000);
+
+  it("a private interim key replaced by the registration's private value is told to the chanop", async (ctx) => {
+    if (!leafUp) {
+      console.log('[skip] the leaf is not reachable; this case checks the leaf too');
+      ctx.skip();
+      return;
+    }
+    const chan = `#rdmd-${uniqueId()}`;
+    const val = `regr-${uniqueId()}`;
+    const { A, B, C, t1 } = await recreated(chan, [['kr', val, 'private']], ['kr'], true);
+
+    // The re-created channel's chanop sets kr private; the chanop is told.
+    await setOk(A.c, chan, 'kr private :interimr');
+    expect(await C!.c.waitForLine(new RegExp(` METADATA ${escRe(chan)} kr private :interimr$`, 'i'), 10000)
+      .then(() => true, () => false), 'precondition: the chanop is told the interim private value').toBe(true);
+
+    const bMark = B.c.allLines.length, cMark = C!.c.allLines.length;
+    await serverMode(chan, '+R', t1, [A, B, C!]);
+    await sleep(1000);
+
+    const bSince = B.c.allLines.slice(bMark), cSince = C!.c.allLines.slice(cMark);
+    const seen = {
+      cTold: notes(cSince, chan, 'kr'),
+      bTold: notes(bSince, chan, 'kr'),
+      bSawValue: bSince.some(l => l.includes(val)),
+      krChanop: await get(C!.c, chan, 'kr'),
+    };
+    expect(seen, JSON.stringify(seen)).toEqual({
+      cTold: [`private :${val}`],
+      bTold: [],
+      bSawValue: false,
+      krChanop: `private :${val}`,
     });
   }, 120_000);
 
