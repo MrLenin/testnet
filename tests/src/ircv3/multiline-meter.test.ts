@@ -80,6 +80,18 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
     await c.waitForLine(new RegExp(`PONG .*${token}`), 30000);
   }
 
+  /** Is a PING sent now answered within @a ms? */
+  async function pongWithin(c: RawSocketClient, ms: number): Promise<boolean> {
+    const token = `mmp${uniqueId().slice(0, 6)}`;
+    c.send(`PING :${token}`);
+    try {
+      await c.waitForLine(new RegExp(`PONG .*${token}`), ms);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The setting's value as GET reports it, or null when the server has
    * no such setting (493). */
   async function getFeature(name: string): Promise<string | null> {
@@ -393,6 +405,9 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
       const mark = s.c.allParsedLines.length;
       const r = await expectRefusedAtClose(s.c, chan, 'm7b', 5, label);
       expect(r.cost).toBe(10);
+      // Its size is the first input thrown away: absorbed whole, nothing
+      // on the ordinary clock, though the meter is full of delivered input.
+      expect(await pongWithin(s.c, 3000), 'not lagged by the refusal').toBe(true);
       expect(r.fail.tags.label, r.fail.raw).toBe(label);
       await sync(s.c);
       const labelled = s.c.allParsedLines.slice(mark).filter(m => m.tags.label === label).map(m => m.raw);
@@ -419,6 +434,7 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
       const mark = s.c.allParsedLines.length;
       const r = await expectRefusedAtClose(s.c, chan, 'm8b', 5);
       expect(r.cost).toBe(10);
+      expect(await pongWithin(s.c, 3000), 'not lagged by the refusal').toBe(true);
       await sync(s.c);
       expect(s.c.allParsedLines.slice(mark).filter(m => m.command === '404').map(m => m.raw),
         'no channel refusal').toEqual([]);

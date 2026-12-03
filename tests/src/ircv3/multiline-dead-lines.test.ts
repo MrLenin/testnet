@@ -22,9 +22,10 @@ import { setFeature } from '../helpers/trim-stats.js';
  * same way, once, and its FAIL is its answer.  A labelled line with no
  * output is answered ACK.
  *
- * Every sender is on port 6675 (class RequireSASL, fake lag 2 and 120)
- * logged in by SASL: port 6667 has no fake lag, so neither freezing nor
- * the meter shows there.  The watcher (the other channel member) is on
+ * Every sender in a case about price, refusal or lag is on port 6675
+ * (class RequireSASL, fake lag 2 and 120) logged in by SASL: port 6667 has
+ * no fake lag, so neither freezing nor the meter shows there.  The others
+ * (6, 12-15) send from 6667.  The watcher (the other channel member) is on
  * 6667.  Every line here is under 120 bytes: a member costs 2 s as an
  * ordinary line, 1 s as a dead one.
  */
@@ -107,6 +108,24 @@ describe('draft/multiline: dead lines', () => {
     return c;
   }
 
+  /** A sender on 6667 (no fake lag), not logged in, in @a chan: for the
+   * cases that are not about price, refusal or lag -- the account pool
+   * holds ten accounts, and the lagged cases need one each. */
+  async function plainSender(chan: string, prefix: string, extraCaps: string[] = []): Promise<RawSocketClient> {
+    const c = await createClientOnServer(PRIMARY_SERVER);
+    clients.push(c);
+    await c.capLs();
+    const r = await c.capReq(['batch', 'draft/multiline', 'message-tags', ...extraCaps]);
+    expect(r.nak, 'CAP REQ').toEqual([]);
+    c.capEnd();
+    c.register(uniqueNick(prefix));
+    await c.waitForNumeric('001', 15000);
+    await c.waitForNumeric(['376', '422'], 15000);
+    c.send(`JOIN ${chan}`);
+    await c.waitForJoin(chan, undefined, 10000);
+    return c;
+  }
+
   /** The other member, on 6667: it creates @a chan. */
   async function watcher(chan: string): Promise<RawSocketClient> {
     const w = await createClientOnServer(PRIMARY_SERVER);
@@ -139,6 +158,14 @@ describe('draft/multiline: dead lines', () => {
 
   const failsBatch = (c: RawSocketClient, from: number): IRCMessage[] =>
     c.allParsedLines.slice(from).filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH');
+
+  /** `FAIL BATCH MULTILINE_INVALID :<description>` -- the draft's form, no
+   * context parameter -- whose description names @a ref. */
+  function expectInvalidNaming(m: IRCMessage, ref: string): void {
+    expect(m.params.slice(0, 2), m.raw).toEqual(['BATCH', 'MULTILINE_INVALID']);
+    expect(m.params.length, `no context parameter: ${m.raw}`).toBe(3);
+    expect(m.params[2], `the description names ${ref}: ${m.raw}`).toContain(ref);
+  }
 
   beforeAll(async () => {
     oper = await createClientOnServer(PRIMARY_SERVER);
@@ -193,7 +220,7 @@ describe('draft/multiline: dead lines', () => {
       for (const l of members(ref, chan, 'd1b', 20)) s.send(l);
       s.send(`BATCH -${ref}`);
       expect(await pongWithin(s, 3000), 'a PING right after is answered within 3 s').toBe(true);
-      await sleep(3000);
+      await control(s, w, chan);
       expect(received(w, chan, 'd1b'), 'nothing behind the refused opening').toEqual([]);
       expect(failsBatch(s, mark).map(m => m.raw), 'the only FAIL is the opening\'s; its BATCH - draws none')
         .toEqual([refused.raw]);
@@ -211,7 +238,7 @@ describe('draft/multiline: dead lines', () => {
     s.send(members(a, chan, 'd2a', 1)[0]);
     s.send(`BATCH +${b} draft/multiline ${chan}`);
     const fail = await s.waitForParsedLine(m => m.command === 'FAIL' && m.params[0] === 'BATCH', 10000);
-    expect(fail.params.slice(1, 3), fail.raw).toEqual(['MULTILINE_INVALID', a]);
+    expectInvalidNaming(fail, a);
     s.send(members(b, chan, 'd2b', 1)[0]);
     s.send(`BATCH -${b}`);
     await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('d2b-00 '), 10000);
@@ -221,7 +248,7 @@ describe('draft/multiline: dead lines', () => {
     await control(s, w, chan);
     expect(received(w, chan, 'd2a'), 'the replaced batch\'s first line').toEqual([]);
     expect(received(w, chan, 'd2c'), 'the replaced batch\'s later lines').toEqual([]);
-    expect(failsBatch(s, mark).map(m => m.params.slice(1, 3)), 'every FAIL BATCH').toEqual([['MULTILINE_INVALID', a]]);
+    expect(failsBatch(s, mark).map(m => m.raw), 'every FAIL BATCH').toEqual([fail.raw]);
   }, 60000);
 
   it('3 lines tagged with a reference the server never saw are not delivered', async () => {
@@ -275,11 +302,12 @@ describe('draft/multiline: dead lines', () => {
     await control(s, w, chan);
     const seen = s.allParsedLines.slice(mark)
       .filter(m => (m.command === 'FAIL' && m.params[0] === 'BATCH') || m.command === 'CAP')
-      .map(m => (m.command === 'CAP' ? `CAP ${m.params.slice(1).join(' ')}` : `FAIL ${m.params.slice(0, 3).join(' ')}`));
+      .map(m => (m.command === 'CAP' ? `CAP ${m.params.slice(1).join(' ')}` : `FAIL ${m.params.slice(0, 2).join(' ')}`));
     expect(seen, 'the FAIL, then the CAP ACK').toEqual([
-      `FAIL BATCH MULTILINE_INVALID ${ref}`,
+      'FAIL BATCH MULTILINE_INVALID',
       'CAP ACK -draft/multiline',
     ]);
+    expectInvalidNaming(failsBatch(s, mark)[0], ref);
     expect(received(w, chan, 'd5a')).toEqual([]);
     expect(received(w, chan, 'd5b'), 'the lines behind the dropped capability').toEqual([]);
   }, 60000);
@@ -287,7 +315,7 @@ describe('draft/multiline: dead lines', () => {
   it('6 an untagged PRIVMSG while no batch is open is an ordinary message', async () => {
     const chan = uniqueChannel('dl6');
     const w = await watcher(chan);
-    const s = await sender(chan, 'dl6s');
+    const s = await plainSender(chan, 'dl6s');
     const id = `d6-${uniqueId().slice(0, 6)}`;
     s.send(`PRIVMSG ${chan} :${id}`);
     await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '') === id, 10000);
@@ -344,8 +372,9 @@ describe('draft/multiline: dead lines', () => {
       s.send(`BATCH -${ref}`);
       await sync(s);
       await control(s, w, chan);
-      expect(failsBatch(s, mark).map(m => m.params.slice(1, 3)), `${name}: FAIL BATCH MULTILINE_INVALID <ref>`)
-        .toEqual([['MULTILINE_INVALID', ref]]);
+      const fails = failsBatch(s, mark);
+      expect(fails.length, `${name}: one FAIL BATCH: ${fails.map(m => m.raw).join(' | ')}`).toBe(1);
+      expectInvalidNaming(fails[0], ref);
       expect(received(w, chan, tag), `${name}: nothing delivered`).toEqual([]);
       expect(received(w, chan, `${tag}z`), `${name}: nothing delivered`).toEqual([]);
       if (name === 'label') {
@@ -408,7 +437,7 @@ describe('draft/multiline: dead lines', () => {
       // The largest wait the same batch could have had without the charge
       // is 10 - eLow: n is 10 more, less what the clock reading cannot tell.
       expect(n - (10 - eLow), fail.raw).toBeGreaterThanOrEqual(10 - (eHigh - eLow));
-      await sleep(3000);
+      await control(s, w, chan);
       expect(received(w, chan, 'd9b'), 'nothing of the refused batch').toEqual([]);
 
       // The same batch n + 1 s after the FAIL fits: n included the charge.
@@ -429,7 +458,8 @@ describe('draft/multiline: dead lines', () => {
       const chan = uniqueChannel('dl10');
       const w = await watcher(chan);
       const s = await sender(chan, 'dl10s');
-      // The fill: 5 members x 2 s = 10, admitted: both clocks at 10.
+      // The fill: 5 members x 2 s = 10, admitted: the meter clock at 10.
+      // Delivered input is NOT thrown away: the waste clock stays empty.
       const fillRef = newRef();
       s.send(`BATCH +${fillRef} draft/multiline ${chan}`);
       for (const l of members(fillRef, chan, 'dXa', 5)) s.send(l);
@@ -443,23 +473,22 @@ describe('draft/multiline: dead lines', () => {
         for (const l of members(ref, chan, tag, n)) s.send(l);
         s.send(`BATCH -${ref}`);
       };
-      // The first: 6 members, cost 12: 10 + 12 > 20, refused.  Its size, 6,
-      // moves the connection's clock to 10 + 6 = 16 -- under one window
-      // ahead: all absorbed, nothing on the ordinary clock.
+      // The first: 6 members, cost 12: 10 + 12 > 20, refused.  6 s thrown
+      // away: the waste clock at 6, under the window -- all absorbed.
       const mark = s.allParsedLines.length;
       refused('dXb', 6);
       await s.waitForParsedLine(m => m.command === 'FAIL' && m.params[0] === 'BATCH', 10000);
       expect(failsBatch(s, mark).map(m => m.params[1])).toEqual(['MULTILINE_COOLDOWN']);
       expect(await pongWithin(s, 3000), 'before the point: a PING is answered within 3 s').toBe(true);
 
-      // The last: 30 members, cost 60, size 30, refused.  It STARTS below
-      // the window (the clock at 16 - e, e >= 0 the seconds since) and
-      // crosses it: only 20 - (16 - e) = 4 + e of its 30 fit; the rest,
-      // 26 - e, is not absorbed, and that share of its ordinary price --
-      // 60 x (26 - e) / 30, about 52 - 2e s -- lands on the ordinary
-      // clock.  Unless e passed 21 s (it does not: a few seconds), that is
-      // over 10 s: the client is held like a flooder and a PING sent after
-      // it is not answered within 5 s.
+      // The last: 30 members, cost 60, size 30, refused.  Thrown away in
+      // all: 6 + 30 = 36 against a window of 20.  Only 20 - (6 - e) = 14 + e
+      // of it fits (e >= 0, the seconds since); the rest, 16 - e, is over
+      // one window's worth, and that share of its ordinary price -- 60 x
+      // (16 - e) / 30, about 32 - 2e s -- lands on the ordinary clock.
+      // Unless e passed 11 s (it does not: a few seconds) that is over 10 s:
+      // the client is held like a flooder and a PING sent after it is not
+      // answered within 5 s.
       refused('dXc', 30);
       expect(await pongWithin(s, 5000), 'past the point: a PING is not answered within 5 s').toBe(false);
       expect(s.allParsedLines.filter(m => m.command === 'ERROR').map(m => m.raw), 'no ERROR yet').toEqual([]);
@@ -467,4 +496,162 @@ describe('draft/multiline: dead lines', () => {
         'nothing of the refused batches').toEqual([]);
     });
   }, 120000);
+
+  it('11 a client at the top of its meter from delivered batches is not lagged by its first refusal', async () => {
+    await withSetting('MULTILINE_METER_WINDOW', 40, async () => {
+      const chan = uniqueChannel('dl11');
+      const w = await watcher(chan);
+      const s = await sender(chan, 'dl11s');
+      // Two delivered batches of 10 members (20 each): 0 + 20 and 20 + 20
+      // fit the window of 40 -- the meter is full, nothing thrown away.
+      for (const tag of ['dYa', 'dYb']) {
+        const ref = newRef();
+        s.send(`BATCH +${ref} draft/multiline ${chan}`);
+        for (const l of members(ref, chan, tag, 10)) s.send(l);
+        s.send(`BATCH -${ref}`);
+        await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith(`${tag}-09 `), 10000);
+      }
+      // One more, 20 members (cost 40, size 20): refused.  Its 20 s of size
+      // are the first thrown-away input: absorbed whole, nothing on the
+      // ordinary clock -- were the bound read off the meter clock (full),
+      // about 40 s would land there and the PING would wait.
+      const ref = newRef();
+      const mark = s.allParsedLines.length;
+      s.send(`BATCH +${ref} draft/multiline ${chan}`);
+      for (const l of members(ref, chan, 'dYc', 20)) s.send(l);
+      s.send(`BATCH -${ref}`);
+      const fail = await s.waitForParsedLine(m => m.command === 'FAIL' && m.params[0] === 'BATCH', 10000);
+      expect(fail.params[1], fail.raw).toBe('MULTILINE_COOLDOWN');
+      expect(await pongWithin(s, 3000), 'a PING right after the refusal is answered within 3 s').toBe(true);
+      expect(failsBatch(s, mark).map(m => m.raw)).toEqual([fail.raw]);
+      await control(s, w, chan);
+      expect(received(w, chan, 'dYc'), 'nothing of the refused batch').toEqual([]);
+    });
+  }, 120000);
+
+  it('12 the labels of a batch\'s BATCH + and BATCH - lines are each answered', async () => {
+    const chan = uniqueChannel('dl12');
+    const w = await watcher(chan);
+    const s = await plainSender(chan, 'dl12s', ['labeled-response']);
+    w.send(`MODE ${chan} +m`);
+    await w.waitForMode(chan, '+m', 10000);
+    w.send(`MODE ${chan} +v ${s.allParsedLines.find(m => m.command === '001')?.params[0] ?? ''}`);
+    await s.waitForParsedLine(m => m.command === 'MODE' && (m.params[1] ?? '') === '+v', 10000);
+    const lab = (p: string): string => `${p}${uniqueId().slice(0, 4)}`;
+    const answers = (from: number, label: string): IRCMessage[] =>
+      s.allParsedLines.slice(from).filter(m => m.tags.label === label);
+
+    // (a) an empty batch, labelled BATCH +, closed at once: one ACK.
+    let mark = s.allParsedLines.length;
+    const a = lab('d12a');
+    let ref = newRef();
+    s.send(`@label=${a} BATCH +${ref} draft/multiline ${chan}`);
+    s.send(`BATCH -${ref}`);
+    await sync(s);
+    expect(answers(mark, a).map(m => m.command), `${a}: one ACK`).toEqual(['ACK']);
+
+    // (b) BATCH + labelled A, BATCH - labelled B, delivered (no
+    // echo-message: the batch's answer is an ACK): an ACK under B and the
+    // batch's answer under A.
+    mark = s.allParsedLines.length;
+    const bA = lab('d12bA');
+    const bB = lab('d12bB');
+    ref = newRef();
+    s.send(`@label=${bA} BATCH +${ref} draft/multiline ${chan}`);
+    s.send(members(ref, chan, 'd12b', 1)[0]);
+    s.send(`@label=${bB} BATCH -${ref}`);
+    await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('d12b-00 '), 10000);
+    await sync(s);
+    expect(answers(mark, bB).map(m => m.command), `${bB}: one ACK`).toEqual(['ACK']);
+    expect(answers(mark, bA).length, `${bA}: answered once: ${answers(mark, bA).map(m => m.raw).join(' | ')}`).toBe(1);
+
+    // (c) the same, refused (the sender is devoiced in the +m channel):
+    // an ACK under B, the refusal under A.
+    w.send(`MODE ${chan} -v ${s.allParsedLines.find(m => m.command === '001')?.params[0] ?? ''}`);
+    await s.waitForParsedLine(m => m.command === 'MODE' && (m.params[1] ?? '') === '-v', 10000);
+    mark = s.allParsedLines.length;
+    const cA = lab('d12cA');
+    const cB = lab('d12cB');
+    ref = newRef();
+    s.send(`@label=${cA} BATCH +${ref} draft/multiline ${chan}`);
+    s.send(members(ref, chan, 'd12c', 1)[0]);
+    s.send(`@label=${cB} BATCH -${ref}`);
+    await sync(s);
+    await sync(w);   // anything delivered of it has reached the watcher
+    expect(answers(mark, cB).map(m => m.command), `${cB}: one ACK`).toEqual(['ACK']);
+    expect(answers(mark, cA).map(m => m.command), `${cA}: the refusal`).toEqual(['404']);
+    expect(received(w, chan, 'd12c')).toEqual([]);
+  }, 90000);
+
+  it('13 a member with no target fails the batch with MULTILINE_INVALID_TARGET', async () => {
+    const chan = uniqueChannel('dl13');
+    const w = await watcher(chan);
+    const s = await plainSender(chan, 'dl13s');
+    const ref = newRef();
+    const mark = s.allParsedLines.length;
+    s.send(`BATCH +${ref} draft/multiline ${chan}`);
+    s.send(members(ref, chan, 'd13a', 1)[0]);
+    s.send(`@batch=${ref} PRIVMSG`);                  // no target
+    s.send(members(ref, chan, 'd13b', 1)[0]);
+    s.send(`BATCH -${ref}`);
+    await sync(s);
+    await control(s, w, chan);
+    expect(failsBatch(s, mark).map(m => m.params[1]), 'the batch fails').toEqual(['MULTILINE_INVALID_TARGET']);
+    expect(s.allParsedLines.slice(mark).filter(m => m.command === '411').map(m => m.raw), 'no 411').toEqual([]);
+    expect(received(w, chan, 'd13a').concat(received(w, chan, 'd13b')), 'nothing delivered').toEqual([]);
+  }, 60000);
+
+  it('14 an oper\'s batch keeps its blank line', async () => {
+    const chan = uniqueChannel('dl14');
+    const w = await watcher(chan);
+    const o = await createClientOnServer(PRIMARY_SERVER);
+    clients.push(o);
+    await o.capLs();
+    await o.capReq(['batch', 'draft/multiline', 'message-tags']);
+    o.capEnd();
+    o.register(uniqueNick('dl14o'));
+    await o.waitForNumeric('001', 15000);
+    o.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+    await o.waitForNumeric('381', 20000);
+    o.send(`JOIN ${chan}`);
+    await o.waitForJoin(chan, undefined, 10000);
+    const ref = newRef();
+    const mark = o.allParsedLines.length;
+    o.send(`BATCH +${ref} draft/multiline ${chan}`);
+    o.send(`@batch=${ref} PRIVMSG ${chan} :d14-00 first`);
+    o.send(`@batch=${ref} PRIVMSG ${chan} :`);
+    o.send(`@batch=${ref} PRIVMSG ${chan} :d14-01 third`);
+    o.send(`BATCH -${ref}`);
+    const end = await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('d14-01 '), 10000);
+    const inner = w.allParsedLines.filter(m => m.command === 'PRIVMSG' && m.tags.batch && m.tags.batch === end.tags.batch);
+    expect(inner.map(m => m.params[1]), 'the three lines, the blank one included').toEqual(['d14-00 first', '', 'd14-01 third']);
+    expect(o.allParsedLines.slice(mark).filter(m => m.command === '412' || m.command === 'FAIL').map(m => m.raw), 'no 412, no FAIL').toEqual([]);
+  }, 60000);
+
+  it('15 the server withdrawing draft/multiline fails an open batch before its CAP DEL', async () => {
+    const chan = uniqueChannel('dl15');
+    const w = await watcher(chan);
+    const s = await plainSender(chan, 'dl15s', ['cap-notify']);
+    const ref = newRef();
+    const mark = s.allParsedLines.length;
+    try {
+      s.send(`BATCH +${ref} draft/multiline ${chan}`);
+      s.send(members(ref, chan, 'd15a', 1)[0]);
+      await sync(s);
+      oper.send('SET CAP_draft_multiline FALSE');
+      await s.waitForLine(/ CAP \S+ DEL :.*draft\/multiline/, 10000);
+      for (const l of members(ref, chan, 'd15b', 2)) s.send(l);
+      s.send(`BATCH -${ref}`);
+      await control(s, w, chan);
+    } finally {
+      oper.send('RESET CAP_draft_multiline');
+      await sync(oper);
+    }
+    const seen = s.allParsedLines.slice(mark)
+      .filter(m => (m.command === 'FAIL' && m.params[0] === 'BATCH') || (m.command === 'CAP' && m.params[1] === 'DEL'))
+      .map(m => (m.command === 'CAP' ? 'CAP DEL' : `FAIL ${m.params[1]}`));
+    expect(seen, 'the FAIL, then the CAP DEL').toEqual(['FAIL MULTILINE_INVALID', 'CAP DEL']);
+    expectInvalidNaming(failsBatch(s, mark)[0], ref);
+    expect(received(w, chan, 'd15a').concat(received(w, chan, 'd15b')), 'nothing delivered').toEqual([]);
+  }, 60000);
 });
