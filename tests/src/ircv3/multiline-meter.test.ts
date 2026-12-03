@@ -18,7 +18,10 @@ import { setFeature } from '../helpers/trim-stats.js';
  * tags included, no CR LF).  Admitted when there is no debt or debt + price
  * <= window, and then charged to both clocks; else refused whole with
  * `FAIL BATCH MULTILINE_COOLDOWN <wait>` under the batch's label, nothing
- * delivered, nothing charged.  No refusal for rate at BATCH +.
+ * delivered.  A refused batch is charged by its SIZE (one second per 120
+ * bytes of each member as sent, at least one) to the connection's clock,
+ * that charge made before the wait is named, so the wait includes it.  No
+ * refusal for rate at BATCH +.
  *
  * Every sender is on port 6675 (class RequireSASL, the default fake lag
  * 2 and 120) logged in by SASL: port 6667's class has no fake lag, so
@@ -55,6 +58,12 @@ function members(ref: string, chan: string, tag: string, n: number): string[] {
 /** The batch's price: the sum of its members' costs. */
 function batchCost(lines: string[]): number {
   return lines.reduce((n, l) => n + memberCost(l), 0);
+}
+
+/** What a batch that is thrown away costs: its members' size, one second
+ * per 120 bytes of each, at least one. */
+function batchSize(lines: string[]): number {
+  return lines.reduce((n, l) => n + Math.max(1, Math.floor(Buffer.byteLength(l) / 120)), 0);
 }
 
 const newRef = (): string => `mm${uniqueId().slice(0, 6)}`;
@@ -180,7 +189,7 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
    * its BATCH -: the MULTILINE_COOLDOWN FAIL must come after the close.
    * Returns the FAIL and the batch's price. */
   async function expectRefusedAtClose(c: RawSocketClient, chan: string, tag: string, n: number,
-                                      label?: string): Promise<{ fail: IRCMessage; cost: number; wait: number }> {
+                                      label?: string): Promise<{ fail: IRCMessage; cost: number; size: number; wait: number; closed: number; seen: number }> {
     const ref = newRef();
     const lines = members(ref, chan, tag, n);
     const mark = c.allParsedLines.length;
@@ -189,10 +198,12 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
     await sync(c);
     const early = c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL');
     expect(early.map(m => m.raw), `${tag}: nothing refused the batch before its BATCH -`).toEqual([]);
+    const closed = Date.now();
     c.send(`BATCH -${ref}`);
     const fail = await c.waitForParsedLine(m => m.command === 'FAIL' && m.params[0] === 'BATCH', 10000);
+    const seen = Date.now();
     expect(fail.params[1], `${tag}: ${fail.raw}`).toBe('MULTILINE_COOLDOWN');
-    return { fail, cost: batchCost(lines), wait: parseInt(fail.params[2], 10) };
+    return { fail, cost: batchCost(lines), size: batchSize(lines), wait: parseInt(fail.params[2], 10), closed, seen };
   }
 
   beforeAll(async () => {
@@ -247,19 +258,30 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
       const chan = uniqueChannel('mm2');
       const w = await watcher(chan);
       const s = await sender(chan, 'mm2s');
-      // 10 members x 2 s = 20: fits an empty meter (0 + 20 <= 40).
+      // 10 members x 2 s = 20: fits an empty meter (0 + 20 <= 40), charged
+      // to both clocks at its close (t0).
+      const sentFirst = Date.now();
       const first = sendBatch(s.c, chan, 'm2a', 10);
       expect(first.cost).toBe(20);
       await expectDelivered(w, chan, 'm2a', 10);
-      // 15 members x 2 s = 30: about 20 + 30 > 40, refused; wait about 10.
+      const firstSeen = Date.now();
+      // 15 members x 2 s = 30, size 15 (1 s each).  At its close (e whole
+      // seconds after t0) the debt is 20 - e and 20 - e + 30 > 40: refused.
+      // Its size is charged first, to the connection's clock: 20 - e + 15 =
+      // 35 - e (under the window), so the wait is 35 - e + 30 - 40 = 25 - e.
       const r = await expectRefusedAtClose(s.c, chan, 'm2b', 15);
-      expect(r.cost).toBe(30);
-      expect(r.wait, r.fail.raw).toBeGreaterThanOrEqual(1);
-      expect(r.wait, r.fail.raw).toBeLessThanOrEqual(40);
+      expect([r.cost, r.size]).toEqual([30, 15]);
+      // e is at least the whole seconds between the first batch's delivery
+      // and this close, at most those between its sending and the FAIL.
+      const eLow = Math.floor(Math.max(0, r.closed - firstSeen) / 1000);
+      const eHigh = Math.ceil((r.seen - sentFirst) / 1000);
+      expect(r.wait, `${r.fail.raw} (e in ${eLow}..${eHigh})`).toBeGreaterThanOrEqual(20 + 15 + 30 - 40 - eHigh);
+      expect(r.wait, `${r.fail.raw} (e in ${eLow}..${eHigh})`).toBeLessThanOrEqual(20 + 15 + 30 - 40 - eLow);
       await sleep(3000);
       expect(received(w, chan, 'm2b').map(m => m.raw), 'nothing of the refused batch').toEqual([]);
-      // The same batch, sent once the wait has passed, is delivered.
-      await sleep(Math.max(0, (r.wait + 1) * 1000 - 3000));
+      // The same batch, sent once the wait has passed, is delivered (the
+      // debt is then 35 - e - (26 - e) = 9: 9 + 30 <= 40).
+      await sleep(Math.max(0, (r.wait + 1) * 1000 - (Date.now() - r.seen)));
       const again = sendBatch(s.c, chan, 'm2c', 15);
       expect(again.cost).toBe(30);
       await expectDelivered(w, chan, 'm2c', 15);
@@ -327,11 +349,10 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
 
   it('a batch the channel refuses is not charged', async () => {
     // Window 33.  A 10-member batch costs 20 (10 x 2 s); its size alone is
-    // 10 s (one per member: what a later task charges a refused batch to the
-    // connection).  The +m refusal charged nothing (or its 10 s of size):
-    // the second batch fits, 0 (or 10) + 20 <= 33.  Had the refused batch
-    // been charged its 20, the second would meet 20 + 20 - t > 33 (t, the
-    // seconds between the two, under 7) and be refused.
+    // 10 s (one per member), what a refused batch is charged, to the
+    // connection's clock.  So the second batch fits, 10 + 20 <= 33.  Had the
+    // refused batch been charged its 20, the second would meet 20 + 20 - t
+    // > 33 (t, the seconds between the two, under 7) and be refused.
     await withWindow(33, async () => {
       const chan = uniqueChannel('mm6');
       const w = await watcher(chan);
@@ -352,8 +373,8 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
       expect(Date.now() - t0, 'the two batches within 6 s').toBeLessThan(6000);
       expect(received(w, chan, 'm6a').map(m => m.raw), 'nothing of the refused batch').toEqual([]);
       // The meter is live: a third 10-member batch at once meets the second's
-      // 20 (plus the refused batch's 10 of size, later) and is refused at its
-      // close.
+      // 20 (on the connection's clock, after the refused batch's 10 of size)
+      // and is refused at its close.
       const r = await expectRefusedAtClose(s.c, chan, 'm6c', 10);
       expect(r.wait, r.fail.raw).toBeGreaterThanOrEqual(1);
     });
@@ -376,7 +397,33 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
       await sync(s.c);
       const labelled = s.c.allParsedLines.slice(mark).filter(m => m.tags.label === label).map(m => m.raw);
       expect(labelled, 'the FAIL is the label\'s one answer').toEqual([r.fail.raw]);
+      await sync(w);   // anything delivered of the refused batch has reached the watcher
       expect(received(w, chan, 'm7b').map(m => m.raw), 'nothing of the refused batch').toEqual([]);
+    });
+  }, 90000);
+
+  it('the meter is judged before the channel\'s own refusals', async () => {
+    await withWindow(40, async () => {
+      const chan = uniqueChannel('mm8');
+      const w = await watcher(chan);
+      const s = await sender(chan, 'mm8s');
+      // 20 members x 2 s = 40 fills the window.
+      const fill = sendBatch(s.c, chan, 'm8a', 20);
+      expect(fill.cost).toBe(40);
+      await expectDelivered(w, chan, 'm8a', 20);
+      // +m: the channel would refuse the next batch too (404).  It does not
+      // fit the meter either (about 40 + 10 > 40): the meter's refusal is
+      // the one sent.
+      w.send(`MODE ${chan} +m`);
+      await s.c.waitForMode(chan, '+m', 10000);
+      const mark = s.c.allParsedLines.length;
+      const r = await expectRefusedAtClose(s.c, chan, 'm8b', 5);
+      expect(r.cost).toBe(10);
+      await sync(s.c);
+      expect(s.c.allParsedLines.slice(mark).filter(m => m.command === '404').map(m => m.raw),
+        'no channel refusal').toEqual([]);
+      await sync(w);
+      expect(received(w, chan, 'm8b').map(m => m.raw), 'nothing of the refused batch').toEqual([]);
     });
   }, 90000);
 

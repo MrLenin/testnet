@@ -219,11 +219,8 @@ describe('multiline dead-batch swallowing', () => {
     w.clearRawBuffer();
     s.send(`@batch=:x PRIVMSG ${channel} :leaked ${leakId}`);
     s.send('BATCH -:x');
-    // The closing BATCH -:x names no open batch and its reference is refused
-    // again by the reference check: a second INVALID_REFTAG *.
-    const closeFail = await failBatch(s);
-    expect(closeFail.params, 'what BATCH -:x gets')
-      .toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+    // The closing BATCH -:x names no open batch: a dead line, dropped
+    // quietly (batch meter, dead lines) -- no FAIL.
     const okId = uniqueId();
     s.send(`PRIVMSG ${channel} :control ${okId}`);
     await w.waitForParsedLine(
@@ -238,7 +235,6 @@ describe('multiline dead-batch swallowing', () => {
       s.allParsedLines.slice(mark).filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH').map(m => m.params),
       'every FAIL BATCH the sender got'
     ).toEqual([
-      ['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag'],
       ['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag'],
     ]);
   });
@@ -256,14 +252,18 @@ describe('multiline dead-batch swallowing', () => {
     expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
   });
 
-  it('T5b draft/multiline in use: a reference sent as a trailing parameter with a space is refused INVALID_REFTAG *', async () => {
+  it('T5b draft/multiline in use: the end of a batch whose reference is sent as a trailing parameter with a space is dropped quietly', async () => {
     const s = await mk('dbt5b', [
       'batch', 'server-time', 'message-tags', 'draft/multiline',
     ]);
     s.clearRawBuffer();
+    const mark = s.allParsedLines.length;
     s.send('BATCH :-a b');
-    const fail = await failBatch(s);
-    expect(fail.params).toEqual(['BATCH', 'INVALID_REFTAG', '*', 'Invalid batch reference tag']);
+    // It names no open batch: a dead line (batch meter, dead lines), no FAIL.
+    const token = `t5b${uniqueId().slice(0, 6)}`;
+    s.send(`PING :${token}`);
+    await s.waitForParsedLine(m => m.command === 'PONG' && m.params.includes(token), 10000);
+    expect(s.allParsedLines.slice(mark).filter(m => m.command === 'FAIL').map(m => m.raw)).toEqual([]);
   });
 
   /* Only printable ASCII (0x21-0x7e) is echoed: a reference or type holding
