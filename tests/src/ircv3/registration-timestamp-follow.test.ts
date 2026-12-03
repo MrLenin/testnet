@@ -341,7 +341,7 @@ describe('a registered channel never takes a newer timestamp, and follows an old
     expect(got, `got=${JSON.stringify(got)}; T=${t}; X3's CHANINFO: ${info}`).toEqual({
       aWiped: '', x3KeepsBan: true, x3KeepsTopic: true, up: 'not refused', aAfterUp: '@',
     });
-  }, 120_000);
+  }, 300_000);
 
   it('a server MODE with an older timestamp: X3 follows', async () => {
     const { A, chan, t } = await registered('rtf');

@@ -35,7 +35,7 @@ import { SLOT, connectClient, ownNick } from '../helpers/s2s-wire.js';
 import { assertBedLinks, withX3Down, x3SavedChannelTs } from '../helpers/bed-control.js';
 import {
   adminClient, hubClient, registerChannel, unregisterChannel, channelTs, nickPrefix,
-  x3Cmd, x3ServerNumeric, x3Wire, type Cleanup,
+  x3Cmd, x3ServerNumeric, x3Wire, botNumeric, readBurst, type Cleanup,
 } from '../helpers/registered-channel.js';
 import { CH_CAPS, say, history } from '../helpers/chathistory-bed.js';
 
@@ -95,24 +95,6 @@ async function fakeWithUsers(users: number, opts: { holdBurst?: boolean } = {}):
   const us = Array.from({ length: users }, () => fake.introduceUser(uniqueNick('rlf').slice(0, 15)));
   if (!opts.holdBurst) await fake.roundTrip();
   return { fake, us };
-}
-
-/** The P10 numeric of the bot `nick` (one of X3's), from the hub's burst to
- * a fake leaf, which is linked and squit again.  Not while a case's own
- * fake leaf is linked: this one has the same name and drops it. */
-async function botNumeric(nick: string): Promise<string> {
-  const fake = await linkFakeServer({});
-  try {
-    for (const raw of fake.lines) {
-      const w = raw.replace(/^@\S+ /, '').split(' ');
-      if (w[1] !== 'N' || (w[2] ?? '').toLowerCase() !== nick.toLowerCase()) continue;
-      const i = w.findIndex((x, k) => k > 2 && x.startsWith(':'));
-      if (i > 3) return w[i - 1];
-    }
-    throw new Error(`${nick} is not in the hub's burst`);
-  } finally {
-    await fake.squit();
-  }
 }
 
 /** The registration's cleanup: unsuspended (if it was suspended) and
@@ -188,32 +170,6 @@ async function x3Lines(chan: string, from: string): Promise<string[]> {
 }
 
 const tokOf = (line: string): string => line.split(' ')[1] ?? '';
-
-/** A BURST line, read: its timestamp, its mode word ('' when none), and the
- * status each member holds -- a member without a `:` suffix holds the
- * status of the one before it (P10). */
-function readBurst(line: string): { ts: number; modeWord: string; status: Map<string, string> } {
-  const w = line.split(' ');
-  const status = new Map<string, string>();
-  let modeWord = '';
-  for (let i = 4; i < w.length; i++) {
-    const x = w[i];
-    if (x.startsWith('+')) {
-      modeWord = x;
-      for (const ch of x) if ('klAU'.includes(ch)) i++;   // their parameters
-    } else if (x.startsWith('%')) {
-      break;   // bans to the end
-    } else {
-      let cur = '';
-      for (const e of x.split(',')) {
-        const [num, st] = e.split(':');
-        if (st !== undefined) cur = st.replace(/\d+/g, 'o');
-        status.set(num, cur);
-      }
-    }
-  }
-  return { ts: Number(w[3]), modeWord, status };
-}
 
 /** Restart-case setup: A registers `chan` (S) and stores a public key; A
  * says a line; A leaves.  Returns S and the stored key/value. */

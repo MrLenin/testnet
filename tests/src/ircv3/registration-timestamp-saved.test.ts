@@ -97,6 +97,11 @@ describe('the saved timestamp of a registration (channel_ts)', () => {
     await unregisterChannel(w.c, b);
   }, 300_000);
 
+  // A stays in the channel, so the network keeps it at S across the restart
+  // and the capture at X3's next link would save the same number even if
+  // the key were never read back: this case shows the key is kept, not that
+  // it is read.  registration-timestamp-link case 1 (the channel absent at
+  // X3's link, burst by X3 with the saved timestamp) is what proves the read.
   it.runIf(NORMAL && RESTART)('the saved timestamp survives an orderly X3 restart', async () => {
     const chan = `#rt-${uniqueId()}`;
     const w = await adminClient(cleanup, CAPS);

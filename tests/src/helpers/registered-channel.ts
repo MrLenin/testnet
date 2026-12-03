@@ -1,7 +1,8 @@
 /**
  * Helpers for tests of a REGISTERED channel on the bed: ChanServ commands,
  * REGISTER / UNREGISTER as the services admin, the channel timestamp the
- * network holds, X3's own P10 numeric and the lines X3 sent the stock slot.
+ * network holds, X3's own P10 numeric and a bot's, the lines X3 sent the
+ * stock slot, and a BURST line read member by member.
  *
  * x3Cmd, hubClient, adminClient, registerChannel and unregisterChannel are
  * exported copies of the file-local helpers of
@@ -159,6 +160,50 @@ export async function x3ServerNumeric(): Promise<string> {
   } finally {
     await fake.squit();
   }
+}
+
+/** The P10 numeric of the bot `nick` (one of X3's), from the hub's burst to
+ * a fake leaf, which is linked and squit again.  Not while a case's own
+ * fake leaf is linked: this one has the same name and drops it. */
+export async function botNumeric(nick: string): Promise<string> {
+  const fake = await linkFakeServer({});
+  try {
+    for (const raw of fake.lines) {
+      const w = raw.replace(/^@\S+ /, '').split(' ');
+      if (w[1] !== 'N' || (w[2] ?? '').toLowerCase() !== nick.toLowerCase()) continue;
+      const i = w.findIndex((x, k) => k > 2 && x.startsWith(':'));
+      if (i > 3) return w[i - 1];
+    }
+    throw new Error(`${nick} is not in the hub's burst`);
+  } finally {
+    await fake.squit();
+  }
+}
+
+/** A BURST line, read: its timestamp, its mode word ('' when none), and the
+ * status each member holds -- a member without a `:` suffix holds the
+ * status of the one before it (P10). */
+export function readBurst(line: string): { ts: number; modeWord: string; status: Map<string, string> } {
+  const w = line.split(' ');
+  const status = new Map<string, string>();
+  let modeWord = '';
+  for (let i = 4; i < w.length; i++) {
+    const x = w[i];
+    if (x.startsWith('+')) {
+      modeWord = x;
+      for (const ch of x) if ('klAU'.includes(ch)) i++;   // their parameters
+    } else if (x.startsWith('%')) {
+      break;   // bans to the end
+    } else {
+      let cur = '';
+      for (const e of x.split(',')) {
+        const [num, st] = e.split(':');
+        if (st !== undefined) cur = st.replace(/\d+/g, 'o');
+        status.set(num, cur);
+      }
+    }
+  }
+  return { ts: Number(w[3]), modeWord, status };
 }
 
 /** The lines X3 (server numeric `numeric`) sent the stock slot since

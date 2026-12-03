@@ -91,16 +91,21 @@ describe('the bed staging helpers', () => {
     })()).has(LEAF_NAME)).toBe(true);
   }, 300_000);
 
-  it.runIf(RESTART)('x3SavedChannelTs is null for a registration without the key', async () => {
+  it.runIf(RESTART)("x3SavedChannel finds a fresh registration's record and reads its channel_ts: null without the key, the channel's timestamp with it", async () => {
     const chan = `#bst-${uniqueId()}`;
     const w = await adminClient(cleanup, CAPS);
     cleanup.push(() => unregisterChannel(w.c, chan));   // tolerates "not registered"
     await joinChannel(w, chan);
     await registerChannel(w, chan);
-    // today's X3 saves no channel_ts: the record is there, the key is not
+    const hubTs = await channelTs(w.c, chan);
+    expect(hubTs, `the hub knows ${chan}`).not.toBeNull();
+    // The record is there either way.  An X3 without the saved-timestamp work
+    // (the bed's) writes no channel_ts: null.  An X3 with it captures the
+    // channel's timestamp at REGISTER: that number.
     const saved = await x3SavedChannel(chan.toUpperCase());
     expect(saved.recordFound, 'the registration is in the saved database').toBe(true);
-    expect(saved.ts, 'no channel_ts key').toBeNull();
+    console.log(`[bed-staging] channel_ts of a fresh registration: ${saved.ts === null ? 'no key (null path)' : `${saved.ts} (number path)`}; hub ${hubTs}`);
+    if (saved.ts !== null) expect(saved.ts, "channel_ts is the channel's timestamp on the hub").toBe(hubTs);
     expect((await x3SavedChannel(`#nobody-${uniqueId()}`)).recordFound, 'a never-registered name').toBe(false);
     await unregisterChannel(w.c, chan);
   }, 300_000);

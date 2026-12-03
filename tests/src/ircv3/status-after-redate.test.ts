@@ -12,7 +12,9 @@
  * six to a line, stamped with the channel's current timestamp.  A channel X3
  * never re-dated is left alone.  After a re-date an ordinary relink whose
  * members all hold no status gets automode too: the stated false positive,
- * pinned by the third case.  (registration-timestamp design, rule 9, the
+ * pinned by the third case.  A server that splits before its end of burst
+ * leaves no marks behind: its lines are not judged with a later server's
+ * (the fourth case).  (registration-timestamp design, rule 9, the
  * direction X3 cannot see; X3 Task 6.)
  *
  * Bed: X3 (bot nick X3) links to the stock server, which links to the hub.
@@ -26,13 +28,17 @@
  * channel registered here is unsuspended and unregistered again by its own
  * case, every client closed, GOD turned off again; no KILL.
  *
- * Gate: every case splits the leaf (withLeafSplit), so the file runs only
- * with RUN_RESTART_TESTS=1, alone, under the bed lock.  afterAll: the bed's
- * links are whole.
+ * The fourth case links fake leaves (`fuzz.fractalrealities.net`) to the hub
+ * instead of splitting the leaf; each is squit again by the case.
+ *
+ * Gate: the first three cases split the leaf (withLeafSplit), so the file
+ * runs only with RUN_RESTART_TESTS=1, alone, under the bed lock.  afterAll:
+ * the bed's links are whole.
  */
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { RawSocketClient, X3Client, SECONDARY_SERVER, X3_ADMIN, uniqueId, uniqueNick } from '../helpers/index.js';
 import { assertBedLinks, withLeafSplit } from '../helpers/bed-control.js';
+import { linkFakeServer, p10b64 } from '../helpers/fake-server.js';
 import {
   adminClient, hubClient, registerChannel, unregisterChannel, channelTs, nickPrefix,
   x3Cmd, x3ServerNumeric, x3Wire, type Cleanup,
@@ -43,6 +49,7 @@ const CAPS = ['batch'];
 const X3 = 'X3';
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const escRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const nowSec = (): number => Math.floor(Date.now() / 1000);
 
 const cleanup: Cleanup = [];
 afterEach(async () => {
@@ -309,6 +316,61 @@ describe.runIf(RESTART)('after X3 re-dated a channel, users a relinking server b
     console.log(`[case 3] S=${s}; X3 at the re-date: ${marker.join(' | ')}; X3 after the heal: ${x3.join(' | ')}`);
     expect(got, `got=${JSON.stringify(got)}; S=${s}; X3 at the re-date: ${marker.join(' | ')}; X3 after the heal: ${x3.join(' | ')}`).toEqual({
       a: '@', aOppedByX3: true, b: '', ts: s, x3OnlyStatusModes: true,
+    });
+  }, 400_000);
+
+  it('a server that split before its end of burst leaves no marks: a later server\'s member with access, without status, gets their automode', async () => {
+    const chan = `#sar-${uniqueId()}`;
+    const admin = await adminClient(cleanup, CAPS);
+    const state = { suspended: false };
+    dropRegistration(admin, chan, state);
+    const A = await leafClient('sara', true);
+    const U = await hubClient(cleanup, 'saru', CAPS);
+    const s = await registeredOnLeaf(admin, A, chan);
+    await suspend(admin, chan, state);
+    await emptied(admin, chan, [A], A);
+    const marker = await recreatedOnHub(U, chan, s);   // X3 re-dates the channel
+    await unsuspend(admin, chan, state);
+    expect(await waitPrefix(U.c, chan, X3, '@', 10000), 'precondition: ChanServ is back').toBe('@');
+
+    // A first fake leaf sends one BURST line for the channel in which its
+    // member carries op (at S: the hub keeps the status and relays it), and
+    // is squit before its end of burst.
+    const f1 = await linkFakeServer({ holdBurst: true });
+    cleanup.push(() => f1.squit());
+    const op = f1.introduceUser(uniqueNick('sarf').slice(0, 15));
+    f1.send(`${f1.numeric} B ${chan} ${s} ${op.numeric}:o`);
+    await f1.roundTrip();
+    expect(await waitPrefix(U.c, chan, op.nick, '@', 10000), "precondition: the first fake leaf's member is opped in the channel").toBe('@');
+    expect(f1.isFinished, 'precondition: the first fake leaf has not ended its burst').toBe(false);
+    await f1.squit();
+    expect(await waitPrefix(U.c, chan, op.nick, '', 10000), "precondition: the first fake leaf's member is gone with it").toBe('');
+
+    // A second fake leaf brings a member logged in to the registrant's
+    // account (the channel's owner), without status, and ends its burst.
+    await sleep(2000);   // X3's lines from here on are the heal's (since() looks back 1 s)
+    const heal = since();
+    const healFrom = U.c.allLines.length;
+    const f2 = await linkFakeServer({ holdBurst: true });
+    cleanup.push(() => f2.squit());
+    const g = { nick: uniqueNick('sarg').slice(0, 15), numeric: `${f2.numeric}${p10b64(0, 3)}` };
+    f2.send(`${f2.numeric} N ${g.nick} 1 ${nowSec()} fz fuzz.example +ir ${X3_ADMIN.account} B]AAAB ${g.numeric} :fake user`);
+    f2.send(`${f2.numeric} B ${chan} ${s} ${g.numeric}`);
+    f2.finish();
+    await f2.roundTrip();
+    await waitPrefix(U.c, chan, g.nick, '@', 15000);
+    await sleep(2000);
+    const x3 = await x3Lines(chan, heal);
+    const got = {
+      g: await nickPrefix(U.c, chan, g.nick),
+      gOppedByX3: x3Opped(U.c, chan, g.nick, healFrom),
+      ts: await channelTs(U.c, chan),
+      x3Lines: x3.length,
+      x3OnlyStatusModes: x3.length > 0 && onlyStatusModes(x3, s),
+    };
+    console.log(`[case 4] S=${s}; X3 at the re-date: ${marker.join(' | ')}; X3 after the second leaf's end of burst: ${x3.join(' | ')}`);
+    expect(got, `got=${JSON.stringify(got)}; S=${s}; X3 at the re-date: ${marker.join(' | ')}; X3 after the heal: ${x3.join(' | ')}`).toEqual({
+      g: '@', gOppedByX3: true, ts: s, x3Lines: 1, x3OnlyStatusModes: true,
     });
   }, 400_000);
 });
