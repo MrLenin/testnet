@@ -49,15 +49,19 @@ One allowance is added to the limit of the post-append check
 (`recvq_cap()` = `recvq_normal()` + `batch_room()`, `ircd/s_bsd.c`): room
 for ONE client batch while one is in flight -- open, its `BATCH +` waiting
 in the queue (`batch_opener_waits()`, one scan of the queue when it is
-over the normal size), or its tail live (a batch that ended without being
-carried out, its remaining lines still arriving). The room is the largest
-batch the kind's own `max-lines` allows on the wire: multiline
-`MULTILINE_MAX_LINES x 609 + 363` (61,263 at the defaults), the metadata
-batch `METADATA_BATCH_MAX_LINES x 586 + 210` (58,810; before registration
-only inside the window of its `before-connect` token). When both kinds are
-in flight the room is the larger, never the sum. With no batch in flight
-the normal size applies, whatever capabilities are negotiated. The read
-gate is unchanged.
+over the normal size), or its tail live (a batch that stopped before its
+`BATCH -` or was refused at its opening, its remaining lines still
+arriving; one refused or ended at its `BATCH -` starts no tail). The room
+is the largest batch a kind's own `max-lines` allows on the wire:
+multiline `MULTILINE_MAX_LINES x 609 + 363` (61,263 at the defaults), the
+metadata batch `METADATA_BATCH_MAX_LINES x 586 + 210` (58,810; before
+registration only inside the window of its `before-connect` token).
+Whichever kind is in flight, the room is the larger over every kind the
+client may send (and the kind of a live tail), never the sum
+(`batch_meter_room_in_flight()`): a client that keeps what it has sent
+within one batch of the largest size it may send stays within it. With
+no batch in flight the normal size applies, whatever capabilities are
+negotiated. The read gate is unchanged.
 
 Line handling details:
 
@@ -177,9 +181,9 @@ five commands and then one every two seconds.
   the larger debt plus the price is within the kind's window
   (`MULTILINE_METER_WINDOW` 360, `METADATA_BATCH_METER_WINDOW` 600), and
   charged to both clocks; else refused whole with `FAIL BATCH
-  MULTILINE_COOLDOWN` / `METADATA_BATCH_COOLDOWN <seconds>`. There is no
-  refusal for rate at `BATCH +` (`BATCH_RATE_LIMIT` counts openings) and
-  no flat charge at the close.
+  MULTILINE_COOLDOWN` / `METADATA_BATCH_COOLDOWN <seconds>`. The meter
+  never refuses an opening (`BATCH_RATE_LIMIT` does, with
+  `RATE_LIMIT_EXCEEDED`), and there is no flat charge at the close.
 - **Thrown-away input** -- the members of a batch that is not carried out
   (failed, timed out, replaced, dropped with its capability, refused) and
   dead lines (a line tagged with a reference that is not the open batch's,
@@ -190,7 +194,9 @@ five commands and then one every two seconds.
   cannot absorb within one window goes on `cli_since` at the ordinary
   price (`ml_batch_charge_dead()`, `md_batch_charge_dead()`, the dead-line
   branch of `parse_client()`), so a client that keeps throwing input away
-  is lagged and in the end flooded off like any other. The full account:
+  is lagged and in the end flooded off like any other; before
+  registration nothing goes on `cli_since` (no line is fake-lagged
+  there). The full account:
   `docs/features/multiline.md`, "What feeds the debt".
 - **Shunned clients** have their commands dropped (`ircd/parse.c:1645`)
   before the charge point, so shunned traffic costs nothing on the clock.
