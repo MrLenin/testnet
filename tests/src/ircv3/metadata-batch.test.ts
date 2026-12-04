@@ -122,6 +122,7 @@ async function resetSettings(oper: RawSocketClient): Promise<void> {
   oper.send('RESET CLIENT_BATCH_TIMEOUT');
   oper.send('RESET METADATA_BATCH_METER_WINDOW');
   oper.send('RESET METADATA_MAX_SUBS');
+  oper.send('RESET MULTILINE_METER_WINDOW');
   await operSyncOf(oper);
 }
 
