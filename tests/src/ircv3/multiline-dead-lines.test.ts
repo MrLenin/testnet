@@ -210,7 +210,7 @@ describe('draft/multiline: dead lines', () => {
       for (const l of members(first, chan, 'd1a', 2)) s.send(l);
       s.send(`BATCH -${first}`);
       await w.waitForParsedLine(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('d1a-01 '), 10000);
-      await sleep(3000);   // past any cooldown an older build puts after a batch
+      await sleep(3000);   // a pause only: no cooldown follows a batch (the meter judges each at its close)
 
       const mark = s.allParsedLines.length;
       const ref = newRef();

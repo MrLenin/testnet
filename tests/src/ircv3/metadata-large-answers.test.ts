@@ -13,8 +13,11 @@
  *    send queue) is answered whole to a client that reads at a normal pace:
  *    100 761 lines in one top-level -set batch, nothing else among them, and the
  *    client stays connected.  The five batches that store the 500 keys are those full
- *    batches (each waits out the metadata batch cooldown the server reports
- *    with FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>).  A hard pin;
+ *    batches.  Each is judged by the metadata batch meter at its close; a
+ *    batch the meter refuses is answered FAIL BATCH METADATA_BATCH_COOLDOWN
+ *    <seconds> after its BATCH -, and the case waits that long and sends it
+ *    again (on port 6667, class Users, every price is 0, so none is
+ *    expected).  A hard pin;
  *  - a client reading at a normal pace signs on holding those 500 keys and
  *    lists them with METADATA * LIST; a client that reads continuously
  *    through a small receive window (SO_RCVBUF 8192, 32768, 65536 asked,
@@ -60,7 +63,7 @@
  * Settings changed and put back in afterAll (every RESET sent first, then
  * each read back with GET): METADATA_MAX_KEYS (500 here; the batch's SETs
  * need it), CONNEXIT_NOTICES (on here, so the oper sees an exit and its
- * reason), METADATA_BATCH_COOLDOWN_DISCOUNT (lowered, see COOLDOWN_DISCOUNT).
+ * reason).  The meter has no setting to lower: nothing about it is changed.
  * The account is a fresh Keycloak user; its keys are cleared and
  * the user deleted in afterAll.  The clearing client could itself be dropped
  * by the sign-on burst it would receive, so it asks for no metadata
@@ -94,15 +97,12 @@ const value = (i: number): string =>
 
 /* What one SET line adds to max-bytes: "METADATA" (8) + " *" (2) + " SET" (4)
  * + " mla.k000" (9) + " " + the value (281) = 304; 100 lines = 30400 bytes,
- * within METADATA_BATCH_MAX_BYTES (32768); the cooldown after each is
- * (2 + 30400/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100 s: 118 s at the
- * default discount of 50, which would make the five batches wait about
- * eight minutes; beforeAll lowers the discount to COOLDOWN_DISCOUNT for the
- * run (the case waits out whatever the server reports), afterAll puts it
- * back. */
-// 2 s after each batch: (2 + 30400/128) x 1 / 100.  A cooldown that rounded to
-// 0 would start none and the waits below would simply not happen.
-const COOLDOWN_DISCOUNT = 1;
+ * within METADATA_BATCH_MAX_BYTES (32768).  A batch's price is what its
+ * lines would cost sent alone, charged to the metadata meter at the close;
+ * the class of port 6667 has no fake lag, so the price is 0 there and the
+ * meter admits all five batches at once.  Should it refuse one, the FAIL
+ * names the wait (including the refused batch's charge by size) and the
+ * case waits it out. */
 const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
 
 /** The continuous-reader cases: the receive buffer asked for (the kernel
@@ -444,8 +444,6 @@ describe('metadata: large answers against a client send queue', () => {
     oper = await hubOper();
     oper.send(`SET METADATA_MAX_KEYS ${KEY_COUNT}`);
     expect(await getFeature(oper, 'METADATA_MAX_KEYS'), 'setup: METADATA_MAX_KEYS').toBe(String(KEY_COUNT));
-    oper.send(`SET METADATA_BATCH_COOLDOWN_DISCOUNT ${COOLDOWN_DISCOUNT}`);
-    expect(await getFeature(oper, 'METADATA_BATCH_COOLDOWN_DISCOUNT'), 'setup: the discount').toBe(String(COOLDOWN_DISCOUNT));
     oper.send('SET CONNEXIT_NOTICES TRUE');
     expect(await getFeature(oper, 'CONNEXIT_NOTICES'), 'setup: CONNEXIT_NOTICES').toBe('TRUE');
     oper.send(`MODE ${oper.allParsedLines.find(m => m.command === '001')!.params[0]} +s 16384`);
@@ -485,10 +483,8 @@ describe('metadata: large answers against a client send queue', () => {
       const op = await hubOper();
       op.send('RESET METADATA_MAX_KEYS');
       op.send('RESET CONNEXIT_NOTICES');
-      op.send('RESET METADATA_BATCH_COOLDOWN_DISCOUNT');
       const wrong: string[] = [];
-      for (const [name, want] of [['METADATA_MAX_KEYS', '20'], ['CONNEXIT_NOTICES', 'FALSE'],
-                                  ['METADATA_BATCH_COOLDOWN_DISCOUNT', '50']]) {
+      for (const [name, want] of [['METADATA_MAX_KEYS', '20'], ['CONNEXIT_NOTICES', 'FALSE']]) {
         try {
           const got = await getFeature(op, name);
           if (got !== want) wrong.push(`${name} ${got}, wanted ${want}`);
@@ -531,8 +527,10 @@ describe('metadata: large answers against a client send queue', () => {
             || (m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+') && m.params[1] === METADATA_BATCH_SET
               && c.allParsedLines.indexOf(m) >= mark), 20000);
         if (first.command === 'FAIL') {
-          // The cooldown of the batch before: wait as long as it says, send again.
+          // The meter refused the batch at its close (the only refusal a
+          // well-formed batch can meet): wait as long as it says, send again.
           expect(first.params[1], `batch ${b + 1}: ${first.raw}`).toBe('METADATA_BATCH_COOLDOWN');
+          expect(Number(first.params[2]), `batch ${b + 1}: the wait, ${first.raw}`).toBeGreaterThan(0);
           const secs = Number(first.params[2]);
           console.log(`[large-answers] batch ${b + 1}: METADATA_BATCH_COOLDOWN ${secs}`);
           await sync(c);
