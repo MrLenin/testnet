@@ -4,12 +4,12 @@ Implementation of `draft/multiline` IRCv3 extension in Nefarious IRCd.
 
 ## Overview
 
-Multiline messages allow sending multiple lines as a single atomic unit using the BATCH mechanism. This enables proper multi-line pastes, code blocks, and formatted text without flood protection interference.
+Multiline messages allow sending multiple lines as a single atomic unit using the BATCH mechanism. This enables proper multi-line pastes, code blocks, and formatted text. A batch's lines are not fake-lagged one by one: the batch is priced and judged once, at its close, by the multiline meter (see "The meter").
 
 ## Architecture
 
 ```
-Client ─► BATCH +id multiline #channel
+Client ─► BATCH +id draft/multiline #channel
        ─► @batch=id PRIVMSG #channel :Line 1
        ─► @batch=id PRIVMSG #channel :Line 2
        ─► BATCH -id
@@ -19,6 +19,7 @@ Client ─► BATCH +id multiline #channel
         │   Nefarious   │
         │ - Accumulate  │
         │ - Validate    │
+        │ - Meter       │
         │ - Fan out     │
         └───────┬───────┘
                 │
@@ -35,9 +36,9 @@ Clients     Clients     Servers
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `FEAT_CAP_multiline` | TRUE | Enable `draft/multiline` capability |
-| `FEAT_MULTILINE_MAX_BYTES` | 4096 | Max total bytes in batch |
-| `FEAT_MULTILINE_MAX_LINES` | 24 | Max lines in batch |
+| `FEAT_CAP_draft_multiline` | TRUE | Enable `draft/multiline` capability (usable together with `batch`) |
+| `FEAT_MULTILINE_MAX_BYTES` | 16384 | The draft's `max-bytes`: the text of a batch's lines, plus one byte per line feed that joins two lines |
+| `FEAT_MULTILINE_MAX_LINES` | 100 | The draft's `max-lines`: lines in one batch |
 
 ### Flood Protection
 
@@ -45,15 +46,8 @@ Clients     Clients     Servers
 |------|---------|-------------|
 | `FEAT_MULTILINE_METER_WINDOW` | 360 | Seconds of multiline debt the meter allows (0 = meter off); see "The meter" |
 | `FEAT_MULTILINE_COOLDOWN_DISCOUNT` | 50 | Obsolete: accepted and ignored (the cooldown is gone) |
-| `FEAT_BATCH_RATE_LIMIT` | 10 | Max batch openings/minute per connection (0 = disabled) |
-| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds an incomplete batch may stay open (then `FAIL BATCH TIMEOUT`), and the lines behind a refused or failed batch are dropped quietly. Below 1 acts as 1: there is no "never"; the floor only keeps a batch from staying open forever and is not a recommended value; under 5 s is not sensible (a refused batch's remaining lines keep their Excess Flood room only this long) |
-
-### Echo Protection
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `FEAT_MULTILINE_ECHO_PROTECT` | TRUE | Prevent echo amplification |
-| `FEAT_MULTILINE_ECHO_MAX_FACTOR` | 2 | Max output/input ratio |
+| `FEAT_BATCH_RATE_LIMIT` | 10 | Client batch openings (multiline and metadata alike) per minute per connection (0 = no limit); see "Openings" |
+| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds a batch may stay open (then `FAIL BATCH TIMEOUT`), and seconds the lines behind a batch that was not delivered are dropped quietly (its tail). Below 1 acts as 1: there is no 0 and no "never". It is a floor, not a recommendation; realistically it should not be less than 5 s (a refused batch's remaining lines keep their Excess Flood room only this long) |
 
 ### Legacy Fallback
 
@@ -63,35 +57,49 @@ Clients     Clients     Servers
 | `FEAT_MULTILINE_LEGACY_MAX_LINES` | 5 | Max preview lines |
 | `FEAT_MULTILINE_FALLBACK_NOTIFY` | TRUE | Notify about truncation |
 
-### S2S Storage
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `FEAT_MULTILINE_STORAGE_ENABLED` | FALSE | Store batches for replay |
-| `FEAT_MULTILINE_STORAGE_TTL` | 3600 | Storage duration (seconds) |
-| `FEAT_MULTILINE_STORAGE_MAX` | 10000 | Max stored batches |
-
 ## Client Protocol
 
 ### Sending Multiline
 
 ```
-BATCH +batchid multiline #channel
+BATCH +batchid draft/multiline #channel
 @batch=batchid PRIVMSG #channel :Line 1
 @batch=batchid PRIVMSG #channel :Line 2
 @batch=batchid PRIVMSG #channel :Line 3
 BATCH -batchid
 ```
 
+A member may carry only the `batch` and `draft/multiline-concat` tags.
+
 ### Receiving Multiline
 
 ```
-:nick!user@host BATCH +batchid multiline #channel
+:nick!user@host BATCH +batchid draft/multiline #channel
 @batch=batchid :nick!user@host PRIVMSG #channel :Line 1
 @batch=batchid :nick!user@host PRIVMSG #channel :Line 2
 @batch=batchid :nick!user@host PRIVMSG #channel :Line 3
 :nick!user@host BATCH -batchid
 ```
+
+### Where a batch fails
+
+A batch fails where its error is found, with one reply under the label of its `BATCH +` line, and nothing of it is delivered:
+
+- **At the opening:** `FAIL BATCH RATE_LIMIT_EXCEEDED <ref>`, `FAIL BATCH INVALID_REFTAG <ref>`, or `461` for a missing parameter.
+- **At the member that breaks a rule:** `MULTILINE_INVALID_TARGET <batch-target> <target>`, `MULTILINE_MAX_LINES <limit>`, `MULTILINE_MAX_BYTES <limit>`, or `MULTILINE_INVALID` (no context parameter) for a member with a tag other than `batch` and `draft/multiline-concat` (a `label` included), a member longer than a member can be (609 bytes with its line ending; see "Excess Flood"), `PRIVMSG` mixed with `NOTICE`, or `draft/multiline-concat` on a blank line.
+- **At the timeout:** `FAIL BATCH TIMEOUT <ref>`.
+- **When another client batch is opened over it:** `MULTILINE_INVALID`. So too when the client drops `draft/multiline` or `batch` (unlabeled when `labeled-response` goes with it), and when one of its lines is too long to read (`417`, then `MULTILINE_INVALID`).
+- **At `BATCH -`**, only what can be known at the close alone: the meter's refusal (`MULTILINE_COOLDOWN <seconds>`), a batch of blank lines only (`MULTILINE_INVALID`), and the limits checked again on the whole text (`MULTILINE_MAX_BYTES` once invalid UTF-8 is replaced, `MULTILINE_MAX_LINES` once lines too long to relay are split). A batch the target refuses is answered there with what a single message would get: a numeric, or `FAIL PRIVMSG INVALID_UTF8`; a `NOTICE` batch as silently as a `NOTICE`.
+
+A batch's failure can so arrive at any point after its `BATCH +`, and it is told once.
+
+### Dead lines
+
+For a client using `draft/multiline` (and, after a batch stopped, while its tail lasts), a `PRIVMSG` or `NOTICE` tagged with a reference that is not the open batch's, and a `BATCH -` that names no open batch, are **dead lines**: dropped quietly, never delivered, charged by size (see "What feeds the debt"). A label on a dead line is answered with `ACK`. `FAIL BATCH NO_ACTIVE_BATCH` and `BATCH_ID_MISMATCH` are not sent. The tail of a batch that was not delivered ends at a dead `BATCH -`, at the next `BATCH +`, after `CLIENT_BATCH_TIMEOUT` seconds, or after `MULTILINE_MAX_LINES` dead lines.
+
+### Labels
+
+The batch's answer (its echo, or the reply that refuses it) goes under the label of its `BATCH +`. A label on the closing `BATCH -` is answered with its own `ACK`. A label on a member fails the batch, as any tag other than `batch` and `draft/multiline-concat` does; the member's own label is answered with `ACK`.
 
 ## P10 Protocol
 
@@ -117,28 +125,38 @@ ABAAB ML -abc123 #channel :Last line
 
 ## The meter
 
-A batch is admitted or refused once, at its `BATCH -`, before anything of
-it is delivered; there is no refusal for rate at `BATCH +`.
+A batch is admitted or refused once, at its `BATCH -`, before anything of it is delivered; there is no refusal for rate at `BATCH +`. The metadata batch (`evilnet.github.io/metadata-batch`, see `docs/features/metadata.md`) has a meter of its own that works the same way, with its own clocks and window.
 
-- **Price**: what its lines would cost alone as ordinary commands. Per
-  line, the class's fake-lag minimum plus the line's size as received (tags
-  included) divided by the class's fake-lag factor, in whole seconds
-  (`2 + bytes/120` at the defaults). A class without fake lag pays nothing.
-- **Debt**: a clock per account and per connection, draining one second
-  per second; a batch is judged against the larger. The account is the
-  logged-in account (the SASL account before registration), so a reconnect
-  does not clear it.
-- **Admission**: when there is no debt, or debt + price is within
-  `MULTILINE_METER_WINDOW` (a batch dearer than the window still goes when
-  there is no debt). Its price is then added to both clocks.
-- **Refusal**: the whole batch, `FAIL BATCH MULTILINE_COOLDOWN <seconds>`
-  under the batch's label, `<seconds>` being the wait after which that same
-  batch would be admitted. Nothing is delivered and nothing is charged.
-- A batch the target refuses (no such channel, `+m`, a ban, ...) is not
-  charged. Per server; nothing is sent between servers.
+- **Price**: what its lines would cost alone as ordinary commands. Per line, the class's fake-lag minimum plus the line's size as received (tags included) divided by the class's fake-lag factor, in whole seconds (`2 + bytes/120` at the defaults). A class without fake lag pays nothing. The opening `BATCH +` is an ordinary command, charged on the ordinary fake-lag clock; the closing `BATCH -` is not charged.
+- **Debt**: a clock per account and per connection, draining one second per second; a batch is judged against the larger. The account is the one the client is logged in to, so a reconnect does not clear it. Per server; nothing is sent between servers.
+- **Admission**: when there is no debt, or debt + price is within `MULTILINE_METER_WINDOW` (a batch dearer than the window still goes when there is no debt). Its price is then added to both clocks.
+- **Refusal**: the whole batch, `FAIL BATCH MULTILINE_COOLDOWN <seconds>` under the batch's label. Nothing is delivered. `<seconds>` is the wait after which that same batch would be admitted, the refusal's own charge (below) included.
+- **The longest wait**: no debt is taken to be more than one maximum batch's price, `max-lines × lag minimum + room / lag factor + max-lines`, or the window if that is larger: 100 × 2 + 61 263 / 120 + 100 = 200 + 510 + 100 = **810 s** at the defaults (the room is the Excess Flood room below). No refusal names more.
 
-**Example** (default class, window 360): a 10-line batch of 100-byte lines
-costs 20 s; with 350 s of debt it is refused with a wait of 10.
+### What feeds the debt
+
+This is the one place that says it; the metadata batch's documents refer here.
+
+- **A delivered batch** adds its full price to the account's clock and to the connection's clock.
+- **Input that is thrown away** adds its size to the connection's meter clock only, never the account's: the members of a batch that failed, timed out, was replaced or dropped with the capability, or was refused (by the meter or by its target), and every dead line. Each such line costs its size divided by the fake-lag factor, at least 1 second (1 to 5 s for a line of up to 607 bytes at the defaults). That clock is moved no further than one window ahead. A batch the meter refuses is charged this way first, then the wait is computed, so the seconds it names include that charge.
+- **Past one window of thrown-away input** it becomes ordinary fake lag. A second clock per connection counts thrown-away input alone; once it is one window ahead, what is thrown away beyond that is charged on the ordinary fake-lag clock at its ordinary price (a dead line whole; a batch the share of its members' price that did not fit), and the client is lagged and, in the end, dropped for Excess Flood like any flooder. Delivered batches never count toward that point. With the meter off (window 0), all of it goes on the ordinary clock.
+- **Only the meter sends a cooldown** (`MULTILINE_COOLDOWN <wait>`, and the metadata batch's `METADATA_BATCH_COOLDOWN <wait>`), at `BATCH -`, when there is debt and debt plus the batch's price is over the window.
+
+### Openings
+
+`BATCH_RATE_LIMIT` is a separate thing: the client batches, multiline and metadata alike, one connection may open a minute. An opening past it is refused at its `BATCH +` with `FAIL BATCH RATE_LIMIT_EXCEEDED <ref>`, which names no wait, and the lines tagged with its reference are dead lines. An opening is counted once its type is known and its reference is valid, whatever becomes of it afterwards (refused for its target, refused by the meter at its close), so the limit bounds how many batches a minute can be read and thrown away. An invalid reference, an unknown type, a `461`, and an opening past the limit are not counted.
+
+### Excess Flood: room for one batch in flight
+
+The receive queue's normal size (the class's `recvq`, or `CLIENT_FLOOD`, plus one message of the largest size: 9 727 bytes at the defaults) is checked when input is read, before it is parsed. While a multiline batch is in flight (open, its `BATCH +` waiting in the queue, or its tail live) for a registered client using `draft/multiline`, the queue may also hold one batch as large as `MULTILINE_MAX_LINES` allows on the wire: `max-lines × 609 + 363` bytes, 61 263 at the defaults (609 = the 512-byte body with `@batch=<64-byte reference>;draft/multiline-concat ` and CR LF; 363 = the longest untagged opening line with a 200-byte target, and the closing line). The room is for **one** batch: a client that sends several full batches at once, or while it is lagged, can still be dropped with `Excess Flood`. When a multiline and a metadata batch are both in flight, the room is the larger of the two, never their sum. With no batch in flight the normal size applies, whatever capabilities are negotiated. A batch left open keeps the room at most twice `CLIENT_BATCH_TIMEOUT` plus the period of the check that notices the timeout (the timeout starts a tail).
+
+### Examples
+
+At the defaults (class fake lag 2 and 120, window 360, `max-bytes` 16 384, `max-lines` 100):
+
+- **A paste of 40 lines of 400 bytes.** Each line is sent as `@batch=p1 PRIVMSG #chan :<400 bytes>`, 10 + 15 + 400 = 425 bytes, and costs 2 + 425/120 = 2 + 3 = 5 s; the batch costs 40 × 5 = **200 s**. Its text is 40 × 400 + 39 line feeds = 16 039 bytes, within `max-bytes`. On an empty meter it is admitted, and both clocks stand 200 s ahead.
+- **The same paste sent again at once** is refused: 200 + 200 = 400 is over 360. Its 40 members are charged by size, 40 × max(1, 425/120) = 40 × 3 = 120 s, which takes the connection's clock from 200 to 320; the `FAIL` names 320 + 200 − 360 = **160** seconds. Sent then, it fits: the connection's debt is 160, the account's 40, and 160 + 200 = 360.
+- **Had the client sent the second paste 40 seconds after the first**, it would have been admitted with no refusal: both clocks stand 160 s ahead, and 160 + 200 = 360.
 
 ## Legacy Fallback
 
@@ -161,38 +179,30 @@ For clients without `draft/multiline`:
 :server NOTICE nick :Message truncated (10 lines, only 5 shown). Upgrade your client for full multiline support.
 ```
 
-## Echo Protection
+## Echo
 
-Prevents clients from causing echo amplification:
+With `echo-message`, the batch's echo to its sender is sent only when it fits the sender's remaining send queue.
 
-1. Track input bytes during batch
-2. Track output bytes on echo-message
-3. If `output > input * ECHO_MAX_FACTOR`, truncate
+## Storage
 
-This prevents a small batch from exploding into a huge echo.
-
-## S2S Storage
-
-When `STORAGE_ENABLED=TRUE`:
-- Batches stored in memory for TTL duration
-- Late-linking servers can request batch replay
-- Used for chathistory multiline reconstruction
+Delivered batches are stored with channel history (`ircd/ml_content.c`); see `FEATURE_FLAGS_CONFIG.md`, "Multiline Storage".
 
 ## Capability Advertisement
 
 ```
-draft/multiline=max-bytes=4096,max-lines=24
+draft/multiline=max-bytes=16384,max-lines=100
 ```
 
 ## Example Configuration
 
 ```
 features {
-    "CAP_multiline" = "TRUE";
-    "MULTILINE_MAX_BYTES" = "4096";
-    "MULTILINE_MAX_LINES" = "24";
+    "CAP_draft_multiline" = "TRUE";
+    "MULTILINE_MAX_BYTES" = "16384";
+    "MULTILINE_MAX_LINES" = "100";
     "MULTILINE_METER_WINDOW" = "360";
-    "MULTILINE_ECHO_PROTECT" = "TRUE";
+    "BATCH_RATE_LIMIT" = "10";
+    "CLIENT_BATCH_TIMEOUT" = "30";
     "MULTILINE_LEGACY_THRESHOLD" = "3";
     "MULTILINE_LEGACY_MAX_LINES" = "5";
     "MULTILINE_FALLBACK_NOTIFY" = "TRUE";

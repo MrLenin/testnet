@@ -163,13 +163,12 @@ three has one additional parameter, the target.
 
 #### Sent by clients
 
-The target is a target the [metadata][] specification accepts in a `METADATA`
-command that changes keys: `*`, the client's own nickname, or a channel name.
-`*` and the client's own nickname name the same target. A server refuses a
-batch with any other target as it is opened (see Errors). In particular, a
-`SET` on another user, which the metadata capability may allow a privileged
-client, is not available in a batch. Target names are compared using the
-server's casemapping.
+The target is the client itself: `*` or the client's own nickname, which
+name the same target. A server refuses a batch with any other target, a
+channel or another user among them, as it is opened (see Errors). In
+particular, a `SET` on another user, which the metadata capability may allow
+a privileged client, and a `SET` on a channel are not available in a batch.
+Target names are compared using the server's casemapping.
 
 A self target (`*` or the client's own nickname) names the client's
 connection, whatever its nickname becomes. If the client's nickname changes
@@ -188,10 +187,12 @@ be one of the following:
 * `METADATA <target> SUB <key1> [<key2> ...]`
 * `METADATA <target> UNSUB <key1> [<key2> ...]`
 
-In each, `<target>` MUST name the batch's target. `SUB` and `UNSUB` commands
-MUST only be sent in a batch whose target is the client itself. The three
-kinds MAY be mixed in one batch; the order in which the server processes them
-is described below. A batch MAY be empty.
+In each, `<target>` MUST name the batch's target, the client itself. A batch
+holds one kind of command: `SET` commands only, or `SUB` and `UNSUB` commands
+only. Its first command fixes the kind, and clients MUST NOT send a command of
+the other kind in it; a server fails the batch at such a command (see
+Errors). A client that needs both sends two batches, in the order it needs. A
+batch MAY be empty.
 
 Before connection registration has completed, clients MUST NOT open a
 metadata batch unless the capability's value holds the `before-connect`
@@ -217,8 +218,9 @@ capability, a metadata capability and `batch` (see Errors). It fails a batch
 that breaks them after it was opened: one that holds a `SET`, and one that is
 still open when the server receives `CAP END`. Registration then goes on as
 it would have. An opening that does meet the conditions is otherwise treated
-as one after registration is: its reference is checked, and the limits on
-openings and the cooldown between batches apply.
+as one after registration is: its reference is checked, the limit on openings
+applies, and the server judges the batch when it is closed as it judges one
+after registration.
 
 The subscriptions a batch makes before registration are the connection's own
 and MUST be in effect when registration completes and afterwards, as those
@@ -254,26 +256,16 @@ way.
 
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
-batch has ended, the server processes all of its `SET` commands in the order
-they were sent, then all of its `SUB` and `UNSUB` commands in the order they
-were sent.
+batch has ended and the server has taken it, the server processes its
+commands in the order they were sent.
 
 Each command is processed as the same command would be if it had been sent
-alone, outside a batch, at that point in this order. It is subject to the same
-checks and has the same effect, including the notifications the metadata
-capability sends to subscribed clients and any notification it sends the
-client itself. The one exception is synchronization after `SUB`, described
-below. A command that fails does not prevent the commands after it from being
-processed, and does not undo the commands before it.
-
-Because the `SET` commands are processed first, a batch that subscribes to a
-key and sets it does not run in the order sent. A client that was not
-subscribed to the key before the batch receives the reply to its `SET` and no
-notification of its own change. A client that was subscribed to it and sends
-`UNSUB` and `SET` for it in one batch is still subscribed when the `SET` is
-processed, and is notified of its change as for a single `SET`, where the
-metadata capability notifies the client itself. A client that needs the other
-order sends two batches.
+alone, outside a batch, at that point. It is subject to the same checks and
+has the same effect, including the notifications the metadata capability
+sends to subscribed clients and any notification it sends the client itself.
+The one exception is synchronization after `SUB`, described below. A command
+that fails does not prevent the commands after it from being processed, and
+does not undo the commands before it.
 
 A metadata batch is not a transaction. Other clients, and other servers on the
 network, can observe the batch partly applied.
@@ -286,34 +278,34 @@ the metadata capability's rate-limit reply (`FAIL METADATA RATE_LIMITED` in
 whole; see Errors.
 
 A batch is accepted once the server has received its closing `BATCH` and has
-sent no `FAIL BATCH` for it. A server MAY refuse a batch at its opening or at
-its closing `BATCH`.
+sent no `FAIL BATCH` for it. A server MAY fail a batch wherever it finds the
+error: at its opening `BATCH`, at a command of the batch, at its closing
+`BATCH`, or when the batch was not ended in time. A `FAIL BATCH` reply for a
+batch can therefore arrive at any point after its opening `BATCH`, before or
+after the client has sent the closing `BATCH -`. A server sends exactly one
+`FAIL BATCH` reply for a batch that fails, and none for a batch it accepts.
+Servers SHOULD fail a batch at the command where the error is found, and
+leave to the closing `BATCH` only what can be known there alone, such as a
+refusal to take the batch now (`METADATA_BATCH_COOLDOWN`).
 
 Servers SHOULD limit how often a client may open metadata batches, whether or
 not they succeed, and how often it may have one processed. Servers MAY take
-the number of recipients of a batch's notifications into account, and MAY
-apply lower limits to, or refuse, channel targets.
-
-A server MAY fail a batch whose target cannot be written when the batch is
-processed (a channel the client may no longer change, for example), instead of
-answering each of its commands.
+the number of recipients of a batch's notifications into account.
 
 #### Sent by servers
 
 Servers MUST NOT send a batch of type `evilnet.github.io/metadata-batch`.
-After processing a metadata batch, the server answers it with the following,
-in this order:
+After processing a metadata batch, the server answers it with one batch of
+the metadata batch's kind:
 
-1. if the batch held at least one `SET` command, one
-   `evilnet.github.io/metadata-batch-set` batch holding the replies to the
-   `SET` commands;
-2. if the batch held at least one `SUB` or `UNSUB` command, one
-   `evilnet.github.io/metadata-batch-sub` batch holding the replies to the
-   `SUB` and `UNSUB` commands;
-3. under `draft/metadata-3`, the synchronization described below.
+* a batch of `SET` commands with one `evilnet.github.io/metadata-batch-set`
+  batch holding the replies to the `SET` commands;
+* a batch of `SUB` and `UNSUB` commands with one
+  `evilnet.github.io/metadata-batch-sub` batch holding the replies to the
+  `SUB` and `UNSUB` commands, followed, under `draft/metadata-3`, by the
+  synchronization described below.
 
-The parameter of both batches is, for a channel, the channel as the client's
-`BATCH +` named it, and for a self target the client's nickname when the batch
+The parameter of the answer's batch is the client's nickname when the batch
 is processed, or `*`: by a server that echoes `*` in its replies to a command
 sent to `*`, and until the server has accepted a nickname for the connection.
 A server may defer accepting a nickname until registration, so a client that
@@ -321,18 +313,13 @@ has sent `NICK` before registration can still be answered `*`. A client
 matching the answer to a batch it sent before registration MUST accept either
 `*` or the nickname it sent. A self target names the connection, and the
 nickname the batch was opened on may by then be someone else's. The replies
-inside a batch are those the commands would have been answered with alone, so
-each names its target as its own command spelled it, which may differ in case
-from the parameter.
+inside a batch are those the commands would have been answered with alone.
 
-A batch of either type is sent only when the metadata batch held commands of
-its kind: a batch of `SET` commands only is answered with one `-set` batch, a
-batch of `SUB` and `UNSUB` commands only with one `-sub` batch, and a batch
-with no commands with nothing (see Labeled response for a labeled one). The
-server answers metadata batches in the order they were closed; at most one
-metadata batch of a connection is open at a time. The answer to a labeled
-metadata batch is wrapped as Labeled response describes; otherwise the `-set`
-and `-sub` batches are not nested in any batch.
+A batch with no commands is answered with nothing (see Labeled response for a
+labeled one). The server answers metadata batches in the order they were
+closed; at most one metadata batch of a connection is open at a time. The
+answer to a labeled metadata batch is wrapped as Labeled response describes;
+otherwise the `-set` or `-sub` batch is not nested in any batch.
 
 Matching replies to commands. The `-set` batch MUST hold exactly one reply
 per `SET` command, in the order the commands were sent, and nothing else: a
@@ -340,10 +327,9 @@ per `SET` command, in the order the commands were sent, and nothing else: a
 `draft/metadata-3`, a `461` for a malformed `SET`). In the `-sub` batch the
 replies to the `SUB` and `UNSUB` commands come in the order the commands were
 sent, and each reply that concerns a key names it. A command naming several
-keys is answered as it would be alone, which under `draft/metadata-2` can be
-one `770` or `771` reply per key, and there may be fewer replies than keys: a
-server may answer nothing to the `UNSUB` of a key the client was not
-subscribed to.
+keys is answered as it would be alone, as the metadata capability answers it:
+under `draft/metadata-2`, an `UNSUB` is answered with a `771` for every valid
+key it names, whether or not the client was subscribed to it.
 
 Servers MAY send the following inside the `-set` batch:
 
@@ -367,8 +353,8 @@ answered as it would be alone, in the batch of its kind.
 
 Notifications the metadata capability sends for changes the batch made, the
 sending client's own among them, are not part of the answer, MUST NOT carry
-the `batch` tag of the `-set` or `-sub` batch, and MAY arrive before, between
-or after their lines.
+the `batch` tag of the `-set` batch, and MAY arrive before, between or after
+its lines.
 
 A standard reply inside the `-set` or `-sub` batch is the reply to one `METADATA`
 command of the client's batch and keeps the class (`FAIL`, `WARN` or `NOTE`)
@@ -415,16 +401,16 @@ notify clients of errors with a metadata batch as a whole. The command is
 * `METADATA_BATCH_MAX_LINES <limit>`: `max-lines` limit exceeded
 * `METADATA_BATCH_MAX_BYTES <limit>`: `max-bytes` limit exceeded
 * `METADATA_BATCH_INVALID_TARGET <batch-target> <provided-target>`: a `SET`,
-  `SUB` or `UNSUB` whose target does not name the batch's target, or a `SUB`
-  or `UNSUB` in a batch whose target is not the client itself
-* `METADATA_BATCH_COOLDOWN <seconds>`: the server will not take a batch now,
-  for a rate-limiting reason, for example because the client opened it sooner
-  after the last metadata batch the server processed for it than the server
-  allows. `<seconds>` is a positive integer, the minimum time the client
-  should wait before opening another
+  `SUB` or `UNSUB` whose target does not name the batch's target, the client
+  itself
+* `METADATA_BATCH_COOLDOWN <seconds>`: sent in reply to the closing `BATCH`
+  only: the server will not take the batch now, for a rate-limiting reason.
+  `<seconds>` is a positive integer, the time after which the server would
+  take the same batch as things stand when it sends the reply. Activity of
+  the client, or of other connections of the same account, can lengthen it
 * `METADATA_BATCH_INVALID`: any other error, including:
-    * an opening `BATCH` that has no target or whose target is not `*`, the
-      client's own nickname or a valid channel name;
+    * an opening `BATCH` that has no target or whose target is not `*` or the
+      client's own nickname;
     * an opening `BATCH` sent before connection registration has completed,
       by a client that has negotiated `batch` (see Sent by clients for one
       that has not), that Sent by clients does not allow: the server does not
@@ -432,10 +418,16 @@ notify clients of errors with a metadata batch as a whole. The command is
       already sent `CAP END`, or the target is not `*`;
     * a command in the batch that is not one of those listed above, which in
       a batch opened before registration includes `SET`;
+    * a command of the other kind than the batch's first command;
+    * a command that carries a tag other than `batch` (see Message tags);
+    * a command longer than the server accepts as a command of a batch;
     * a batch opened before registration that is still open when the server
       receives `CAP END`;
     * a line received while the batch is open that was too long for the
-      server to read whole
+      server to read whole;
+    * another client batch opened while the batch is open, or the client
+      ceasing to use this capability, the metadata capability or `batch`
+      while it is open (see Server implementation considerations)
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
 uses for client batches of any type, among them `UNKNOWN_TYPE <reference> <type>` (once
@@ -483,7 +475,11 @@ batch.
 ### Message tags ([spec][message tags])
 
 Clients MUST NOT send tags other than `batch` on the commands within a
-metadata batch.
+metadata batch. A server MAY fail the batch at a command that carries any
+other tag (`METADATA_BATCH_INVALID`). A `label` on such a command is not the
+batch's: the `FAIL BATCH` carries the label of the opening `BATCH`, and the
+command's own label is acknowledged as [labeled response][labeled response]
+requires for a command that produces no other response (an `ACK`).
 
 ### Labeled response ([spec][labeled response])
 
@@ -497,12 +493,12 @@ more than one message; the label on the answer's one message (a lone `-set` or
 the batch held no commands. A batch that fails carries the label on its
 `FAIL BATCH` reply.
 
-Clients SHOULD NOT send a label on the closing `BATCH -` command. A server
-does not send a labeled response for that label when it processes the batch:
-the label is not the batch's, and it appears nowhere in the answer. When the batch failed before its closing
-`BATCH -`, that command produces no reply, and a labeled one is acknowledged
-as [labeled response][labeled response] requires for such a command (an
-`ACK`).
+Clients SHOULD NOT send a label on the closing `BATCH -` command. That label
+is not the batch's: it appears nowhere in the answer, or in a `FAIL BATCH`
+sent at that command. The command has no response of its own, so a labeled
+one is acknowledged as [labeled response][labeled response] requires for such
+a command (an `ACK`), whether the batch is processed there, refused there, or
+had failed before it.
 
 ### Metadata ([spec][metadata])
 
@@ -521,23 +517,23 @@ as for a change made by a single command.
 This section is non-normative.
 
 A batch is bounded by `max-lines` and `max-bytes`. A client with more to send
-than one batch allows sends several batches, one after another. After a batch
-has been processed the server may refuse the next for a time the client cannot
-know in advance (`METADATA_BATCH_COOLDOWN <seconds>`), and it may refuse any
-batch when too many were opened in a period. The commands of a refused batch
-were not processed and need to be sent again in a new batch. Commands the
-client had already sent behind the refused `BATCH +` are ignored. A server need
-not charge them one by one against flood protection; it may instead lengthen
-the time before it takes the next batch, so the `<seconds>` of
-`METADATA_BATCH_COOLDOWN` is a minimum and can grow when the client keeps
-sending commands of a refused batch. A server may still charge commands beyond
-what one batch may hold as ordinary commands, and on a server that delays or
-disconnects clients that send too fast those can hold the connection back or
-end it. Sending the next `BATCH +` alone and sending the batch's commands only
-once the client knows the open was not refused, for example when a `PING` sent
-after the `BATCH +` is answered with no `FAIL BATCH` before it, is therefore
-still the cheapest for a client that has had a batch processed on the
-connection.
+than one batch allows sends several batches, one after another. The server
+may refuse a batch at its closing `BATCH` for a time the client cannot know
+in advance (`METADATA_BATCH_COOLDOWN <seconds>`), and it may refuse an
+opening when too many batches were opened in a period. The commands of a
+refused batch were not processed and need to be sent again, in a new batch,
+once the time named has passed. A server may charge what it read for a batch
+it did not process, the refused batch itself included, so the time it names
+can include that charge; and a client that keeps sending commands the server
+throws away (commands of a batch that failed, commands sent behind a refused
+opening) can be held back or disconnected as it would be for any other input
+it sends too fast.
+
+A server may disconnect a client that has more unread input queued than it
+allows. A server can leave room for one batch at the largest its limits
+allow, but not for several. A client that sends one batch and waits for its
+answer before it sends the next, or keeps what it has sent and not yet seen
+answered within one batch of the largest size, stays within that room.
 
 A `SUB` command names several keys, so a client can subscribe to several
 hundred keys in a few dozen lines. `draft/metadata-3` advises no more than 12
@@ -554,11 +550,10 @@ the token the client subscribes right after registration, and a change made
 between the burst and the subscription is not notified to it. Changes (`SET`)
 belong after registration: a batch before registration cannot hold them. A
 client should not expect to be sent anything about metadata before it has
-registered, other than the answer to its batch. A server should not hold a
-batch processed before registration against the first batch after it (see
-Server implementation considerations), but a client has to be ready for
-`METADATA_BATCH_COOLDOWN` there all the same: a batch that failed can leave a
-short cooldown behind it.
+registered, other than the answer to its batch. A batch processed before
+registration counts toward the server's rate limiting as any other does, so a
+client has to be ready for `METADATA_BATCH_COOLDOWN` on its first batch after
+registration.
 
 Subscriptions belong to the connection that made them. A client sends its
 subscriptions on each connection, as it opens each one: nothing carries over
@@ -574,16 +569,16 @@ read its connection promptly while it registers.
 
 Because a batch is not a transaction, a client must read the answer to learn
 which keys were stored. The answer has no enclosing batch of its own: a client
-knows which kinds of command it sent, so it knows that a `-set` batch, a
-`-sub` batch or both are coming (or nothing, for an empty unlabeled batch), and
-since at most one metadata batch is open at a time and answers come in the
-order batches were closed, the next `-set` and `-sub` batches it receives are
-that batch's. A labeled batch's answer is told by its label. The `-set` batch
-holds one reply per `SET` in the order sent, so the n-th reply answers the
-n-th `SET`; the replies in the `-sub` batch are matched by the key they name.
-A client should write only the keys that changed, not its whole set, both to
-stay within the limits and so that another device's concurrent change to a
-different key is left alone.
+knows which kind of command it sent, so it knows that a `-set` or a `-sub`
+batch is coming (or nothing, for an empty unlabeled batch), and since at most
+one metadata batch is open at a time and answers come in the order batches
+were closed, the next `-set` or `-sub` batch it receives is that batch's. A
+labeled batch's answer is told by its label. The `-set` batch holds one reply
+per `SET` in the order sent, so the n-th reply answers the n-th `SET`; the
+replies in the `-sub` batch are matched by the key they name. A client should
+write only the keys that changed, not its whole set, both to stay within the
+limits and so that another device's concurrent change to a different key is
+left alone.
 
 A client that is subscribed to keys it changes in a batch can also receive the
 metadata capability's notification for a changed key, as it would for a
@@ -599,46 +594,49 @@ have the same effect, more slowly.
 This section is non-normative.
 
 The purpose of the batch is to let a well-behaved client send a group of
-changes without waiting out per-command flood protection. A workable model is
-the one servers use for [multiline][] batches: the commands inside the batch
-are not charged individually, the batch as a whole is charged about as much as
-one ordinary command, and a separate cooldown, sized by the bytes of the batch,
-limits only how soon the next metadata batch may be opened. Other commands are
-not delayed by that cooldown. An empty batch is processed like any other: it
-is charged and starts the cooldown.
+changes without waiting out per-command flood protection, while paying for
+them. A workable model is a meter: a debt, kept per account and per
+connection, that drains at one second per second, apart from the per-command
+flood protection. Each command of a batch is priced as the same command
+would be charged alone. The batch is judged once, at its closing `BATCH`,
+before any of its commands is processed, against the larger of the two
+debts: it is taken when there is no debt or when the debt plus its price
+stays within a window, and its price is then added to both debts. Otherwise
+it is refused whole with `METADATA_BATCH_COOLDOWN`, naming when the same
+batch would be taken. Other commands are not delayed by that debt. Keeping
+the debt by account means a reconnect or a second connection does not clear
+it; keeping it by connection too judges a connection that is not logged in.
+A batch whose price alone is more than the window is best taken when there is
+no debt, or it could never be taken. Nothing in this model needs to be sent
+between servers.
 
-A batch that is abandoned has done none of the work the cooldown is there to
-price: nothing was stored, nothing was relayed to other servers, and no client
-was notified. It need not start a cooldown or add the per-batch charge. A batch
-that fails as a whole has done none of that work either, but a client may have
-sent the whole batch behind its `BATCH +` before it could read the failure, and
-charging those commands one by one can hold the client back for minutes or
-disconnect it for one refused batch. A server can leave the commands tagged
-with a failed batch's reference uncharged, within the size a batch may have,
-and price the failure instead with a short cooldown before the next batch,
-sized by the bytes of the failed batch and of those commands; a client that
-made a mistake then waits only briefly before it sends the corrected batch.
-That does not make a failure free, and a server should make sure a failing
-batch cannot be used to send input at no cost:
+A batch that fails, is refused or is abandoned has done none of the work the
+meter prices: nothing was stored, nothing was relayed to other servers, and no
+client was notified. But the server read it, and a client may have sent the
+whole batch behind its `BATCH +` before it could read the failure; charging
+those commands one by one as ordinary commands can hold the client back for
+minutes, or disconnect it, for one mistake. A server can instead charge what
+it reads and throws away by its size, to the connection's debt only (so that
+one device's broken batches do not hold back the account's other devices),
+and only up to a bound: once a connection has thrown away a window's worth,
+further thrown-away input is charged as ordinary commands, and a client that
+keeps sending it is held back and disconnected like any client that floods.
+A batch the meter refuses can be charged the same way, as long as the time
+the refusal names includes that charge, or the same batch sent again then
+might not fit. That does not make a failure free, and a server should make
+sure a failing batch cannot be used to send input at no cost:
 
 * The opening `BATCH` command is an ordinary command and is charged as one,
   whatever becomes of the batch.
-* The number of batches a client may open in a period should be limited whether
-  or not they succeed, and only an opening counted against that limit should
-  leave the commands behind its failure uncharged. That bounds what a client
-  can make the server read and throw away to that number of batches, each
-  holding at most `max-bytes` as counted here, as much again sent behind its
-  failure, and the one command that fails it. The tags of those commands are
-  not counted in `max-bytes` and come on top. A server that sets no such limit
-  leaves only the charge on each opening `BATCH` command to bound it.
-* Commands that arrive tagged with the reference of a failed batch beyond what
-  one batch may hold, commands tagged with the reference of a batch that ended,
-  and commands other than `METADATA` and the batch's closing `BATCH -` are
-  ordinary commands as far as flood protection goes, and are charged as usual;
-  the `METADATA` ones among them are ignored as Errors describes.
-* Apart from those behind a failed batch, only commands that belong to the
-  open batch escape the per-command charge. Anything else a client sends while
-  a batch is open is charged as usual.
+* The number of batches a client may open in a period should be limited
+  whether or not they succeed. That bounds how many batches a client can make
+  the server read and throw away in that period.
+* Commands tagged with the reference of a batch that failed, was refused or
+  ended, and a closing `BATCH -` that names no open batch, can be dropped as
+  soon as they are read, without being processed, and charged by size as
+  above; the `METADATA` ones among them are ignored as Errors describes.
+* Only commands that belong to the open batch escape the per-command charge.
+  Anything else a client sends while a batch is open is charged as usual.
 
 A server that keeps one record of failed or ended references for all its
 client batch types may ignore other commands tagged with such a reference too,
@@ -657,25 +655,39 @@ socket from making the server hold `max-bytes` of commands, or process them
 without the per-command charge. For an authenticated connection the batch's
 own bounds apply as they do after registration: `max-lines`, `max-bytes`, one
 open client batch per connection, and the limit on openings, against which an
-accepted opening before registration counts like any other. A batch left open
-before registration lasts at most until the server closes the connection for
-not registering; it may be failed with `TIMEOUT` before then, or go with the
-connection unanswered (see Errors). A server's limit on what it queues for a
-connection that has not registered may be lower than its limit after
-registration; size it for the answer to a batch, which grows with the number
-of keys the batch names.
+accepted opening before registration counts like any other. A server can
+judge such a batch against the account the client authenticated as, as it
+judges a batch after registration; that debt need not end when registration
+completes. A batch left open before registration lasts at most until the
+server closes the connection for not registering; it may be failed with
+`TIMEOUT` before then, or go with the connection unanswered (see Errors). A
+server's limit on what it queues for a connection that has not registered may
+be lower than its limit after registration; size it for the answer to a
+batch, which grows with the number of keys the batch names.
 
-A batch processed before registration starts the cooldown like any other,
-but the cooldown should end when registration completes. The batch before
-registration carries the subscriptions and the first batch after it the
-changes; a client should not have to wait between the two. A batch that
-failed, and commands of it that arrive after registration, can still start a
-new, short cooldown as a failure does after registration.
+Subscriptions belong to one connection. A server where a new connection can
+take over a client that already exists should give that client the new
+connection's subscriptions and none of the previous connection's. A debt kept
+by account stays with the account.
 
-Subscriptions and the cooldown belong to one connection. A server where a new
-connection can take over a client that already exists should give that client
-the new connection's subscriptions and none of the previous connection's, and
-no cooldown left by the previous connection.
+Keep in mind that a client may send an entire batch at once, and that a batch
+waits unread like any input while per-command flood protection holds the
+client back (its opening `BATCH` is an ordinary command). A server that
+disconnects a client whose queue of unread input passes a limit should leave
+room, while a batch is in flight, for one batch as large as its limits allow
+on the wire: `max-lines` commands of the largest size a command of a batch
+can have as sent, plus the opening and closing lines. `max-bytes` does not
+bound that, as it leaves tags, the colon, additional spaces and line endings
+uncounted. For example, with references of at most 64 bytes, a command body
+of at most 512 bytes and a nickname of at most 30 bytes: a command is at most
+`@batch=` (7 bytes), the reference (64), a space (1), the body (512) and CR LF
+(2), 586 bytes; an untagged opening line is at most `BATCH +` (7), the
+reference (64), ` evilnet.github.io/metadata-batch ` (34), the nickname (30)
+and CR LF (2), 137 bytes; the closing line `BATCH -` (7), the reference (64)
+and CR LF (2), 73 bytes. At `max-lines` 100 that is 100 x 586 + 137 + 73 =
+58,810 bytes. A server that does this can fail a batch at a command longer
+than the largest a command of a batch can be (`METADATA_BATCH_INVALID`), so
+that the room holds.
 
 Consider the size of what a full batch causes the server to send. The
 `-set` batch holds one reply per `SET` command, each repeating the key
@@ -700,37 +712,29 @@ in the send queue. A send queue that holds the whole burst is the only size
 that is safe for every client; a server that cannot afford that should
 produce the burst at the pace the client reads it.
 
-Keep in mind that a client may send an entire batch at once.
-
 The [metadata][] specification's own advice applies to the `-set` and `-sub`
 batches as it does to a `metadata` batch: a server with a traditional send queue should
 make sure it does not disconnect a client over a large batch, for example by
 producing the batch at the pace the client reads it.
 
 A batch left open holds its commands in memory until it ends. Servers should
-discard a batch that is not ended within a reasonable time. A server may
-limit a connection to one open client batch, of any type. When the client
-opens another all the same (Sent by clients forbids it), the open metadata
-batch is then discarded; nothing of it is processed and no `-set` or `-sub`
-batch is sent. A `BATCH` command tagged with the open batch's reference, a
-nested batch, is a command the batch may not hold and fails it
-(`METADATA_BATCH_INVALID`). A batch is discarded the same way when the client stops using this
-capability, the metadata capability or `batch` while it is open; a labeled
-batch discarded because the client stopped using one of those capabilities is
-answered with an `ACK` while labeled-response remains in use. A discarded
-batch did not fail, so the rule in Errors does not apply to it: a command
-tagged with its reference that arrives later may be processed as an ordinary
-command. The same holds for its closing `BATCH -`: the server no longer knows
-the reference and sends no `-set` or `-sub` batch. It answers the command as it
-answers a `BATCH -` that names no open client batch, for which this
-specification defines no reply; a server that implements other client batch
-types may send the error it uses for them. Such a reply does not mean the
-batch failed in the sense of Errors.
+fail a batch that is not ended within a reasonable time (`TIMEOUT`). A server
+may limit a connection to one open client batch, of any type. When the client
+opens another all the same (Sent by clients forbids it), such a server fails
+the open metadata batch (`METADATA_BATCH_INVALID`): nothing of it is
+processed, no `-set` or `-sub` batch is sent, and the commands tagged with its
+reference are ignored as Errors describes. A `BATCH` command tagged with the
+open batch's reference, a nested batch, is a command the batch may not hold
+and fails it (`METADATA_BATCH_INVALID`). A batch fails the same way when the
+client stops using this capability, the metadata capability or `batch` while
+it is open; its `FAIL BATCH` carries the batch's label while labeled-response
+remains in use.
 
 A server that cannot echo a reference or type whole in a `FAIL BATCH` reply
 (empty, starting with `:`, too long, or holding a byte that is not printable
-ASCII, 0x21 to 0x7E, such as a space) can send `*` in its place; this one does, and refuses a reference that starts with `:` as
-`INVALID_REFTAG`.
+ASCII, 0x21 to 0x7E, such as a space) can send `*` in its place; it can also
+refuse a reference that starts with `:` as `INVALID_REFTAG`, so that every
+reply naming the reference can send it as a middle parameter.
 
 ## Security considerations
 
@@ -745,14 +749,12 @@ authenticated (see Sent by clients). A connection that has not logged in
 cannot use one before it has registered.
 
 The batch does relax flood protection, on purpose and within stated bounds. The
-bounds are `max-lines`, `max-bytes`, the cooldown between batches that were
-carried out, and a limit on how many batches may be opened in a period, which
-is what bounds batches that fail; the commands a server leaves uncharged behind
-a failed batch are bounded by the size a batch may have, and the failure by a
-cooldown of its own.
-Without a cooldown, a client could use consecutive batches to write far faster
-than the server intends to allow, and each write may be relayed to other
-servers and to subscribed clients.
+bounds are `max-lines`, `max-bytes`, the price charged for each batch that is
+carried out, a charge by size for what the server reads and throws away, and
+a limit on how many batches may be opened in a period. Without a price on each
+batch, a client could use consecutive batches to write far faster than the
+server intends to allow, and each write may be relayed to other servers and
+to subscribed clients.
 
 A full batch produces a large answer in one burst. An attacker who can make a
 victim's own client send large batches cannot gain from this, but a server
@@ -968,51 +970,21 @@ The client was subscribed to both keys.
 Setting and subscribing in one batch
 
     Client: BATCH +m1 evilnet.github.io/metadata-batch *
-    Client: @batch=m1 METADATA * SUB example.org/layout $bad
-    Client: @batch=m1 METADATA * SET $bad :x
+    Client: @batch=m1 METADATA * SUB example.org/layout
     Client: @batch=m1 METADATA * SET example.org/theme :dark
-    Client: @batch=m1 METADATA * UNSUB example.org/never-subscribed
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Batch m1 holds SUB and UNSUB lines only: a metadata batch holds one kind of command
     Client: BATCH -m1
 
-    Server: :irc.example.com BATCH +Rb8 evilnet.github.io/metadata-batch-set nick
-    Server: @batch=Rb8 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
-    Server: @batch=Rb8 :irc.example.com 761 nick nick example.org/theme * :dark
-    Server: :irc.example.com BATCH -Rb8
-    Server: :irc.example.com BATCH +Rb9 evilnet.github.io/metadata-batch-sub nick
-    Server: @batch=Rb9 :irc.example.com 770 nick example.org/layout
-    Server: @batch=Rb9 :irc.example.com FAIL METADATA KEY_INVALID $bad :Invalid key name
-    Server: :irc.example.com BATCH -Rb9
-
-The `SET` commands were processed first, though the `SUB` was sent before
-them. The two `FAIL METADATA KEY_INVALID $bad` replies are told apart by the
-batch they are in: the first answers the first `SET`, the second the `SUB`.
-The `UNSUB` of a key the client was not subscribed to was answered with
-nothing by this server.
+The first command made the batch one of subscriptions, so the `SET` fails it.
+Nothing was applied, the `SUB` included, and the server sends nothing in
+reply to `BATCH -m1`. A client that needs both sends two batches. In this and
+the examples below that fail at a command, the server sends the `FAIL BATCH`
+when it reads that command; the client may have sent the rest of the batch by
+then.
 
 ---
 
 A labeled batch
-
-    Client: @label=abc BATCH +s2 evilnet.github.io/metadata-batch *
-    Client: @batch=s2 METADATA * SET example.org/theme :light
-    Client: @batch=s2 METADATA * SUB example.org/theme
-    Client: BATCH -s2
-
-    Server: @label=abc :irc.example.com BATCH +m4T labeled-response
-    Server: @batch=m4T :irc.example.com BATCH +m4U evilnet.github.io/metadata-batch-set nick
-    Server: @batch=m4U :irc.example.com 761 nick nick example.org/theme * :light
-    Server: @batch=m4T :irc.example.com BATCH -m4U
-    Server: @batch=m4T :irc.example.com BATCH +m4V evilnet.github.io/metadata-batch-sub nick
-    Server: @batch=m4V :irc.example.com 770 nick example.org/theme
-    Server: @batch=m4T :irc.example.com BATCH -m4V
-    Server: :irc.example.com BATCH -m4T
-
-The answer is two messages, so it is a `labeled-response` batch carrying the
-label, with the two batches nested in it.
-
----
-
-A labeled batch of `SET` commands only
 
     Client: @label=abd BATCH +s15 evilnet.github.io/metadata-batch *
     Client: @batch=s15 METADATA * SET example.org/theme :light
@@ -1023,6 +995,8 @@ A labeled batch of `SET` commands only
     Server: :irc.example.com BATCH -m5U
 
 The answer is one message, the `-set` batch, which carries the label itself.
+An answer of more than one message would be wrapped in a `labeled-response`
+batch carrying the label.
 
 ---
 
@@ -1031,12 +1005,12 @@ A labeled batch that fails
     Client: @label=def BATCH +s11 evilnet.github.io/metadata-batch *
     Client: @batch=s11 METADATA * SET example.org/theme :light
     Client: @batch=s11 METADATA * GET example.org/theme
+    Server: @label=def :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
     Client: BATCH -s11
 
-    Server: @label=def :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
-
-The `FAIL BATCH` carries the label of the opening `BATCH`. Nothing was stored,
-and the server sends nothing in reply to `BATCH -s11`.
+The `FAIL BATCH` carries the label of the opening `BATCH` and is sent at the
+`GET`, a command a batch may not hold. Nothing was stored, and the server
+sends nothing in reply to `BATCH -s11`.
 
 ---
 
@@ -1045,9 +1019,7 @@ An empty batch
     Client: BATCH +s12 evilnet.github.io/metadata-batch *
     Client: BATCH -s12
 
-The server sends nothing in answer. The batch is processed like any other
-batch all the same: the server may refuse the next batch for a time, as after
-any batch it processed. Labeled, it is answered with an `ACK`:
+The server sends nothing in answer. Labeled, it is answered with an `ACK`:
 
     Client: @label=ghi BATCH +s14 evilnet.github.io/metadata-batch *
     Client: BATCH -s14
@@ -1056,30 +1028,29 @@ any batch it processed. Labeled, it is answered with an `ACK`:
 
 ---
 
-Setting keys on a channel
+A target other than the client
 
     Client: BATCH +s3 evilnet.github.io/metadata-batch #channel
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :A metadata batch targets the client itself only
     Client: @batch=s3 METADATA #channel SET display-name :The Channel
-    Client: @batch=s3 METADATA #channel SET avatar :https://example.org/c.png
     Client: BATCH -s3
 
-    Server: :irc.example.com BATCH +b7O evilnet.github.io/metadata-batch-set #channel
-    Server: @batch=b7O :irc.example.com 761 nick #channel display-name * :The Channel
-    Server: @batch=b7O :irc.example.com 761 nick #channel avatar * :https://example.org/c.png
-    Server: :irc.example.com BATCH -b7O
+The opening is refused: a metadata batch targets the client itself. The
+command tagged with `s3` is ignored, and the server sends nothing in reply to
+`BATCH -s3`. An opening on another user's nickname is refused the same way.
 
 ---
 
 A command for another target
 
-    Client: BATCH +s4 evilnet.github.io/metadata-batch #foo
-    Client: @batch=s4 METADATA #bar SET display-name :Bar
+    Client: BATCH +s4 evilnet.github.io/metadata-batch *
+    Client: @batch=s4 METADATA * SET example.org/theme :dark
+    Client: @batch=s4 METADATA othernick SET example.org/theme :dark
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID_TARGET * othernick :Invalid metadata batch target
     Client: BATCH -s4
 
-    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID_TARGET #foo #bar :Invalid metadata batch target
-
-The server sends nothing in reply to `BATCH -s4`: the batch had already
-failed.
+Nothing was stored, the first `SET` included, and the server sends nothing in
+reply to `BATCH -s4`: the batch had already failed.
 
 ---
 
@@ -1098,31 +1069,34 @@ unknown command (`421`).
 
 ---
 
-A target that cannot hold a batch
-
-    Client: BATCH +s8 evilnet.github.io/metadata-batch othernick
-
-    Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
-
----
-
 `max-lines` exceeded
 
     Server: CAP * LS :evilnet.github.io/metadata-batch=max-lines=100,max-bytes=32768
 
     Client: BATCH +s5 evilnet.github.io/metadata-batch *
     Client: @batch=s5 METADATA * SET example.org/k000 :v
-    ... 100 more lines ...
-
+    ... 99 more lines, example.org/k001 to example.org/k099 ...
+    Client: @batch=s5 METADATA * SET example.org/k100 :v
     Server: :irc.example.com FAIL BATCH METADATA_BATCH_MAX_LINES 100 :Metadata batch max-lines exceeded
+    Client: BATCH -s5
+
+The 101st command fails the batch. Nothing was stored.
 
 ---
 
-A batch opened too soon after the last
+A batch the server will not take now
 
     Client: BATCH +s6 evilnet.github.io/metadata-batch *
+    Client: @batch=s6 METADATA * SET example.org/theme :dark
+    Client: @batch=s6 METADATA * SET example.org/font-size :14
+    Client: BATCH -s6
 
-    Server: :irc.example.com FAIL BATCH METADATA_BATCH_COOLDOWN 6 :Metadata batch cooldown active; retry after the listed seconds
+    Server: :irc.example.com FAIL BATCH METADATA_BATCH_COOLDOWN 42 :Metadata batch refused by the rate meter; retry after the listed seconds
+
+The reply answers the closing `BATCH`, where the server judged the whole
+batch; none of its commands was processed. The same batch sent again 42
+seconds later is taken, unless the client or its account has been charged
+more in the meantime.
 
 ---
 
@@ -1131,9 +1105,8 @@ A command that does not belong in the batch
     Client: BATCH +s7 evilnet.github.io/metadata-batch *
     Client: @batch=s7 METADATA * SET example.org/theme :dark
     Client: @batch=s7 METADATA * CLEAR
-    Client: BATCH -s7
-
     Server: :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
+    Client: BATCH -s7
 
 Nothing was stored: the batch failed as a whole.
 
