@@ -32,7 +32,8 @@ import * as tls from 'node:tls';
  * SASL login's 903, before CAP END), where the server takes a batch.  A
  * member longer than a member can be (584 bytes without its line ending)
  * fails the batch, FAIL BATCH METADATA_BATCH_INVALID.  Where a batch of
- * each kind is in flight, the room is one batch's, never the sum.
+ * each kind is in flight, the room is one batch's, never the sum (case 7
+ * proves it: both kinds in flight at once).
  *
  * Members are padded to size with a source prefix, which a client's line
  * may carry and which max-bytes does not count (nor tags, additional
@@ -266,6 +267,7 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
     oper.send('RESET METADATA_BATCH_METER_WINDOW');
     oper.send('RESET MULTILINE_METER_WINDOW');
     oper.send('RESET BATCH_RATE_LIMIT');
+    oper.send('RESET CLIENT_BATCH_TIMEOUT');
     await sync(oper);
   }, 60000);
 
@@ -282,6 +284,7 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
       oper.send('RESET METADATA_BATCH_METER_WINDOW');
       oper.send('RESET MULTILINE_METER_WINDOW');
       oper.send('RESET BATCH_RATE_LIMIT');
+      oper.send('RESET CLIENT_BATCH_TIMEOUT');
       await sync(oper);
     } catch (e) { console.warn(`[cleanup] settings: ${e}`); }
     try { oper.send('QUIT'); oper.close(); } catch { /* gone */ }
@@ -510,6 +513,55 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
         expect(bytes(md) + bytes(ml), 'they would fit both rooms').toBeLessThan(NORMAL + MD_ROOM + ML_ROOM);
         await closeGate(s);
         oneWrite(s, [...md, ...ml]);
+        const outcome = await killedOr(s, pingPong(s, 30000), 30000);
+        expect(outcome, 'dropped for Excess Flood').toBe('killed (Excess Flood)');
+      });
+    });
+  }, 150000);
+
+  it('7 a metadata batch open and a multiline tail live at once: the room is the larger kind\'s, never the sum', async () => {
+    // Both kinds in flight on purpose: a metadata batch is OPEN and a
+    // multiline opening behind it is refused by the limit on openings
+    // (BATCH_RATE_LIMIT 1, the minute's one opening taken by the metadata
+    // batch; the limit is checked before the replace, so the metadata batch
+    // stays open), which starts the multiline TAIL.  Both are set up with
+    // the gate open; then the gate is closed inside the open batch (PINGs,
+    // 2 s each, with CLIENT_BATCH_TIMEOUT raised to 120 so neither the open
+    // batch nor the tail ends meanwhile), and the refused batch's dead
+    // lines and the open batch's members are written at once: 76,180 bytes
+    // waiting unparsed together, over the normal size plus the larger room
+    // (70,990) and within the normal size plus both rooms (129,800).  A
+    // server giving one batch's room drops the client for Excess Flood; one
+    // summing the kinds' rooms keeps it (RED against a throwaway build whose
+    // batch_room() returns the sum).  No batch is closed: the meters take
+    // nothing.
+    await withSetting('BATCH_RATE_LIMIT', 1, async () => {
+      await withSetting('CLIENT_BATCH_TIMEOUT', 120, async () => {
+        const chan = uniqueChannel('bm7');
+        const s = await lagged('bm7s', { chan, multiline: true });
+        // 64-byte references: every line below is 584 bytes as sent, a
+        // 512-byte body (a longer body would be cut to 512 as it is read,
+        // recv_clip(), and the queue would hold less than was written).
+        const mdRef = ref64('bm7d');
+        const mlRef = ref64('bm7m');
+        const mark = s.allParsedLines.length;
+        s.send(`BATCH +${mdRef} ${MD_CAP} *`);
+        s.send(`BATCH +${mlRef} draft/multiline ${chan}`);
+        await sync(s);
+        const fails = failsBatch(s, mark);
+        expect(fails.map(m => m.params.slice(1, 3)), `the multiline opening refused, nothing else: ${fails.map(m => m.raw).join(' | ')}`)
+          .toEqual([['RATE_LIMIT_EXCEEDED', mlRef]]);
+        await closeGate(s);
+        const dead = mlMembers(mlRef, chan, 'g7', 60, 584);
+        const mem = Array.from({ length: 70 }, () => mdMember(mdRef, 'bfm7.k', 584));
+        expect([...dead, ...mem].every(l => Buffer.byteLength(l) === 584), 'every line 584 bytes').toBe(true);
+        const both = bytes(dead) + bytes(mem);
+        console.log(`[batch-flood-room-metadata] 7: ${bytes(dead)} dead multiline + ${bytes(mem)} metadata members = ${both} bytes`);
+        expect(both, 'over the normal size plus the larger room').toBeGreaterThan(NORMAL + Math.max(MD_ROOM, ML_ROOM) + 3000);
+        expect(both + 100, 'within the normal size plus both rooms').toBeLessThan(NORMAL + MD_ROOM + ML_ROOM);
+        expect(bytes(dead) + 100, 'the dead lines alone fit the tail\'s room').toBeLessThan(NORMAL + ML_ROOM);
+        expect(bytes(mem) + 100, 'the members alone fit the open batch\'s room').toBeLessThan(NORMAL + MD_ROOM);
+        oneWrite(s, [...dead, ...mem]);
         const outcome = await killedOr(s, pingPong(s, 30000), 30000);
         expect(outcome, 'dropped for Excess Flood').toBe('killed (Excess Flood)');
       });

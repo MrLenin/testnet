@@ -6,6 +6,7 @@ import {
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import { setFeature } from '../helpers/trim-stats.js';
+import { awaitMetadataBatchAnswer, METADATA_BATCH_SUB } from '../helpers/metadata-batch-answer.js';
 
 /**
  * Excess Flood: room for one client batch in flight.
@@ -30,14 +31,17 @@ import { setFeature } from '../helpers/trim-stats.js';
  *
  * Every batch here is written with ONE socket write (oneWrite()), so the
  * server may read it in one go, as TLS hands it over.  Cases 2-6 need
- * fake lag (port 6675, class RequireSASL, 2 and 120, logged in by SASL):
- * the lines wait unparsed behind the 10-second gate there, five pool
- * accounts in all.  The others send from 6667 (no fake lag, not logged
+ * fake lag (port 6675, class RequireSASL, 2 and 120, logged in by SASL),
+ * and case 8: the lines wait unparsed behind the 10-second gate there, six
+ * pool accounts in all.  The others send from 6667 (no fake lag, not logged
  * in): the account pool holds ten accounts and a lagged sender keeps its
  * own until afterAll.
  */
 
 const LAG_PORT = 6675;
+const MD_CAP = 'evilnet.github.io/metadata-batch';
+const NORMAL = 9727;
+const MD_ROOM = 100 * 586 + 210;      // 58,810: the metadata batch's room, the smaller
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const newRef = (): string => `bf${uniqueId().slice(0, 6)}`;
 
@@ -116,14 +120,15 @@ describe('Excess Flood: room for one batch in flight', () => {
   }
 
   /** A sender on the lagged port, logged in by SASL with an account of its
-   * own (held until afterAll), in @a chan when given. */
-  async function lagged(prefix: string, chan?: string, nick = uniqueNick(prefix)): Promise<RawSocketClient> {
+   * own (held until afterAll), in @a chan when given, with @a extraCaps. */
+  async function lagged(prefix: string, chan?: string, nick = uniqueNick(prefix),
+                        extraCaps: string[] = []): Promise<RawSocketClient> {
     const acc = await getTestAccount();
     if (acc.fromPool) accounts.push(acc.account);
     const c = await createRawSocketClient(PRIMARY_SERVER.host, LAG_PORT);
     clients.push(c);
     await c.capLs();
-    const r = await c.capReq(['sasl', 'batch', 'draft/multiline', 'message-tags']);
+    const r = await c.capReq(['sasl', 'batch', 'draft/multiline', 'message-tags', ...extraCaps]);
     expect(r.nak, 'CAP REQ').toEqual([]);
     const res = await authenticateSaslPlain(c, acc.account, acc.password);
     expect(res.success, `SASL PLAIN ${acc.account}: ${res.error ?? res.numeric}`).toBe(true);
@@ -204,6 +209,7 @@ describe('Excess Flood: room for one batch in flight', () => {
     oper.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await oper.waitForNumeric('381', 20000);
     oper.send('RESET MULTILINE_METER_WINDOW');
+    oper.send('RESET METADATA_BATCH_METER_WINDOW');
     oper.send('RESET BATCH_RATE_LIMIT');
     await sync(oper);
   }, 60000);
@@ -218,6 +224,7 @@ describe('Excess Flood: room for one batch in flight', () => {
   afterAll(async () => {
     try {
       oper.send('RESET MULTILINE_METER_WINDOW');
+      oper.send('RESET METADATA_BATCH_METER_WINDOW');
       oper.send('RESET BATCH_RATE_LIMIT');
       await sync(oper);
     } catch (e) { console.warn(`[cleanup] settings: ${e}`); }
@@ -417,4 +424,63 @@ describe('Excess Flood: room for one batch in flight', () => {
     expect(received(w, chan, 'f7'), 'nothing of the failed batch').toEqual([]);
     expect(errors(s), 'no ERROR').toEqual([]);
   }, 60000);
+
+  it('8 a multiline batch and a metadata batch written back to back within one batch of room are both taken', async () => {
+    // One room is for one batch at a time, whichever kind: a multiline
+    // batch and then a metadata batch, about 56.6 KB together, written at
+    // once behind a closed gate so both wait unparsed together.  Together
+    // they are within ONE room of the smaller kind (the metadata batch's,
+    // 58,810), sized so because a multiline opening waiting behind an open
+    // metadata batch is not yet remembered (a known deferred minor): at
+    // the first read the multiline opening waits and gives its room; once
+    // that batch is delivered, the metadata opening waits at the head of
+    // the queue and gives its own.  Members are padded with a source prefix
+    // (not counted by either kind's max-bytes; every SUB names one key).
+    // Both meters off for the case (the two prices, 288 s each, would
+    // stay on the pool account).
+    await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
+      await withSetting('METADATA_BATCH_METER_WINDOW', 0, async () => {
+        const chan = uniqueChannel('bf8');
+        const w = await plain('bf8w', chan);
+        const s = await lagged('bf8s', chan, uniqueNick('bf8s'), ['draft/metadata-2', MD_CAP]);
+        // 64-byte references; every member 584 bytes as sent: the tag
+        // "@batch=<64> " (72) in front of a 512-byte body.
+        const mlRef = `bf8m${uniqueId()}`.padEnd(64, 'r');
+        const mlMem: string[] = [];
+        for (let i = 0; i < 48; i++) {
+          const tail = ` PRIVMSG ${chan} :f8-${String(i).padStart(2, '0')} text`;
+          mlMem.push(`@batch=${mlRef} :${'p'.repeat(584 - `@batch=${mlRef} :`.length - tail.length)}${tail}`);
+        }
+        const ml = batch(mlRef, chan, mlMem);
+        const mdRef = `bf8d${uniqueId()}`.padEnd(64, 'r');
+        const key = 'bf8.k';
+        const mdMem: string[] = [];
+        for (let i = 0; i < 48; i++) {
+          const tags = `@batch=${mdRef} `;
+          const cmd = `METADATA * SUB ${key}`;
+          mdMem.push(`${tags}:${'p'.repeat(584 - tags.length - cmd.length - 2)} ${cmd}`);
+        }
+        const md = [`BATCH +${mdRef} ${MD_CAP} *`, ...mdMem, `BATCH -${mdRef}`];
+        expect([...mlMem, ...mdMem].every(l => Buffer.byteLength(l) === 584), 'every member 584 bytes').toBe(true);
+        const both = bytes(ml) + bytes(md);
+        console.log(`[batch-flood-room] 8: ${bytes(ml)} multiline + ${bytes(md)} metadata = ${both} bytes`);
+        expect(both, 'far over the normal size').toBeGreaterThan(5 * NORMAL);
+        expect(both + 100, 'both (and a waiting PING) within one metadata room').toBeLessThan(MD_ROOM);
+        await closeGate(s);
+        const mark = s.allParsedLines.length;
+        oneWrite(s, [...ml, ...md]);
+        const done = (async (): Promise<void> => {
+          await receivedLine(w, chan, 'f8', 47, 40000);
+          await awaitMetadataBatchAnswer(s, mark, [METADATA_BATCH_SUB], 40000);
+        })();
+        const outcome = await killedOr(s, done, 40000);
+        expect(outcome, 'both taken, not killed').toBe('done');
+        expect(received(w, chan, 'f8').length, 'all 48 multiline lines delivered').toBe(48);
+        expect(s.allParsedLines.slice(mark).filter(m => m.command === '770'
+          && m.params[m.params.length - 1] === key).length, 'a 770 per metadata member').toBe(48);
+        expect(failsBatch(s, mark).map(m => m.raw), 'no FAIL BATCH').toEqual([]);
+        expect(errors(s), 'no ERROR').toEqual([]);
+      });
+    });
+  }, 150000);
 });

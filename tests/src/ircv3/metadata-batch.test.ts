@@ -1700,6 +1700,45 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(await mdGet(c, 'mb.rp3')).toBe('3');
     }, 60000);
 
+    it("the meter: a multiline charge does not hold the metadata meter (the kinds' clocks are apart)", async () => {
+      // Both windows 20 s.  A multiline batch of 8 lines of about 340 bytes
+      // (4 s each, 32 s) is admitted on an empty meter and leaves the
+      // multiline clock past its window: a second multiline batch at once
+      // is refused MULTILINE_COOLDOWN.  A metadata batch priced 16 s, sent
+      // right after, is admitted: on one clock for both kinds, 32 + 16 > 20
+      // would refuse it.
+      await setting('MULTILINE_METER_WINDOW', '20');
+      await setting('METADATA_BATCH_METER_WINDOW', '20');
+      try {
+        const { c, nick } = await accountClient(await freshAccount(), 'mbmk', { port: LAG_PORT, caps: ['draft/multiline'] });
+        const texts = Array.from({ length: 8 }, (_, i) => `mk-${i} ${'t'.repeat(300)}`);
+        const mlPrice = texts.reduce((n, t) => n + memberPrice(`@batch=m000000 PRIVMSG ${nick} :${t}`), 0);
+        expect(mlPrice, 'the multiline batch costs more than its window').toBeGreaterThan(20);
+        let mark = c.allParsedLines.length;
+        sendMultiline(c, nick, texts);
+        await sync(c);
+        expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'the multiline batch admitted').toEqual([]);
+        expect(c.allParsedLines.slice(mark).some(m => m.command === 'PRIVMSG' && (m.params[1] ?? '').startsWith('mk-7 ')),
+          'and delivered').toBe(true);
+        // The multiline meter is past its window now.
+        mark = c.allParsedLines.length;
+        const again = sendMultiline(c, nick, ['mk-again']);
+        const f = await c.waitForParsedLine(m => isFailBatch(m) && c.allParsedLines.indexOf(m) >= mark, 10000);
+        expect(f.params.slice(0, 2), `${again}: ${f.raw}`).toEqual(['BATCH', 'MULTILINE_COOLDOWN']);
+        // The metadata meter is not.
+        const lines = ['mb.mk1', 'mb.mk2', 'mb.mk3', 'mb.mk4'].map(bigSet);
+        expect(batchPrice(lines), "the metadata batch's price").toBe(16);
+        mark = c.allParsedLines.length;
+        const a = await runBatch(c, '*', lines);
+        expect(a.set!.map(shape)).toEqual(['761 mb.mk1', '761 mb.mk2', '761 mb.mk3', '761 mb.mk4']);
+        await sync(c);
+        expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'no FAIL BATCH for the metadata batch').toEqual([]);
+      } finally {
+        await reset('MULTILINE_METER_WINDOW');
+        await reset('METADATA_BATCH_METER_WINDOW');
+      }
+    }, 90000);
+
     it('the meter: window 0 turns the meter off', async () => {
       await setting('METADATA_BATCH_METER_WINDOW', '0');
       try {
