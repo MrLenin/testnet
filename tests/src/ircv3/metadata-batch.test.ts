@@ -972,6 +972,30 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(await mdGet(c, 'mb.self2')).toBe('mine');
   }, 60000);
 
+  // A member names the client itself by "*", its nick now, or the nick the
+  // batch was opened on -- also once that nick has changed: a client that
+  // pipelined a batch is not failed by a rename landing in the middle.
+  it('a member naming the nick the batch was opened on, sent after a nick change, is carried out with one naming *', async () => {
+    const { c, nick } = await accountClient(await freshAccount(), 'mbnr');
+    const newNick = uniqueNick('mbns');
+    const ref = `o${uniqueId().slice(0, 6)}`;
+    const mark = c.allParsedLines.length;
+    c.send(`BATCH +${ref} ${CAP} ${nick}`);
+    c.send(`NICK ${newNick}`);   // untagged, while the batch is open
+    const renamed = await c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    c.send(`@batch=${ref} METADATA ${nick} SET mb.or1 :old`);   // the old nick, after the rename
+    c.send(`@batch=${ref} METADATA * SET mb.or2 :star`);
+    c.send(`BATCH -${ref}`);
+    await sync(c);   // the batch's answer, or its FAIL, has arrived
+    console.log(`[metadata-batch] old-nick member after a rename: ${c.allParsedLines.slice(mark).map(m => m.raw).join(' | ')}`);
+    expect(c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL' && m.params[0] === 'BATCH').map(m => m.params.slice(0, 2)), 'no FAIL BATCH').toEqual([]);
+    const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 10000);
+    expectAnswerShape(a, [METADATA_BATCH_SET], renamed.params[0]);   // the nick now
+    expect((a.set ?? []).map(shape)).toEqual(['761 mb.or1', '761 mb.or2']);
+    expect(await mdGet(c, 'mb.or1'), 'the old-nick member, on the sender').toBe('old');
+    expect(await mdGet(c, 'mb.or2')).toBe('star');
+  }, 60000);
+
   /* ---------------------------------------------------------------- */
   /* Failures as a whole, the cooldown, the timeout and flood cost     */
   /* ---------------------------------------------------------------- */
