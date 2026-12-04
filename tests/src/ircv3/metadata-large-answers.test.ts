@@ -13,11 +13,9 @@
  *    send queue) is answered whole to a client that reads at a normal pace:
  *    100 761 lines in one top-level -set batch, nothing else among them, and the
  *    client stays connected.  The five batches that store the 500 keys are those full
- *    batches.  Each is judged by the metadata batch meter at its close; a
- *    batch the meter refuses is answered FAIL BATCH METADATA_BATCH_COOLDOWN
- *    <seconds> after its BATCH -, and the case waits that long and sends it
- *    again (on port 6667, class Users, every price is 0, so none is
- *    expected).  A hard pin;
+ *    batches.  Each is judged by the metadata batch meter at its close; on
+ *    port 6667 (class Users, no fake lag) every price is 0, so the meter
+ *    admits every batch and no FAIL BATCH is accepted.  A hard pin;
  *  - a client reading at a normal pace signs on holding those 500 keys and
  *    lists them with METADATA * LIST; a client that reads continuously
  *    through a small receive window (SO_RCVBUF 8192, 32768, 65536 asked,
@@ -100,9 +98,7 @@ const value = (i: number): string =>
  * within METADATA_BATCH_MAX_BYTES (32768).  A batch's price is what its
  * lines would cost sent alone, charged to the metadata meter at the close;
  * the class of port 6667 has no fake lag, so the price is 0 there and the
- * meter admits all five batches at once.  Should it refuse one, the FAIL
- * names the wait (including the refused batch's charge by size) and the
- * case waits it out. */
+ * meter admits all five batches at once: a FAIL BATCH is a failure. */
 const LINE_BYTES = 8 + 1 + 1 + 1 + 3 + 1 + 8 + 1 + VALUE_BYTES;
 
 /** The continuous-reader cases: the receive buffer asked for (the kernel
@@ -516,7 +512,7 @@ describe('metadata: large answers against a client send queue', () => {
         return `SET ${key(i)} :${value(i)}`;
       });
       let answer: { id: string; inner: Msg[]; bytes: number } | null = null;
-      for (let attempt = 0; attempt < 3 && !answer; attempt++) {
+      {
         const ref = `s${uniqueId().slice(0, 6)}`;
         const mark = c.allParsedLines.length;
         c.send(`BATCH +${ref} ${CAP} *`);
@@ -526,17 +522,9 @@ describe('metadata: large answers against a client send queue', () => {
           m => (m.command === 'FAIL' && m.params[0] === 'BATCH')
             || (m.command === 'BATCH' && (m.params[0] ?? '').startsWith('+') && m.params[1] === METADATA_BATCH_SET
               && c.allParsedLines.indexOf(m) >= mark), 20000);
-        if (first.command === 'FAIL') {
-          // The meter refused the batch at its close (the only refusal a
-          // well-formed batch can meet): wait as long as it says, send again.
-          expect(first.params[1], `batch ${b + 1}: ${first.raw}`).toBe('METADATA_BATCH_COOLDOWN');
-          expect(Number(first.params[2]), `batch ${b + 1}: the wait, ${first.raw}`).toBeGreaterThan(0);
-          const secs = Number(first.params[2]);
-          console.log(`[large-answers] batch ${b + 1}: METADATA_BATCH_COOLDOWN ${secs}`);
-          await sync(c);
-          await sleep(secs * 1000 + 1100);
-          continue;
-        }
+        // Every price is 0 on this port: the meter admits the batch, and
+        // nothing else can refuse a well-formed one.
+        expect(first.command, `batch ${b + 1}: no FAIL BATCH: ${first.raw}`).toBe('BATCH');
         const sid = first.params[0].slice(1);
         await c.waitForParsedLine(m => m.command === 'BATCH' && m.params[0] === `-${sid}`, 30000);
         const a = readMetadataBatchAnswer(c.allParsedLines.slice(mark), [METADATA_BATCH_SET]);

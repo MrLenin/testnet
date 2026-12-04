@@ -31,9 +31,10 @@ import * as tls from 'node:tls';
  * the same room is given inside the before-connect window only (after a
  * SASL login's 903, before CAP END), where the server takes a batch.  A
  * member longer than a member can be (584 bytes without its line ending)
- * fails the batch, FAIL BATCH METADATA_BATCH_INVALID.  Where a batch of
- * each kind is in flight, the room is one batch's, never the sum (case 7
- * proves it: both kinds in flight at once).
+ * fails the batch, FAIL BATCH METADATA_BATCH_INVALID.  Whatever is in
+ * flight, the room is one batch's of the larger kind the client may send
+ * (case 8: a multiline batch behind an open metadata batch gets the
+ * multiline room), never the sum (case 7: both kinds in flight at once).
  *
  * Members are padded to size with a source prefix, which a client's line
  * may carry and which max-bytes does not count (nor tags, additional
@@ -268,6 +269,7 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
     oper.send('RESET MULTILINE_METER_WINDOW');
     oper.send('RESET BATCH_RATE_LIMIT');
     oper.send('RESET CLIENT_BATCH_TIMEOUT');
+    oper.send('RESET METADATA_BATCH_MAX_LINES');
     await sync(oper);
   }, 60000);
 
@@ -285,6 +287,7 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
       oper.send('RESET MULTILINE_METER_WINDOW');
       oper.send('RESET BATCH_RATE_LIMIT');
       oper.send('RESET CLIENT_BATCH_TIMEOUT');
+      oper.send('RESET METADATA_BATCH_MAX_LINES');
       await sync(oper);
     } catch (e) { console.warn(`[cleanup] settings: ${e}`); }
     try { oper.send('QUIT'); oper.close(); } catch { /* gone */ }
@@ -491,14 +494,16 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
   }, 60000);
 
   it('6 a full metadata batch and a full multiline batch written at once behind a closed gate are an Excess Flood', async () => {
-    // Room for ONE batch, whichever kinds are in flight: the room of the
-    // larger kind, never the sum of both.  A metadata batch of 100 members
-    // of 400 bytes and a multiline batch of 100 members of 400 bytes (about
-    // 40.3 KB each, 80.7 KB both) wait unparsed together behind a closed
-    // gate: either alone is within the normal size plus its own room, the
-    // two pass the normal size plus the larger room (70,990) -- but not the
-    // normal size plus both rooms (129,800) -- and the client is dropped for
-    // Excess Flood.  Both meters off for the case.
+    // A guard that two batches written at once are not given room each.  A
+    // metadata batch of 100 members of 400 bytes and a multiline batch of
+    // 100 members of 400 bytes (about 40.3 KB each, 80.7 KB both) wait
+    // unparsed together behind a closed gate: either alone is within the
+    // normal size plus its own room, the two pass the normal size plus the
+    // larger room (70,990), and the client is dropped for Excess Flood.
+    // Nothing of either is parsed, so only the first opening is in flight
+    // (the scan remembers one): a build that summed the rooms of the kinds
+    // in flight would drop it too.  The proof of "never the sum" is case 7.
+    // Both meters off for the case.
     await withSetting('METADATA_BATCH_METER_WINDOW', 0, async () => {
       await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
         const chan = uniqueChannel('bm6');
@@ -519,7 +524,7 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
     });
   }, 150000);
 
-  it('7 a metadata batch open and a multiline tail live at once: the room is the larger kind\'s, never the sum', async () => {
+  it('7 a metadata batch open and a multiline tail live at once: the room is one batch\'s, never the sum', async () => {
     // Both kinds in flight on purpose: a metadata batch is OPEN and a
     // multiline opening behind it is refused by the limit on openings
     // (BATCH_RATE_LIMIT 1, the minute's one opening taken by the metadata
@@ -533,8 +538,9 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
     // (70,990) and within the normal size plus both rooms (129,800).  A
     // server giving one batch's room drops the client for Excess Flood; one
     // summing the kinds' rooms keeps it (RED against a throwaway build whose
-    // batch_room() returns the sum).  No batch is closed: the meters take
-    // nothing.
+    // batch_room() returns the sum).  It does not tell the larger room from
+    // the smaller (either drops the client): case 8 does.  No batch is
+    // closed: the meters take nothing.
     await withSetting('BATCH_RATE_LIMIT', 1, async () => {
       await withSetting('CLIENT_BATCH_TIMEOUT', 120, async () => {
         const chan = uniqueChannel('bm7');
@@ -567,4 +573,80 @@ describe('Excess Flood: room for one metadata batch in flight', () => {
       });
     });
   }, 150000);
+
+  it('8 a multiline batch waiting behind an open metadata batch gets the larger room: both taken', async () => {
+    // METADATA_BATCH_MAX_LINES 20: the metadata room is 20 x 586 + 210 =
+    // 11,930 (21,657 with the normal size), the multiline room stays 61,263
+    // (70,990).  A metadata batch is OPENED with the gate open; then the
+    // gate is closed inside it (CLIENT_BATCH_TIMEOUT 120, so it does not
+    // time out meanwhile), and its members, its end and a whole multiline
+    // batch of 50 members are written at once: about 30 KB waiting unparsed
+    // together, over the normal size plus the metadata room and within the
+    // normal size plus the multiline room.  The room while a batch is in
+    // flight is the larger over every kind the client may send, so both
+    // are taken.  (A server giving the open batch's own kind's room drops
+    // the client for Excess Flood: the unit truth table,
+    // batch_meter_cmocka test_room_in_flight, is the RED.)  Multiline
+    // members are padded with a source prefix (max-bytes counts the text
+    // only).  Both meters off for the case.
+    const MD_LINES = 20;
+    const mdRoom20 = MD_LINES * 586 + 210;
+    await withSetting('METADATA_BATCH_MAX_LINES', MD_LINES, async () => {
+      await withSetting('CLIENT_BATCH_TIMEOUT', 120, async () => {
+        await withSetting('METADATA_BATCH_METER_WINDOW', 0, async () => {
+          await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
+            const chan = uniqueChannel('bm8');
+            const w = await createClientOnServer(PRIMARY_SERVER);
+            clients.push(w);
+            await w.capLs(302);
+            const wr = await w.capReq(['batch', 'draft/multiline', 'message-tags']);
+            expect(wr.nak, 'CAP REQ').toEqual([]);
+            w.capEnd();
+            w.register(uniqueNick('bm8w'));
+            await w.waitForNumeric('001', 15000);
+            await w.waitForNumeric(['376', '422'], 15000);
+            w.send(`JOIN ${chan}`);
+            await w.waitForJoin(chan, undefined, 10000);
+            const s = await lagged('bm8s', { chan, multiline: true });
+            const mdRef = ref64('bm8d');
+            const mlRef = ref64('bm8m');
+            const key = 'bfm8.k';
+            let mark = s.allParsedLines.length;
+            s.send(`BATCH +${mdRef} ${MD_CAP} *`);
+            await sync(s);
+            expect(failsBatch(s, mark).map(m => m.raw), 'the metadata batch is open').toEqual([]);
+            await closeGate(s);
+            const md = [mdMember(mdRef, key, 100), mdMember(mdRef, key, 100), `BATCH -${mdRef}`];
+            const mlMem: string[] = [];
+            for (let i = 0; i < 50; i++) {
+              const tail = ` PRIVMSG ${chan} :g8-${String(i).padStart(2, '0')} text`;
+              const head = `@batch=${mlRef} :`;
+              mlMem.push(`${head}${'p'.repeat(584 - head.length - tail.length)}${tail}`);
+            }
+            expect(mlMem.every(l => Buffer.byteLength(l) === 584), 'every multiline member 584 bytes').toBe(true);
+            const ml = [`BATCH +${mlRef} draft/multiline ${chan}`, ...mlMem, `BATCH -${mlRef}`];
+            const all = bytes(md) + bytes(ml);
+            console.log(`[batch-flood-room-metadata] 8: ${bytes(md)} metadata + ${bytes(ml)} multiline = ${all} bytes`);
+            expect(all, 'over the normal size plus the metadata room').toBeGreaterThan(NORMAL + mdRoom20 + 3000);
+            expect(all + 100, 'within the normal size plus the multiline room').toBeLessThan(NORMAL + ML_ROOM);
+            mark = s.allParsedLines.length;
+            oneWrite(s, [...md, ...ml]);
+            const done = (async (): Promise<void> => {
+              await awaitMetadataBatchAnswer(s, mark, [METADATA_BATCH_SUB], 40000);
+              await w.waitForParsedLine(m => m.command === 'PRIVMSG'
+                && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase()
+                && (m.params[1] ?? '').startsWith('g8-49 '), 40000);
+            })();
+            const outcome = await killedOr(s, done, 40000);
+            expect(outcome, 'both taken, not killed').toBe('done');
+            expect(subOks(s, mark, key).length, 'a 770 per metadata member').toBe(2);
+            expect(w.allParsedLines.filter(m => m.command === 'PRIVMSG'
+              && (m.params[1] ?? '').startsWith('g8-')).length, 'all 50 multiline lines delivered').toBe(50);
+            expect(failsBatch(s, mark).map(m => m.raw), 'no FAIL BATCH').toEqual([]);
+            expect(errors(s), 'no ERROR').toEqual([]);
+          });
+        });
+      });
+    });
+  }, 180000);
 });

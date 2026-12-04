@@ -998,7 +998,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
   }, 60000);
 
   /* ---------------------------------------------------------------- */
-  /* Failures as a whole, the cooldown, the timeout and flood cost     */
+  /* Failures as a whole, the meter, the timeout and flood cost        */
   /* ---------------------------------------------------------------- */
 
   describe('failures and flood accounting', () => {
@@ -1345,8 +1345,12 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       const s1 = openWith(c, '*', ['METADATA * SET mb.r1 :1']);
       const a = await runBatch(c, '*', ['SET mb.r2 :2']);
       expect(a.set!.map(shape)).toEqual(['761 mb.r2']);
-      expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.params.slice(0, 2)), 's1 fails when s2 opens')
+      const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+      expect(fails.map(m => m.params.slice(0, 2)), 's1 fails when s2 opens')
         .toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      // The FAIL is s1's: its description names s1 (no context parameter).
+      expect(fails[0].params.length, fails[0].raw).toBe(3);
+      expect(fails[0].params[2], fails[0].raw).toContain(s1);
       await closeAnswersNothing(c, s1);
       expect(await mdGet(c, 'mb.r1')).toBeNull();
       expect(await mdGet(c, 'mb.r2')).toBe('2');

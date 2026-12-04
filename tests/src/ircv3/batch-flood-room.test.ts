@@ -7,6 +7,7 @@ import {
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import { setFeature } from '../helpers/trim-stats.js';
 import { awaitMetadataBatchAnswer, METADATA_BATCH_SUB } from '../helpers/metadata-batch-answer.js';
+import * as tls from 'node:tls';
 
 /**
  * Excess Flood: room for one client batch in flight.
@@ -32,10 +33,11 @@ import { awaitMetadataBatchAnswer, METADATA_BATCH_SUB } from '../helpers/metadat
  * Every batch here is written with ONE socket write (oneWrite()), so the
  * server may read it in one go, as TLS hands it over.  Cases 2-6 need
  * fake lag (port 6675, class RequireSASL, 2 and 120, logged in by SASL),
- * and case 8: the lines wait unparsed behind the 10-second gate there, six
- * pool accounts in all.  The others send from 6667 (no fake lag, not logged
- * in): the account pool holds ten accounts and a lagged sender keeps its
- * own until afterAll.
+ * and case 8: the lines wait unparsed behind the 10-second gate there.
+ * Case 9 is case 1 over TLS (6697) from a client registered and logged
+ * in by SASL.  Seven pool accounts in all.  The others send from 6667 (no
+ * fake lag, not logged in): the account pool holds ten accounts and a
+ * lagged sender keeps its own until afterAll.
  */
 
 const LAG_PORT = 6675;
@@ -63,9 +65,62 @@ function batch(ref: string, target: string, lines: string[]): string[] {
 
 const bytes = (lines: string[]): number => lines.reduce((n, l) => n + Buffer.byteLength(l) + 2, 0);
 
+const TLS_PORT = Number(process.env.IRC_TLS_PORT || 6697);
+
+/** A bare IRC connection over TLS (the shared clients speak plain TCP):
+ * every line kept, PINGs answered.  The bed serves a self-signed chain;
+ * the server's identity is not what is tested.  A copy of
+ * batch-flood-room-metadata.test.ts's (the shared helper files hold other
+ * work). */
+class TlsLines {
+  readonly lines: string[] = [];
+  private sock: tls.TLSSocket | null = null;
+  private buf = '';
+
+  async connect(host: string, port: number): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.sock = tls.connect({ host, port, rejectUnauthorized: false }, () => resolve());
+      this.sock.once('error', reject);
+      this.sock.on('data', (d: Buffer) => this.onData(d.toString()));
+    });
+  }
+
+  private onData(chunk: string): void {
+    this.buf += chunk;
+    let i: number;
+    while ((i = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, i).replace(/\r$/, '');
+      this.buf = this.buf.slice(i + 1);
+      const ping = /^PING :?(\S+)/.exec(line);
+      if (ping) { this.send(`PONG :${ping[1]}`); continue; }
+      this.lines.push(line);
+    }
+  }
+
+  /** @a data as it is, in one socket write. */
+  write(data: string): void { this.sock?.write(data); }
+  send(line: string): void { this.write(`${line}\r\n`); }
+
+  /** The first line from index @a from on matching @a re. */
+  async waitFor(re: RegExp, from: number, timeout: number): Promise<string> {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const hit = this.lines.slice(from).find(l => re.test(l));
+      if (hit) return hit;
+      await sleep(50);
+    }
+    throw new Error(`timed out waiting for ${re}; saw:\n${this.lines.slice(-8).join('\n')}`);
+  }
+
+  close(): void {
+    try { this.send('QUIT'); this.sock?.end(); } catch { /* gone */ }
+  }
+}
+
 describe('Excess Flood: room for one batch in flight', () => {
   let oper: RawSocketClient;
   const clients: RawSocketClient[] = [];
+  const tlsClients: TlsLines[] = [];
   const accounts: string[] = [];
 
   async function sync(c: RawSocketClient, timeout = 30000): Promise<void> {
@@ -219,6 +274,7 @@ describe('Excess Flood: room for one batch in flight', () => {
       try { c.send('QUIT'); c.close(); } catch { /* gone */ }
     }
     clients.length = 0;
+    for (const c of tlsClients.splice(0)) c.close();
   });
 
   afterAll(async () => {
@@ -426,18 +482,20 @@ describe('Excess Flood: room for one batch in flight', () => {
   }, 60000);
 
   it('8 a multiline batch and a metadata batch written back to back within one batch of room are both taken', async () => {
-    // One room is for one batch at a time, whichever kind: a multiline
-    // batch and then a metadata batch, about 56.6 KB together, written at
-    // once behind a closed gate so both wait unparsed together.  Together
-    // they are within ONE room of the smaller kind (the metadata batch's,
-    // 58,810), sized so because a multiline opening waiting behind an open
-    // metadata batch is not yet remembered (a known deferred minor): at
-    // the first read the multiline opening waits and gives its room; once
-    // that batch is delivered, the metadata opening waits at the head of
-    // the queue and gives its own.  Members are padded with a source prefix
-    // (not counted by either kind's max-bytes; every SUB names one key).
-    // Both meters off for the case (the two prices, 288 s each, would
-    // stay on the pool account).
+    // A guard that two batches of two kinds written back to back are both
+    // carried out: a multiline batch and then a metadata batch, about
+    // 56.6 KB together, written at once behind a closed gate so both wait
+    // unparsed together.  The whole write is queued under the room the
+    // multiline opening, found waiting first, gives before anything is
+    // parsed (one batch's room of the larger kind the client may send), so
+    // the metadata room is not what this case tests: a build without a
+    // metadata room passes it too.  (The larger room given behind an open
+    // metadata batch is batch-flood-room-metadata.test.ts case 8.)  Sized
+    // under the smaller room (58,810) so that it holds whichever kind's
+    // room counts.  Members are padded with a source prefix (not counted
+    // by either kind's max-bytes; every SUB names one key).  Both meters
+    // off for the case (the two prices, 288 s each, would stay on the pool
+    // account).
     await withSetting('MULTILINE_METER_WINDOW', 0, async () => {
       await withSetting('METADATA_BATCH_METER_WINDOW', 0, async () => {
         const chan = uniqueChannel('bf8');
@@ -483,4 +541,62 @@ describe('Excess Flood: room for one batch in flight', () => {
       });
     });
   }, 150000);
+
+  it('9 a full batch written at once over TLS by a registered client is delivered, not killed', async () => {
+    // Case 1 over TLS (6697, class Bouncer: fake lag 2 and 120), from a
+    // client registered and logged in by SASL, as production clients
+    // connect: 60 members of 250 bytes, about 15.2 KB on the wire, in one
+    // write.  The server reads TLS a record at a time (up to 16 KB) and
+    // keeps reading while OpenSSL holds decrypted data, so the whole write
+    // can be queued in one go, over the 9,727 a connection may hold
+    // unparsed: the batch's opening, found waiting, gives it room.
+    const chan = uniqueChannel('bf9');
+    const w = await plain('bf9w', chan);
+    const acc = await getTestAccount();
+    if (acc.fromPool) accounts.push(acc.account);
+    const c = new TlsLines();
+    tlsClients.push(c);
+    await c.connect(PRIMARY_SERVER.host, TLS_PORT);
+    c.send('CAP LS 302');
+    await c.waitFor(/ CAP \S+ LS :/, 0, 10000);
+    let from = c.lines.length;
+    c.send('CAP REQ :sasl batch draft/multiline message-tags');
+    expect(await c.waitFor(/ CAP \S+ (ACK|NAK) /, from, 10000), 'CAP REQ').toMatch(/ ACK /);
+    from = c.lines.length;
+    c.send('AUTHENTICATE PLAIN');
+    await c.waitFor(/(^|\s)AUTHENTICATE \+$/, from, 10000);
+    from = c.lines.length;
+    c.send(`AUTHENTICATE ${Buffer.from(`${acc.account}\0${acc.account}\0${acc.password}`).toString('base64')}`);
+    expect(await c.waitFor(/ (903|904|905) /, from, 20000), `SASL PLAIN ${acc.account}`).toMatch(/ 903 /);
+    const nick = uniqueNick('bf9s');
+    c.send(`NICK ${nick}`);
+    c.send(`USER ${nick} 0 * :batch flood room over TLS`);
+    c.send('CAP END');
+    await c.waitFor(/ 001 /, from, 20000);
+    await c.waitFor(/ (376|422) /, from, 15000);
+    await sleep(400);
+    from = c.lines.length;
+    c.send('BOUNCER SET HOLD off');
+    await c.waitFor(/ NOTE | FAIL |BOUNCER.*SETTINGS_UPDATED/, from, 5000).catch(() => '');
+    from = c.lines.length;
+    c.send(`JOIN ${chan}`);
+    await c.waitFor(new RegExp(` JOIN :?${chan.replace(/[#.]/g, m => `\\${m}`)}( |$)`, 'i'), from, 10000);
+    const ref = newRef();
+    const lines = batch(ref, chan, members(ref, chan, 'f9', 60, 250));
+    expect(bytes(lines)).toBeGreaterThan(NORMAL);
+    from = c.lines.length;
+    c.write(lines.map(l => `${l}\r\n`).join(''));
+    const outcome = await Promise.race([
+      c.waitFor(/^ERROR /, from, 20000).then(l => `killed (${l.replace(/^.*\(([^()]*)\)\s*$/, '$1')})`, () => 'timeout'),
+      receivedLine(w, chan, 'f9', 59, 20000).then(() => 'done', () => 'timeout'),
+    ]);
+    expect(outcome, 'delivered, not killed').toBe('done');
+    expect(received(w, chan, 'f9').length, 'all 60 lines delivered').toBe(60);
+    const since = c.lines.slice(from);
+    expect(since.filter(l => / FAIL BATCH /.test(l)), 'no FAIL BATCH').toEqual([]);
+    const tok = `bf9p${uniqueId().slice(0, 6)}`;
+    c.send(`PING :${tok}`);
+    await c.waitFor(new RegExp(`PONG .*${tok}`), from, 10000);
+    expect(c.lines.filter(l => /^ERROR /.test(l)), 'no ERROR').toEqual([]);
+  }, 90000);
 });
