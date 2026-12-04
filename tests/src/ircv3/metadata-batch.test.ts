@@ -17,21 +17,23 @@
  *
  * Runtime settings changes are put back in afterAll.
  *
- * The batch ("Sent by clients", "Sent by servers", "Labeled response"): the
- * METADATA lines tagged with an open batch's reference are held until its
- * BATCH -, then applied in two passes -- every SET in the order sent, then
- * every SUB and UNSUB in the order sent -- each answered as it would be
- * alone at that point (today's draft/metadata-2 replies: 761, 766, 770, 771,
- * FAIL METADATA). The server sends no batch of the client's type: the answer
- * is an evilnet.github.io/metadata-batch-set batch with exactly one reply per
- * SET, when the batch held a SET, then an evilnet.github.io/metadata-batch-sub
- * batch with the replies of the SUBs and UNSUBs, when it held one; each has
- * the target as the replies name it as its one parameter (the client's nick
- * now for a self target, the channel), and every reply carries its batch's
- * tag. Unlabeled they are top-level and an empty batch is answered by
- * nothing; labeled, they are the labeled response to the client's BATCH +
- * (a labeled-response batch around them, the label on a lone batch's
- * BATCH +, an ACK for an empty batch). No batch of the client's type, and no
+ * The batch ("Sent by clients", "Sent by servers", "Labeled response"): a
+ * batch is opened on the client itself ("*" or its own nick; a channel or
+ * anyone else is refused at the opening) and holds one kind of command,
+ * fixed by its first member: SETs, or subscriptions (SUB and UNSUB). A
+ * member of the other kind, or one naming anything but the client, fails
+ * the batch at that member. The METADATA lines tagged with an open batch's
+ * reference are held until its BATCH -, then applied in the order sent,
+ * each answered as it would be alone at that point (today's
+ * draft/metadata-2 replies: 761, 766, 770, 771, FAIL METADATA). The server
+ * sends no batch of the client's type: the answer is one batch of the kind
+ * -- evilnet.github.io/metadata-batch-set with exactly one reply per SET,
+ * or evilnet.github.io/metadata-batch-sub with the replies of the SUBs and
+ * UNSUBs -- with the client's nick now as its one parameter, and every
+ * reply carries its tag. Unlabeled it is top-level and an empty batch is
+ * answered by nothing; labeled, it is the labeled response to the client's
+ * BATCH + (the label on its BATCH +, a labeled-response batch around it
+ * when another line goes with it, an ACK for an empty batch). No batch of the client's type, and no
  * `metadata` batch, is sent. Every answer is read through one helper
  * (helpers/metadata-batch-answer.ts). Each case logs in a fresh Keycloak
  * account, so its keys start empty; the accounts are deleted in afterAll.
@@ -43,7 +45,8 @@
  *
  * Failures and cost ("Errors", "Server implementation considerations",
  * "Security considerations"): a batch fails as a whole -- FAIL BATCH
- * METADATA_BATCH_MAX_LINES / _MAX_BYTES / _INVALID_TARGET / _INVALID, or the
+ * METADATA_BATCH_MAX_LINES / _MAX_BYTES / _INVALID_TARGET / _INVALID (a
+ * member of the other kind, an opening on a channel, among others), or the
  * client-batch framework's TIMEOUT and RATE_LIMIT_EXCEEDED -- with nothing
  * applied, no -set or -sub batch, and every later line tagged with its
  * reference dropped. A member carrying a tag other than batch fails it. The
@@ -607,109 +610,12 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(await mdGet(c, 'mb.d')).toBeNull();
   }, 60000);
 
-  it('mixed with SUB and UNSUB: the SET in the -set batch, the SUB and UNSUB after it in the -sub batch, in their order', async () => {
-    const acct = await freshAccount();
-    const { c } = await accountClient(acct, 'mbm');
-    const a = await runBatch(c, '*', ['SUB mb.a mb.b', 'SET mb.a :1', 'UNSUB mb.b']);
-    expect(kinds(a), 'batches').toEqual([METADATA_BATCH_SET, METADATA_BATCH_SUB]);
-    expect(a.set!.map(shape)).toEqual(['761 mb.a']);
-    // SUB and UNSUB answer one 770/771 per key, as outside a batch, in the order sent.
-    expect(a.sub!.map(shape)).toEqual(['770 mb.a', '770 mb.b', '771 mb.b']);
-    const mark = c.allParsedLines.length;
-    c.send('METADATA * SUBS');
-    await sync(c);
-    const subs = c.allParsedLines.slice(mark).filter(m => m.command === '772')
-      .map(m => m.params[m.params.length - 1]);
-    expect(subs, 'METADATA SUBS after the batch').toEqual(['mb.a']);
-  }, 60000);
-
-  it('unlabeled mixed batch: exactly two top-level batches, -set then -sub, each named by the nick; each reply in its own kind, in the order sent', async () => {
-    const { c, nick } = await accountClient(await freshAccount(), 'mbt1');
-    const a = await runBatch(c, '*', ['SUB mb.t1a $bad', 'SET $bad :x', 'SET mb.theme :dark', 'UNSUB mb.zz']);
-    console.log(`[metadata-batch] mixed: ${a.all.slice(a.all.indexOf(a.first)).map(m => m.raw).join(' | ')}`);
-    expect(kinds(a), 'two batches, in order').toEqual([METADATA_BATCH_SET, METADATA_BATCH_SUB]);
-    for (const ch of a.children) {
-      expect(ch.open.params.slice(1), `${ch.type}: BATCH +<id> <type> <nick>`).toEqual([ch.type, nick]);
-      expect(ch.open.tags.batch, `${ch.type} BATCH +: top-level`).toBeUndefined();
-      expect(ch.close?.tags.batch, `${ch.type} BATCH -: top-level`).toBeUndefined();
-      expect(ch.open.tags.label, `${ch.type}: no label`).toBeUndefined();
-    }
-    // Between the first BATCH + and the last BATCH -: the two batches' lines only.
-    const span = a.all.slice(a.all.indexOf(a.first), a.all.indexOf(a.last) + 1);
-    expect(span.filter(m => !a.children.some(ch => ch.open === m || ch.close === m || ch.lines.includes(m)))
-      .map(m => m.raw), 'nothing else among the answer\'s lines').toEqual([]);
-    // One reply per SET, in SET order.
-    expect(a.set!.map(shape)).toEqual(['FAIL METADATA KEY_INVALID $bad', '761 mb.theme']);
-    // The SUB's key by key; UNSUB of a key not subscribed answers nothing.
-    expect(a.sub!.map(shape)).toEqual(['770 mb.t1a', 'FAIL METADATA KEY_INVALID $bad']);
-    for (const m of a.set!) expect(m.tags.batch, m.raw).toBe(a.children[0].id);
-    for (const m of a.sub!) expect(m.tags.batch, m.raw).toBe(a.children[1].id);
-    // In order: the -set batch ends before the -sub batch opens.
-    expect(a.all.indexOf(a.children[0].close!)).toBeLessThan(a.all.indexOf(a.children[1].open));
-  }, 60000);
-
   it('one SUB batch: one -sub batch, no -set batch', async () => {
     const { c } = await accountClient(await freshAccount(), 'mbt2');
     const a = await runBatch(c, '*', ['SUB mb.p1 mb.p2', 'UNSUB mb.p2']);
     expect(kinds(a)).toEqual([METADATA_BATCH_SUB]);
     expect(a.set).toBeNull();
     expect(a.sub!.map(shape)).toEqual(['770 mb.p1', '770 mb.p2', '771 mb.p2']);
-  }, 60000);
-
-  it('SUB k and SET k in one batch from a client not subscribed to k: the SET runs first -- 761 in -set, 770 in -sub, no notification of its own SET', async () => {
-    const { c, nick } = await accountClient(await freshAccount(), 'mbt3');
-    const ref = `r${uniqueId().slice(0, 6)}`;
-    const mark = c.allParsedLines.length;
-    c.send(`BATCH +${ref} ${CAP} *`);
-    c.send(`@batch=${ref} METADATA * SUB mb.t3`);
-    c.send(`@batch=${ref} METADATA * SET mb.t3 :v3`);
-    c.send(`BATCH -${ref}`);
-    const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET, METADATA_BATCH_SUB], 10000);
-    expectAnswerShape(a, [METADATA_BATCH_SET, METADATA_BATCH_SUB], nick);
-    await sync(c);
-    await sleep(1000);   // a notification, if any, has arrived
-    const notes = c.allParsedLines.slice(mark).filter(m => m.command === 'METADATA' && m.params[1] === 'mb.t3');
-    console.log(`[metadata-batch] SUB k + SET k: ${c.allParsedLines.slice(mark).map(m => m.raw).join(' | ')}`);
-    expect(notes.map(m => m.raw), 'METADATA notifications of mb.t3 to the setter').toEqual([]);
-    expect(kinds(a)).toEqual([METADATA_BATCH_SET, METADATA_BATCH_SUB]);
-    expect(a.set!.map(shape)).toEqual(['761 mb.t3']);
-    expect(a.sub!.map(shape)).toEqual(['770 mb.t3']);
-    expect(a.direct.map(m => m.raw)).toEqual([]);
-  }, 60000);
-
-  it('UNSUB k and SET k in one batch from a client subscribed to k: the SET runs first, while still subscribed -- one notification, then 771', async () => {
-    const { c, nick } = await accountClient(await freshAccount(), 'mbt5');
-    c.send('METADATA * SUB mb.t5');
-    await c.waitForParsedLine(m => m.command === '770' && m.params[m.params.length - 1] === 'mb.t5', 10000);
-    const mark = c.allParsedLines.length;
-    const a = await runBatch(c, '*', ['UNSUB mb.t5', 'SET mb.t5 :v5']);
-    await sync(c);
-    await sleep(1000);
-    const notes = c.allParsedLines.slice(mark).filter(m => m.command === 'METADATA' && m.params[1] === 'mb.t5');
-    console.log(`[metadata-batch] UNSUB k + SET k: ${c.allParsedLines.slice(mark).map(m => m.raw).join(' | ')}`);
-    expect(kinds(a)).toEqual([METADATA_BATCH_SET, METADATA_BATCH_SUB]);
-    expect(a.set!.map(shape)).toEqual(['761 mb.t5']);
-    expect(a.sub!.map(shape)).toEqual(['771 mb.t5']);
-    expect(notes.map(m => [m.params[0].toLowerCase(), m.params[m.params.length - 1], m.tags.batch]),
-      'one untagged notification of the own SET').toEqual([[nick.toLowerCase(), 'v5', undefined]]);
-  }, 60000);
-
-  it('a labeled mixed batch: a labeled-response batch carrying the label, the -set and -sub batches nested in it; the label nowhere else', async () => {
-    const { c } = await accountClient(await freshAccount(), 'mbt4');
-    const a = await runBatch(c, '*', ['SUB mb.l4', 'SET mb.l4 :x', 'SET $bad :y'], { label: 'lb4' });
-    expect(a.frame, 'the labeled response').toBeDefined();
-    expect(a.frame!.type).toBe('labeled-response');
-    expect(a.frame!.label).toBe('lb4');
-    expect(kinds(a)).toEqual([METADATA_BATCH_SET, METADATA_BATCH_SUB]);
-    for (const ch of a.children) expect(ch.open.tags.batch, `${ch.type}: nested in it`).toBe(a.frame!.id);
-    expect(a.set!.map(shape)).toEqual(['761 mb.l4', 'FAIL METADATA KEY_INVALID $bad']);
-    expect(a.sub!.map(shape)).toEqual(['770 mb.l4']);
-    expect([...a.children.flatMap(ch => [ch.open, ch.close!]), ...a.replies, a.frame!.close!]
-      .filter(m => m.tags.label !== undefined).map(m => m.raw), 'labels besides the BATCH +').toEqual([]);
-    await sync(c);
-    const later = c.allParsedLines.slice(c.allParsedLines.indexOf(a.first));
-    expect(later.filter(m => m.command === 'ACK').map(m => m.raw), 'no ACK').toEqual([]);
-    expect(later.filter(m => m.tags.label === 'lb4').length, 'lb4 once').toBe(1);
   }, 60000);
 
   it('nothing happens before BATCH -: another connection of the account sees the key only after', async () => {
@@ -751,39 +657,6 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     expect(a.all.slice(0, a.all.indexOf(a.first)).map(m => m.raw)).toEqual([]);
   }, 60000);
 
-  it('channel target: SETs on a channel the client ops, answered in a -set batch named by the channel', async () => {
-    const acct = await freshAccount();
-    const { c } = await accountClient(acct, 'mbc');
-    const chan = uniqueChannel('mbc');
-    c.send(`JOIN ${chan}`);
-    await c.waitForNumeric('366', 10000);
-    const a = await runBatch(c, chan, ['SET mb.c1 :one', 'SET mb.c2 :two']);
-    expect(a.setChild!.open.params.slice(1)).toEqual([METADATA_BATCH_SET, chan]);
-    expect(kinds(a)).toEqual([METADATA_BATCH_SET]);
-    expect(a.set!.map(shape)).toEqual(['761 mb.c1', '761 mb.c2']);
-    expect(a.set!.map(m => m.params[1].toLowerCase())).toEqual([chan.toLowerCase(), chan.toLowerCase()]);
-  }, 60000);
-
-  it('channel spelled differently: the -set batch is named as BATCH + spelled the channel, each 761 as its own line spelled it (a pin: the server already does this)', async () => {
-    const acct = await freshAccount();
-    const { c } = await accountClient(acct, 'mbs');
-    const chan = uniqueChannel('mbs').toLowerCase();
-    const opened = `#${chan.slice(1).toUpperCase()}`;
-    expect(opened, 'two spellings').not.toBe(chan);
-    c.send(`JOIN ${chan}`);
-    await c.waitForNumeric('366', 10000);
-    const ref = `s${uniqueId().slice(0, 6)}`;
-    const mark = c.allParsedLines.length;
-    c.send(`BATCH +${ref} ${CAP} ${opened}`);
-    c.send(`@batch=${ref} METADATA ${chan} SET mb.sp :1`);
-    c.send(`BATCH -${ref}`);
-    const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 10000);
-    expectAnswerShape(a, [METADATA_BATCH_SET], opened);
-    expect(a.setChild!.open.params.slice(1), 'the batch parameter: the BATCH + spelling').toEqual([METADATA_BATCH_SET, opened]);
-    expect(a.set!.map(shape)).toEqual(['761 mb.sp']);
-    expect(a.set![0].params[1], 'the reply: its own line\'s spelling').toBe(chan);
-  }, 60000);
-
   it('empty, labeled: answered by a labeled ACK, nothing else', async () => {
     const acct = await freshAccount();
     const { c } = await accountClient(acct, 'mbea');
@@ -795,6 +668,33 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     const since = c.allParsedLines.slice(mark);
     const pong = since.findIndex(m => m.command === 'PONG');
     expect(since.slice(0, pong).map(m => [m.command, m.tags.label]), 'between BATCH + and the PONG').toEqual([['ACK', 'lbe']]);
+  }, 60000);
+
+  // A batch holds one kind of command, fixed by its first member: one with
+  // no member has no kind, and is answered as before -- by nothing, or by
+  // the ACK of its BATCH + label.  On the own nick here (the cases around
+  // it open on *).
+  it('an empty batch is answered as before', async () => {
+    const { c, nick } = await accountClient(await freshAccount(), 'mbee');
+    const between = (mark: number): Msg[] => {
+      const since = c.allParsedLines.slice(mark);
+      return since.slice(0, since.findIndex(m => m.command === 'PONG'));
+    };
+    let ref = `e${uniqueId().slice(0, 6)}`;
+    let mark = c.allParsedLines.length;
+    c.send(`BATCH +${ref} ${CAP} ${nick}`);
+    c.send(`BATCH -${ref}`);
+    await sync(c);
+    expect(between(mark).map(m => m.raw), 'unlabeled: nothing').toEqual([]);
+    ref = `e${uniqueId().slice(0, 6)}`;
+    mark = c.allParsedLines.length;
+    c.send(`@label=lbee BATCH +${ref} ${CAP} ${nick}`);
+    c.send(`BATCH -${ref}`);
+    await sync(c);
+    expect(between(mark).map(m => [m.command, m.tags.label]), 'labeled: its ACK').toEqual([['ACK', 'lbee']]);
+    // The next batch fixes its own kind: subscriptions after an empty batch.
+    const a = await runBatch(c, '*', ['SUB mb.ee1', 'UNSUB mb.ee1']);
+    expect(a.sub!.map(shape)).toEqual(['770 mb.ee1', '771 mb.ee1']);
   }, 60000);
 
   it('other devices are told, without the batch tag', async () => {
@@ -1223,15 +1123,88 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(await mdGet(c, 'mb.t1')).toBeNull();
     }, 60000);
 
-    it('SUB in a channel batch fails it with METADATA_BATCH_INVALID_TARGET', async () => {
+    /** The METADATA replies (761, 766, 770, 771) and BATCH lines among @a lines. */
+    const memberReplies = (lines: Msg[]): string[] =>
+      lines.filter(m => ['761', '766', '770', '771', 'BATCH'].includes(m.command)).map(m => m.raw);
+
+    /** The keys METADATA * SUBS lists for @a c now (772). */
+    async function subsOf(c: RawSocketClient): Promise<string[]> {
+      const mark = c.allParsedLines.length;
+      c.send('METADATA * SUBS');
+      await sync(c);
+      return c.allParsedLines.slice(mark).filter(m => m.command === '772')
+        .map(m => m.params[m.params.length - 1]);
+    }
+
+    // The client's own metadata only: a channel's keys are not the client's.
+    // Refused at the opening -- under its own label, its lines dead -- whether
+    // or not the client could set the channel's keys alone (it ops it here).
+    it('a batch opened on a channel is refused', async () => {
       const { c } = await accountClient(await freshAccount(), 'mbfs');
       const chan = uniqueChannel('mbs');
       c.send(`JOIN ${chan}`);
       await c.waitForNumeric('366', 10000);
-      const ref = openWith(c, chan, [`METADATA ${chan} SET mb.s1 :1`, `METADATA ${chan} SUB mb.s2`]);
-      const f = await c.waitForParsedLine(isFailBatch, 10000);
-      expect(f.params.slice(0, 4)).toEqual(['BATCH', 'METADATA_BATCH_INVALID_TARGET', chan, chan]);
+      const ref = newRef();
+      const mark = c.allParsedLines.length;
+      c.send(`@label=lbc BATCH +${ref} ${CAP} ${chan}`);
+      c.send(`@batch=${ref} METADATA ${chan} SET mb.s1 :1`);
+      c.send(`@batch=${ref} METADATA ${chan} SET mb.s2 :2`);
+      await sync(c);
+      const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+      expect(fails.map(m => m.params.slice(0, 2)), 'the opening refused').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      expect(fails[0].params.length, 'no context: FAIL BATCH METADATA_BATCH_INVALID :<description>').toBe(3);
+      expect(fails[0].tags.label, 'under the BATCH + label').toBe('lbc');
       await closeAnswersNothing(c, ref);
+      const since = c.allParsedLines.slice(mark);
+      expect(memberReplies(since), 'nothing of it applied or answered').toEqual([]);
+      expect(since.filter(m => m.command === 'ACK').map(m => m.raw), 'no ACK: the FAIL answers the label').toEqual([]);
+      expect(await mdGet(c, 'mb.s1', chan), "the channel's key").toBeNull();
+      expect(await mdGet(c, 'mb.s2', chan), "the channel's key").toBeNull();
+    }, 60000);
+
+    // One kind per batch: the first member fixes it.  A member of the other
+    // kind fails the batch there and then -- before its BATCH - -- under the
+    // BATCH + label; no member of it is applied (members run only at the
+    // close), the SETs before the SUB included, and the line after it is dead.
+    it('a SUB in a batch of SETs fails the batch at that line and no SET is applied', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfk');
+      const ref = newRef();
+      const mark = c.allParsedLines.length;
+      c.send(`@label=lbk BATCH +${ref} ${CAP} *`);
+      c.send(`@batch=${ref} METADATA * SET mb.k1 :1`);
+      c.send(`@batch=${ref} METADATA * SET mb.k2 :2`);
+      c.send(`@batch=${ref} METADATA * SUB mb.k3`);
+      c.send(`@batch=${ref} METADATA * SET mb.k4 :4`);
+      await sync(c);
+      const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+      expect(fails.map(m => m.params.slice(0, 2)), 'FAIL BATCH at the SUB, before BATCH -').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      expect(fails[0].params.length, 'no context: FAIL BATCH METADATA_BATCH_INVALID :<description>').toBe(3);
+      expect(fails[0].tags.label, 'under the BATCH + label').toBe('lbk');
+      await closeAnswersNothing(c, ref);
+      const since = c.allParsedLines.slice(mark);
+      expect(memberReplies(since), 'no member applied or answered').toEqual([]);
+      expect(since.filter(m => m.command === 'ACK').map(m => m.raw), 'no ACK: the FAIL answers the label').toEqual([]);
+      for (const k of ['mb.k1', 'mb.k2', 'mb.k4']) expect(await mdGet(c, k), k).toBeNull();
+      expect(await subsOf(c), 'the SUB not applied').toEqual([]);
+    }, 60000);
+
+    it('a SET in a batch of subscriptions fails it', async () => {
+      const { c } = await accountClient(await freshAccount(), 'mbfu');
+      const ref = newRef();
+      const mark = c.allParsedLines.length;
+      c.send(`BATCH +${ref} ${CAP} *`);
+      c.send(`@batch=${ref} METADATA * SUB mb.u1 mb.u2`);
+      c.send(`@batch=${ref} METADATA * UNSUB mb.u2`);     // SUB and UNSUB: one kind
+      c.send(`@batch=${ref} METADATA * SET mb.u3 :3`);
+      c.send(`@batch=${ref} METADATA * SUB mb.u4`);
+      await sync(c);
+      const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
+      expect(fails.map(m => m.params.slice(0, 2)), 'FAIL BATCH at the SET, before BATCH -').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      expect(fails[0].params.length, 'no context: FAIL BATCH METADATA_BATCH_INVALID :<description>').toBe(3);
+      await closeAnswersNothing(c, ref);
+      expect(memberReplies(c.allParsedLines.slice(mark)), 'no member applied or answered').toEqual([]);
+      expect(await mdGet(c, 'mb.u3'), 'the SET').toBeNull();
+      expect(await subsOf(c), 'no SUB applied').toEqual([]);
     }, 60000);
 
     it('a foreign line: METADATA * CLEAR fails it with METADATA_BATCH_INVALID; nothing applied, later lines ignored; the next batch opens at once', async () => {
@@ -1269,7 +1242,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       expect(await mdGet(c, 'mb.p2')).toBeNull();
     }, 60000);
 
-    it('a target that is not *, the own nick or a valid channel name fails the open with METADATA_BATCH_INVALID', async () => {
+    it('a target that is not * or the own nick fails the open with METADATA_BATCH_INVALID', async () => {
       const { c, nick } = await accountClient(await freshAccount(), 'mbfi');
       for (const target of [`not${nick}`, `#${'a'.repeat(250)}`, 'bad,target']) {
         const ref = newRef();
@@ -1341,11 +1314,14 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       }
     }, 200000);
 
-    it("replaced: opening s2 discards s1; closing s2 applies only s2's line", async () => {
+    it("replaced: opening s2 fails s1 with METADATA_BATCH_INVALID; closing s2 applies only s2's line", async () => {
       const { c } = await accountClient(await freshAccount(), 'mbfr');
+      const mark = c.allParsedLines.length;
       const s1 = openWith(c, '*', ['METADATA * SET mb.r1 :1']);
       const a = await runBatch(c, '*', ['SET mb.r2 :2']);
       expect(a.set!.map(shape)).toEqual(['761 mb.r2']);
+      expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.params.slice(0, 2)), 's1 fails when s2 opens')
+        .toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
       await closeAnswersNothing(c, s1);
       expect(await mdGet(c, 'mb.r1')).toBeNull();
       expect(await mdGet(c, 'mb.r2')).toBe('2');
