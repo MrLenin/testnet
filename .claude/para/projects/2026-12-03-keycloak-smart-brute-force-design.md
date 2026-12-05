@@ -1,6 +1,6 @@
 # Keycloak brute-force detection that knows where a login came from — design
 
-Date: 2026-12-03. Status: **built, not shipped** (approved by the user 2026-12-03 23:55). Local branches, nothing pushed: `keycloak-webhook-spi` `feature/brute-force` (tip `091ddeb`, 14 commits on `40c692c`; module for Keycloak 26.8.2); `nefarious` `feat/kc-client-address` (`b2842ded`, `120b7784`, on `d35cac85`; the fork tip has moved to `501defff`, so it needs a rebase before shipping); `x3` `feature/kc-client-address` (`99f1f90..75ea21b`: rdrake's two commits, then `fb383ca`, `75b6515`, `75ea21b`). Testnet `main` (local, not pushed): bed commits `f23d8deb`, `9331c429`, `0289c64a`, `e8dbc1d8`. Shipping waits for the user's go. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
+Date: 2026-12-03. Status: **built, not shipped** (approved by the user 2026-12-03 23:55). Local branches, nothing pushed: `keycloak-webhook-spi` `feature/brute-force` (tip `091ddeb`, 14 commits on `40c692c`; module for Keycloak 26.8.2); `nefarious` `feat/kc-client-address` (rebased 2026-12-05 onto the fork tip `501defff`: `355015c1`, `659eb133`, then the final-review fixes `8c33df88`, `759c4b53`; tip `759c4b53`); `x3` `feature/kc-client-address` (`99f1f90..a4dca0e`: rdrake's two commits, then `fb383ca`, `75b6515`, `75ea21b`, and the final-review fixes `bf8ef73` (kc copied from `8c33df88`), `a4dca0e`). Testnet `main` (local, not pushed): bed commits `f23d8deb`, `9331c429`, `0289c64a`, `e8dbc1d8`, docs `1d56c4c3`, and the final-review fixes of 2026-12-05 (rollout order, shared list first, `keycloak-spi-build` stops when `brute-force/` is missing). Shipping waits for the user's go. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
 
 Markers: **[decided]** = the user said so. **[my call]** = chosen by the author,
 not ruled on; check these. **[builder]** = left to whoever implements it.
@@ -71,6 +71,18 @@ authenticated confidential client marked as a relay** (option (a)) [decided].
   deferred register.
 - Persisting familiar addresses across a restart of a single-node Keycloak
   (they live in Keycloak's clustered in-memory store; see §4.4).
+- SASL SCRAM-SHA-256 on the fork ircd [final review, 2026-12-05]: the ircd
+  checks the proof itself, against keys it reads with the admin API, so its
+  failures never reach Keycloak and nothing in Keycloak counts them, with or
+  without the module. Off in prod; turning it on needs a limit of its own
+  (deferred register).
+- The fork ircd's cache of good logins [final review, 2026-12-05;
+  pre-existing]: `sasl_handle_plain()` answers from it (`SASL_POSCACHE_TTL`,
+  300 s after a login on that server) before asking Keycloak, so for up to
+  that lifetime a guess equal to the right password is accepted on that
+  server even while Keycloak has its source locked; only `SASL_MAX_FAILURES`
+  and the connection throttles limit those tries. "A lock refuses the right
+  password too" is not claimed for the fork's SASL (deferred register).
 
 **Anti-goals (a failure even if it works)**
 
@@ -382,6 +394,14 @@ nothing counted, and it gives back what it took), before it reads any record:
 | known, unfamiliar | U's pool slot, and the source's slot (realm + source, across users; none when `source-limit` is 0) | first-time logins for one account go one at a time, and so do first-time logins from one address across accounts (a busy one succeeds on retry) |
 | unknown | U's pool slot | unknown-source logins for one account go one at a time |
 
+[final review, 2026-12-05] "A busy one succeeds on retry" holds on IRC only
+after the fork ircd's negative-cache time (`SASL_NEGCACHE_TTL`, 60 s): a busy
+refusal answers like a wrong password, so the ircd caches it under (name,
+password, address). On the server that also saw the success the entry is
+cleared; on another server (two devices behind one address, on two servers,
+reconnecting together) the same right password is refused from that cache for
+up to 60 s. Same as stock Keycloak's blocking protector, so no regression.
+
 A slot is released when the request's transaction ends, and at once when the
 attempt is refused (a refused attempt records no failure: Keycloak answers it
 without a password check). The failure is recorded synchronously, in its own
@@ -443,6 +463,19 @@ and events only; nothing new is stored on the user.
   Keycloak ignores the header; the new provider with an old relay treats its
   logins as unknown-source (pool only: about today's per-user behaviour, with
   a higher limit).
+  [final review, 2026-12-05] That holds only for a relay client already
+  marked `irc.relay` = `true`. The mark comes first (§4.9 step 0b, before the
+  jar; it does nothing without the jar). With the jar live, a relay client
+  that is not marked is an ordinary client: every login through it counts
+  under the relay's own address, a known source. A stranger's failures for
+  account U through it lock the pair (U, relay address), the owner's only IRC
+  path through that relay (rdrake's finding again); and `source-limit`
+  failures in `source-window` from all its users together lock the relay's
+  address for every account it is not yet familiar to. Right after install
+  (and after a single-node Keycloak restart) it is familiar to nobody, so IRC
+  password logins through that relay stop network-wide for the rest of the
+  window, repeatably. The anti-goal "a relay that sends no address makes
+  every IRC login share one counter" is prevented only for marked clients.
 
 ### 4.9 Prod path (each hop)
 
@@ -471,13 +504,27 @@ and events only; nothing new is stored on the user.
    `X-Forwarded-Proto: https`; the fourth was refused with
    `source=203.0.113.91 record=pair` in the module's log. So with append the
    client's own text is what counts, as this step assumes.]
+0b. Prod clients for X3 and the fork ircds: attribute `irc.relay=true`
+   [final review, 2026-12-05: moved here from step 3, before the jar; the
+   attribute does nothing without the jar, and an unmarked relay with the jar
+   live is counted under its own address (§4.8 Order)].
 1. Rubin builds/installs the new jar in prod Keycloak (restart).
 2. Prod realm: Brute Force Detection settings reviewed (the provider uses them
    per pair; Max Login Failures is now a per-place number).
-3. Prod clients for X3 and the fork ircds: attribute `irc.relay=true`.
+3. (Moved to step 0b, 2026-12-05.)
 4. Fork ircd release with the new `kc` (ships on `ircv3.2-upgrade`).
 5. X3 release with the new `kc` (rides with or after #83). Its Keycloak
    logins are not turned on in prod before step 1 is live [decided].
+6. Ship checklist [final review, 2026-12-05]: the testnet commits (bed, tests,
+   docs) need the module, ircd and X3 commits and their submodule pointers in
+   the same push set, in that order: push the module (`keycloak-webhook-spi`),
+   the rebased ircd branch (to `ircv3.2-upgrade`) and X3's branch when it is
+   allowed out, then the testnet push that bumps the `keycloak-webhook-spi`,
+   `nefarious` and `x3` pointers. Pushed alone, testnet `main` fails at
+   `keycloak-spi-build` (the recorded `keycloak-webhook-spi` has no
+   `brute-force/`; the service now stops there with a line saying so, and
+   Keycloak starts without either provider jar on a fresh volume), and the new
+   test file and the smoke case fail against the recorded ircd and X3.
 
 ## 5. Approaches considered
 
@@ -515,7 +562,9 @@ and events only; nothing new is stored on the user.
   - a source inside a `shared-addresses` CIDR (by header and by connection
     address) is counted as unknown: pool only, no pair lock, no source record;
   - console unlock releases a pair lock;
-  - removing the jar restores the default behaviour.
+  - removing the jar restores the default behaviour [final review,
+    2026-12-05: verified by hand per the module README's removal steps, not
+    by a bed test or the check script].
 
 ### 6.1 Upgrade check [decided: a script; shape my call]
 

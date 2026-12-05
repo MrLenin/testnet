@@ -902,7 +902,11 @@ services:
       - ./keycloak-webhook-spi:/src:ro
       - keycloak_providers:/providers
     command: >
-      sh -c "cp -r /src /build && cd /build && mvn -q package -DskipTests &&
+      sh -c "cp -r /src /build &&
+             if [ ! -d /build/brute-force ]; then
+             echo 'keycloak-spi-build: the keycloak-webhook-spi checkout has no brute-force/ directory; it needs the commit that carries the irc-brute-force module (update the keycloak-webhook-spi submodule). Nothing was built.' >&2;
+             exit 1; fi &&
+             cd /build && mvn -q package -DskipTests &&
              cd /build/brute-force && mvn -q package -DskipTests && cd /build &&
              rm -f /providers/keycloak-webhook-*.jar /providers/original-*.jar /providers/keycloak-irc-brute-force-*.jar &&
              cp target/keycloak-webhook-spi-*.jar /providers/ &&

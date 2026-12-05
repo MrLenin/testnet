@@ -653,7 +653,9 @@ or `keycloak_max_pending` is 0. `x3.conf.example` on the branch describes every 
 | `keycloak_field_oslevel` | `X3_KEYCLOAK_FIELD_OSLEVEL` | (empty) | User attribute that receives the OpServ level (bed `x3_opserv_level`); level 0 removes it. Empty = not written. Needs writeback. |
 | `keycloak_timeout` | `X3_KEYCLOAK_TIMEOUT` | `2500` | Every Keycloak call is answered within this many ms (as "unreachable" at the deadline; one limit for a call that makes several requests). Keep it below the ircd's 3 s login timeout. `0` = 10 s. |
 | `keycloak_max_pending` | `X3_KEYCLOAK_MAX_PENDING` | `64` | Requests in flight before new ones are answered "busy". Look-ups for announced logins and deletes beyond the limit wait in two queues instead (look-ups first); together they use at most `max(1, N - max(1, N/4))` slots, so logins keep a quarter. `0` is refused. |
-| `keycloak_fail_shared_sources` | (none) | empty | Not on X3 master yet: X3 branch `feature/kc-client-address`. A list of CIDR ranges or single addresses (at most 64, no host names) that have many unrelated users behind them (IRCCloud, bouncer hosts, carrier NAT). X3's per-address limit on failed Keycloak logins does not apply to logins from these addresses; they go straight to Keycloak. Keep it identical to the `shared-addresses` setting of the Keycloak `irc-brute-force` module (see below); the two are kept in step by hand. A bad entry is logged naming it and the previous list stays in force. X3 also sends the user's address to Keycloak on AUTH and login-on-connect (header `X-IRC-Client-Address`, see below). |
+| `keycloak_fail_source_limit` | (none) | `10` | Not on X3 master yet: X3 branch `feature/kc-client-address`, on by default. Failed password logins (AUTH, login-on-connect, SASL PLAIN relayed from legacy servers) per address (IPv6: per /64) per `keycloak_fail_source_period`; past it X3 refuses that address's logins without asking Keycloak ("Too many failed logins from your address; try again later."). An attempt counts when it is let through; a correct password, or a login that never reached Keycloak (busy), takes it back; one Keycloak did not answer in time keeps its count. A login with no address, or from an address in `keycloak_fail_shared_sources`, is never limited. `0` = off. The counts are in memory (a restart forgets them). Locking per account is left to Keycloak. |
+| `keycloak_fail_source_period` | (none) | `600` | The window, in seconds, for `keycloak_fail_source_limit`. |
+| `keycloak_fail_shared_sources` | (none) | empty | Not on X3 master yet: X3 branch `feature/kc-client-address`. A list of CIDR ranges or single addresses (at most 64, no host names) that have many unrelated users behind them (IRCCloud, bouncer hosts, carrier NAT). X3's per-address limit on failed Keycloak logins does not apply to logins from these addresses; they go straight to Keycloak. Keep it identical to the `shared-addresses` setting of the Keycloak `irc-brute-force` module (see below); the two are kept in step by hand. A bad entry is logged naming it and the previous list stays in force; so is a value that is not a list (write it in parentheses, even for one entry: a plain string is an error). Every read of the conf logs `keycloak_fail_shared_sources: N entries in force.`. **The list must be in the live conf before the new X3 first starts:** the per-address limit is on by default, a shared address reaches it within minutes, and from then on every login from that address is refused, the admin's included (see Rollout order below). X3 also sends the user's address to Keycloak on AUTH, login-on-connect and SASL PLAIN relayed from legacy servers (header `X-IRC-Client-Address`, see below). |
 | `sasl_announce` | `X3_SASL_ANNOUNCE` | `1` | Send X3's mechanism list (`SASL * * M :PLAIN,EXTERNAL`) to the network once linked and once per batch of servers linking (2 s coalescing). Independent of the account backend (LDAP, Keycloak or neither) and of the build. `0` = never sent; turning it off sends no empty list. |
 | `keycloak_id_reset` | `X3_KC_ID_RESET` | `0` | (From master's account-identity work, not this branch.) A login under a bound name carrying a different Keycloak id: `0` refuse and report (an oper REBINDs), `1` reset the handle's data. |
 
@@ -730,18 +732,31 @@ module's `brute-force/README.md`.
   header only from a confidential client that authenticated in that request with its secret and
   carries the client attribute `irc.relay` = `true`; anywhere else it is ignored and the login
   counts under the connection's own address. A login with no address counts per account only.
-  Senders: the fork ircd (SASL PLAIN through Keycloak) and X3 (`feature/kc-client-address`: AUTH
-  and login-on-connect). The ircd also keeps its cache of refused logins per address, so a
-  stranger's refused login is never answered to the owner from another address.
+  Senders: the fork ircd (SASL PLAIN through Keycloak) and X3 (`feature/kc-client-address`: AUTH,
+  login-on-connect and SASL PLAIN relayed from legacy servers). The ircd also keeps its cache of
+  refused logins per address, so a stranger's refused login is never answered to the owner from
+  another address.
 - **Marking a relay client.** The admin console does not show custom client attributes; use
   `kcadm.sh update clients/<client uuid> -r <realm> -s 'attributes."irc.relay"=true'`. A relay
   client needs only *Direct access grants*.
 - **Admin API scope (Keycloak 26.6 and newer).** A client whose service account calls the admin
-  REST API (X3 does, for writeback) needs the client scope `kc-admin-api` assigned to it as a
-  client scope. Without it every `/admin/realms/...` call answers 401 while password grants keep
-  working.
+  REST API needs the client scope `kc-admin-api` assigned to it as a client scope. X3 calls it to
+  look up logins a fork server announces (which auto-create needs) and for writeback; the fork
+  ircd for /REGISTER and the certificate-fingerprint and SCRAM look-ups. Without it every
+  `/admin/realms/...` call answers 401 while password grants keep working.
 - **Wrong password answer.** From 26.6 the password grant answers 400 (`invalid_grant`), not
   401, for a wrong password and for a login the module refuses; the two still look the same.
+
+**Rollout order.** (1) Mark every relay client (each fork ircd's client, X3's `keycloak_client_id`)
+`irc.relay` = `true` first; without the jar the attribute does nothing. (2) Put X3's
+`keycloak_fail_shared_sources` in the live conf before the new X3 first starts (see the X3 table
+above). (3) Then install the jar. A relay client that is not marked, with the jar live, is an
+ordinary client: every login through it counts under the relay's own address. One stranger's
+failures for an account through it then lock that account for everyone on that relay, and
+`source-limit` failures within `source-window` from all its users together lock the relay's
+address for every account it is not yet familiar to. Right after install, and after a restart of
+a single-node Keycloak, nobody is familiar anywhere until their next successful password login,
+so at that moment that is every account.
 
 Settings (`--spi-brute-force-protector--irc-brute-force--<name>=<value>`, or the environment
 variable `KC_SPI_BRUTE_FORCE_PROTECTOR__IRC_BRUTE_FORCE__<NAME>`):
