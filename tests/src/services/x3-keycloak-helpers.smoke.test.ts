@@ -4,6 +4,10 @@
  * created (email checked to have stuck), read, changed, put in and taken out
  * of /x3-opers, logged in through X3's client, then deleted; and one
  * X3Client connects to the legacy slot and leaves.  Does NOT pause Keycloak.
+ * One case drives the brute-force helpers against the bed's irc-brute-force
+ * provider: detection on, three wrong relay grants from 203.0.113.7 lock a
+ * second throwaway user, unlock releases it; afterAll turns detection off
+ * and clears every failure record, even after a failure.
  *
  * Each step logs its duration ("[kc-smoke] <step> <ms>ms"), so a slow run
  * shows which call it was.  Every Keycloak call is bounded by the helper's
@@ -38,9 +42,25 @@ async function step<T>(name: string, fn: () => Promise<T>): Promise<T> {
 
 describe('x3-keycloak helpers', () => {
   let id = '';
+  let bfId = '';
+  let bfOn = false;
 
   afterAll(async () => {
-    if (id) await kcAdmin.deleteUser(id);
+    // Every step runs even if an earlier one throws: the realm is left with
+    // detection OFF and no failure records, whatever happened in the cases.
+    try {
+      if (id) await kcAdmin.deleteUser(id);
+    } finally {
+      try {
+        if (bfOn) await kcAdmin.setBruteForce(false);
+      } finally {
+        try {
+          if (bfOn) await kcAdmin.clearBruteForce();
+        } finally {
+          if (bfId) await kcAdmin.deleteUser(bfId);
+        }
+      }
+    }
   });
 
   it('kcAdmin round trip', async () => {
@@ -96,6 +116,36 @@ describe('x3-keycloak helpers', () => {
     expect(await kcAdmin.findUser(USER)).toBeNull();
     await kcAdmin.deleteUser(id);          // already gone: not an error
     id = '';
+  });
+
+  it('brute force: three wrong relay grants from one address lock the user; unlock releases', async () => {
+    // A fresh user and a documentation address (203.0.113.0/24): the
+    // irc-brute-force provider counts these failures per (user, address),
+    // and with failureFactor 3 the third locks that address for the user.
+    const bfUser = `testkcbf${tag}`;
+    const addr = '203.0.113.7';
+    bfId = await step('createUser (bf)', () => kcAdmin.createUser({ username: bfUser, password: PASSWORD }));
+
+    bfOn = true;          // from here on afterAll turns detection off and clears the records
+    await step('setBruteForce on', () => kcAdmin.setBruteForce(true));
+    expect((await kcAdmin.bruteForceStatus(bfId)).disabled).toBe(false);
+
+    for (let i = 1; i <= 3; i++) {
+      const r = await step(`relayGrant wrong ${i}`, () => kcAdmin.relayGrant(bfUser, 'wrong', addr));
+      expect(r.ok, `wrong password ${i}`).toBe(false);
+      expect(r.error).toBe('invalid_grant');
+    }
+
+    const locked = await step('bruteForceStatus locked', () => kcAdmin.bruteForceStatus(bfId));
+    expect(locked.disabled, JSON.stringify(locked)).toBe(true);
+
+    await step('unlockUser', () => kcAdmin.unlockUser(bfId));
+    const released = await step('bruteForceStatus released', () => kcAdmin.bruteForceStatus(bfId));
+    expect(released.disabled, JSON.stringify(released)).toBe(false);
+
+    // And the right password from that address works again.
+    const good = await step('relayGrant right', () => kcAdmin.relayGrant(bfUser, PASSWORD, addr));
+    expect(good, JSON.stringify(good)).toEqual({ ok: true, status: 200 });
   });
 
   it('an unreachable Keycloak throws "Keycloak unreachable", never false or a hang', async () => {

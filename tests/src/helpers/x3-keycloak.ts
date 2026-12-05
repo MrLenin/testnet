@@ -7,6 +7,10 @@
  *   (admin-cli, the same credentials keycloak-sync.ts's
  *   getKeycloakAdminToken uses), never as X3's own service account, so a
  *   test sees Keycloak's state independently of what X3 was allowed to do.
+ *   Its brute-force methods (setBruteForce, clearBruteForce,
+ *   bruteForceStatus, unlockUser, relayGrant) drive the bed Keycloak's
+ *   irc-brute-force provider; detection stays OFF outside the tests that
+ *   turn it on.
  * - slotX3Client(): an X3Client on the legacy stock slot (port 6671), the
  *   server X3 links behind on the bed (hub -> slot -> X3).
  * - pauseKeycloak() / resumeKeycloak(): `docker pause` / `docker unpause
@@ -89,6 +93,44 @@ export interface KcTokenResponse {
   scope?: string;
   [key: string]: unknown;
 }
+
+/**
+ * A user's brute-force status (GET .../attack-detection/brute-force/users/<id>,
+ * Keycloak 26.8).  With the irc-brute-force provider, `disabled` is true when
+ * any address is locked for the user or strangers together have locked the
+ * account; `numFailures` is the account's per-user record (the strangers'
+ * pool count); `lastFailure` and `failedLoginNotBefore` are ms since the
+ * epoch (0: none); `lastIPFailure` is "n/a" when there was none.
+ */
+export interface KcBruteForceStatus {
+  numFailures: number;
+  disabled: boolean;
+  failedLoginNotBefore: number;
+  lastFailure: number;
+  lastIPFailure: string;
+}
+
+/** The token endpoint's verdict on a relay's password grant (relayGrant). */
+export interface KcRelayGrantResult {
+  ok: boolean;
+  /** HTTP status: 200 on success; 400 for a wrong password or a lock on Keycloak 26.8 (401 on 26.4). */
+  status: number;
+  /** The answer's `error` (e.g. invalid_grant) when not ok. */
+  error?: string;
+  /** The answer's `error_description` when not ok. */
+  errorDescription?: string;
+}
+
+/** The realm's brute-force settings while setBruteForce(true) has them on. */
+export const KC_BRUTE_FORCE_SETTINGS = {
+  failureFactor: 3,
+  waitIncrementSeconds: 60,
+  maxFailureWaitSeconds: 900,
+  maxDeltaTimeSeconds: 43200,
+  quickLoginCheckMilliSeconds: 1,
+  minimumQuickLoginWaitSeconds: 60,
+  permanentLockout: false,
+} as const;
 
 // ---------------------------------------------------------------- transport
 
@@ -264,11 +306,15 @@ async function setMembership(id: string, groupPath: string, member: boolean): Pr
   if (!reply.ok) fail(what, reply);
 }
 
-/** POST the password grant through X3's client (scope openid, as X3's login). */
-function passwordGrant(username: string, password: string): Promise<KcReply> {
+/**
+ * POST the password grant through X3's client (scope openid, as X3's login).
+ * `extraHeaders` are added to the request (relayGrant's X-IRC-Client-Address).
+ */
+function passwordGrant(username: string, password: string,
+                       extraHeaders: Record<string, string> = {}): Promise<KcReply> {
   return kcFetch(`password grant for ${username}`, TOKEN_URL, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...extraHeaders },
     body: new URLSearchParams({
       grant_type: 'password',
       client_id: X3_CLIENT_ID,
@@ -404,6 +450,93 @@ export const kcAdmin = {
     try { error = (JSON.parse(reply.text) as { error?: string }).error || ''; } catch { /* ignore */ }
     if ((reply.status === 400 || reply.status === 401) && error === 'invalid_grant') return false;
     throw new Error(`Keycloak password check for ${username}: HTTP ${reply.status} ${error}`);
+  },
+
+  // ------------------------------------------------ brute-force detection
+  //
+  // The bed's Keycloak runs the irc-brute-force provider (keycloak-webhook-spi
+  // brute-force/), which counts failures per (user, address).  The realm keeps
+  // detection OFF outside the tests that turn it on (other suites fail
+  // logins on purpose): a test that calls setBruteForce(true) puts
+  // setBruteForce(false) and clearBruteForce() in its afterAll/finally.
+
+  /**
+   * Turn the realm's brute-force detection on, with KC_BRUTE_FORCE_SETTINGS
+   * (failureFactor 3, ...), or off.  Off changes only `bruteForceProtected`
+   * (the numbers stay; they do nothing while it is off).  Reads the realm
+   * back and throws if Keycloak did not keep what was sent.
+   */
+  async setBruteForce(on: boolean): Promise<void> {
+    const body: Record<string, unknown> = on
+      ? { bruteForceProtected: true, ...KC_BRUTE_FORCE_SETTINGS }
+      : { bruteForceProtected: false };
+    const what = `PUT realm ${REALM} brute force ${on ? 'on' : 'off'}`;
+    const reply = await admin(what, '', { method: 'PUT', body: JSON.stringify(body) });
+    if (!reply.ok) fail(what, reply);
+    const readWhat = `GET realm ${REALM}`;
+    const back = await admin(readWhat, '');
+    if (!back.ok) fail(readWhat, back);
+    const rep = parseJson<Record<string, unknown>>(readWhat, back);
+    const wrong = Object.entries(body).filter(([k, v]) => rep[k] !== v)
+      .map(([k, v]) => `${k}: sent ${v}, has ${rep[k]}`);
+    if (wrong.length) throw new Error(`Keycloak realm ${REALM} did not keep the brute-force settings: ${wrong.join('; ')}`);
+  },
+
+  /** Clear every user's brute-force record in the realm (the console's "Unlock all users"). */
+  async clearBruteForce(): Promise<void> {
+    const what = `DELETE brute-force records of realm ${REALM}`;
+    const reply = await admin(what, '/attack-detection/brute-force/users', { method: 'DELETE' });
+    if (!reply.ok) fail(what, reply);
+  },
+
+  /** The user's brute-force status; see KcBruteForceStatus. */
+  async bruteForceStatus(id: string): Promise<KcBruteForceStatus> {
+    const what = `brute-force status of user ${id}`;
+    const reply = await admin(what, `/attack-detection/brute-force/users/${encodeURIComponent(id)}`);
+    if (!reply.ok) fail(what, reply);
+    const s = parseJson<Record<string, unknown>>(what, reply);
+    if (typeof s.numFailures !== 'number' || typeof s.disabled !== 'boolean') {
+      throw new Error(`Keycloak ${what}: unexpected answer ${reply.text.slice(0, 300)}`);
+    }
+    return {
+      numFailures: s.numFailures,
+      disabled: s.disabled,
+      failedLoginNotBefore: typeof s.failedLoginNotBefore === 'number' ? s.failedLoginNotBefore : 0,
+      lastFailure: typeof s.lastFailure === 'number' ? s.lastFailure : 0,
+      lastIPFailure: typeof s.lastIPFailure === 'string' ? s.lastIPFailure : 'n/a',
+    };
+  },
+
+  /** Release every brute-force lock on the user (the console's "Unlock"). */
+  async unlockUser(id: string): Promise<void> {
+    const what = `unlock user ${id}`;
+    const reply = await admin(what, `/attack-detection/brute-force/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' });
+    if (!reply.ok) fail(what, reply);
+  },
+
+  /**
+   * A password grant as a relay would send it: through x3-services (a
+   * confidential client with `irc.relay` = true) with its secret, and with
+   * `X-IRC-Client-Address: <clientAddr>` when given (the end user's address,
+   * which the irc-brute-force provider counts the login under).  Any answer
+   * other than 200 is `ok: false` with the body's `error` and
+   * `error_description` -- Keycloak 26.8 answers a wrong password and a
+   * locked login alike with 400 invalid_grant.  Only a timeout or a
+   * connection failure throws.
+   */
+  async relayGrant(username: string, password: string, clientAddr?: string): Promise<KcRelayGrantResult> {
+    const reply = await passwordGrant(username, password,
+      clientAddr !== undefined ? { 'X-IRC-Client-Address': clientAddr } : {});
+    if (reply.status === 200) return { ok: true, status: 200 };
+    let error: string | undefined;
+    let errorDescription: string | undefined;
+    try {
+      const j = JSON.parse(reply.text) as { error?: unknown; error_description?: unknown };
+      if (typeof j.error === 'string') error = j.error;
+      if (typeof j.error_description === 'string') errorDescription = j.error_description;
+    } catch { /* not JSON: status only */ }
+    return { ok: false, status: reply.status, error, errorDescription };
   },
 };
 

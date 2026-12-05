@@ -401,9 +401,15 @@ X3_CLIENT_CONFIG='{
   "publicClient": false,
   "protocol": "openid-connect",
   "attributes": {
-    "access.token.lifespan": "300"
+    "access.token.lifespan": "300",
+    "irc.relay": "true"
   }
 }'
+# irc.relay: X3 and the ircds log IRC users in through this client and send
+# the user's address in X-IRC-Client-Address; the irc-brute-force provider
+# (keycloak-webhook-spi brute-force/) believes that header only from a
+# confidential client with this attribute, in the password grant.  Set on
+# both the create and the update path (both send this config).
 
 if [ -n "$X3_CLIENT" ]; then
   echo "X3 services client already exists (id: $X3_CLIENT), updating config..."

@@ -889,7 +889,11 @@ services:
       retries: 3
       start_period: 10s
 
-  # Build webhook SPI JAR for Keycloak
+  # Build the Keycloak provider JARs: the webhook SPI (repo root) and the
+  # irc-brute-force protector (brute-force/, built for Keycloak 26.8.2: keep
+  # its keycloak.version equal to the image below).  Both are built before
+  # anything in /providers is touched, so a failed build leaves the last
+  # good jars in place.
   keycloak-spi-build:
     logging: *default-logging
     container_name: keycloak-spi-build
@@ -899,14 +903,16 @@ services:
       - keycloak_providers:/providers
     command: >
       sh -c "cp -r /src /build && cd /build && mvn -q package -DskipTests &&
-             rm -f /providers/keycloak-webhook-*.jar /providers/original-*.jar &&
+             cd /build/brute-force && mvn -q package -DskipTests && cd /build &&
+             rm -f /providers/keycloak-webhook-*.jar /providers/original-*.jar /providers/keycloak-irc-brute-force-*.jar &&
              cp target/keycloak-webhook-spi-*.jar /providers/ &&
-             echo 'Webhook SPI JAR built and copied to providers'"
+             cp brute-force/target/keycloak-irc-brute-force-*.jar /providers/ &&
+             echo 'Webhook SPI and irc-brute-force JARs built and copied to providers'"
 
   keycloak-init:
     logging: *default-logging
     container_name: keycloak-init
-    image: quay.io/keycloak/keycloak:26.4.7
+    image: quay.io/keycloak/keycloak:26.8.2
     user: "0:0"  # Run as root to fix permissions
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -993,7 +999,7 @@ services:
   keycloak:
     logging: *default-logging
     container_name: keycloak
-    image: quay.io/keycloak/keycloak:26.4.7
+    image: quay.io/keycloak/keycloak:26.8.2
     user: "1000:1000"  # keycloak user
     networks:
       irc_net:
