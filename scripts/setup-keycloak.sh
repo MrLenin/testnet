@@ -466,6 +466,26 @@ else
   fi
 fi
 
+# Admin-API scope: Keycloak 26.6+ refuses an admin-API call (HTTP 401) whose
+# token lacks the `kc-admin-api` scope and its admin-API audience; its
+# migration gives that scope to admin-cli only.  x3-services' service account
+# makes the admin calls of X3 and the ircds (look-ups, /REGISTER, EXTERNAL,
+# SCRAM), so it gets the scope as a DEFAULT client scope (in every token).
+# Idempotent.  An older Keycloak has no such scope and no such check.
+if [ -n "$X3_CLIENT" ]; then
+  ADMIN_API_SCOPE=$(curl -s \
+    -H "Authorization: Bearer $TOKEN" \
+    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/client-scopes" | grep -o '"id":"[^"]*","name":"kc-admin-api"' | head -1 | cut -d'"' -f4)
+  if [ -n "$ADMIN_API_SCOPE" ]; then
+    SCOPE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
+      "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$X3_CLIENT/default-client-scopes/$ADMIN_API_SCOPE" \
+      -H "Authorization: Bearer $TOKEN")
+    echo "X3 services client: kc-admin-api default scope attached (HTTP $SCOPE_STATUS)"
+  else
+    echo "X3 services client: no kc-admin-api client scope in realm $REALM_NAME (Keycloak before 26.6); not attached"
+  fi
+fi
+
 # Ensure the service account holds manage-users (and nothing wider) even if the
 # client existed: the block above runs only when the client is created.  This
 # used to re-grant realm-admin on every run, undoing the 2026-09-23 narrowing.

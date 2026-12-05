@@ -307,6 +307,20 @@ async function setMembership(id: string, groupPath: string, member: boolean): Pr
 }
 
 /**
+ * The realm's values of the fields setBruteForce(true) overwrites, read at
+ * the first turn-on (in this process, or since the last restore); null when
+ * nothing is remembered.  setBruteForce(false) writes them back and forgets.
+ */
+let savedBruteForce: Record<string, unknown> | null = null;
+
+async function getRealm(): Promise<Record<string, unknown>> {
+  const what = `GET realm ${REALM}`;
+  const reply = await admin(what, '');
+  if (!reply.ok) fail(what, reply);
+  return parseJson<Record<string, unknown>>(what, reply);
+}
+
+/**
  * POST the password grant through X3's client (scope openid, as X3's login).
  * `extraHeaders` are added to the request (relayGrant's X-IRC-Client-Address).
  */
@@ -462,24 +476,33 @@ export const kcAdmin = {
 
   /**
    * Turn the realm's brute-force detection on, with KC_BRUTE_FORCE_SETTINGS
-   * (failureFactor 3, ...), or off.  Off changes only `bruteForceProtected`
-   * (the numbers stay; they do nothing while it is off).  Reads the realm
-   * back and throws if Keycloak did not keep what was sent.
+   * (failureFactor 3, ...), or off.  The first turn-on remembers the realm's
+   * own values of the fields it overwrites; off writes them back with
+   * `bruteForceProtected: false`, so the tests leave the realm's numbers as
+   * they found them (off with nothing remembered only turns detection off).
+   * Reads the realm back and throws if Keycloak did not keep what was sent.
    */
   async setBruteForce(on: boolean): Promise<void> {
+    if (on && !savedBruteForce) {
+      // First turn-on in this process (or since the last restore): remember
+      // the realm's own values of the fields about to be overwritten.
+      const rep = await getRealm();
+      const saved: Record<string, unknown> = {};
+      for (const k of Object.keys(KC_BRUTE_FORCE_SETTINGS)) saved[k] = rep[k];
+      savedBruteForce = saved;
+    }
+    const restoring = !on && savedBruteForce !== null;
     const body: Record<string, unknown> = on
       ? { bruteForceProtected: true, ...KC_BRUTE_FORCE_SETTINGS }
-      : { bruteForceProtected: false };
+      : { bruteForceProtected: false, ...(savedBruteForce ?? {}) };
     const what = `PUT realm ${REALM} brute force ${on ? 'on' : 'off'}`;
     const reply = await admin(what, '', { method: 'PUT', body: JSON.stringify(body) });
     if (!reply.ok) fail(what, reply);
-    const readWhat = `GET realm ${REALM}`;
-    const back = await admin(readWhat, '');
-    if (!back.ok) fail(readWhat, back);
-    const rep = parseJson<Record<string, unknown>>(readWhat, back);
+    const rep = await getRealm();
     const wrong = Object.entries(body).filter(([k, v]) => rep[k] !== v)
       .map(([k, v]) => `${k}: sent ${v}, has ${rep[k]}`);
     if (wrong.length) throw new Error(`Keycloak realm ${REALM} did not keep the brute-force settings: ${wrong.join('; ')}`);
+    if (restoring) savedBruteForce = null;
   },
 
   /** Clear every user's brute-force record in the realm (the console's "Unlock all users"). */
