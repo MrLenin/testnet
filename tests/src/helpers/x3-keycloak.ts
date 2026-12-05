@@ -8,7 +8,7 @@
  *   getKeycloakAdminToken uses), never as X3's own service account, so a
  *   test sees Keycloak's state independently of what X3 was allowed to do.
  *   Its brute-force methods (setBruteForce, clearBruteForce,
- *   bruteForceStatus, unlockUser, relayGrant) drive the bed Keycloak's
+ *   bruteForceStatus, unlockUser, relayGrant, webGrant) drive the bed Keycloak's
  *   irc-brute-force provider; detection stays OFF outside the tests that
  *   turn it on.
  * - slotX3Client(): an X3Client on the legacy stock slot (port 6671), the
@@ -551,6 +551,39 @@ export const kcAdmin = {
   async relayGrant(username: string, password: string, clientAddr?: string): Promise<KcRelayGrantResult> {
     const reply = await passwordGrant(username, password,
       clientAddr !== undefined ? { 'X-IRC-Client-Address': clientAddr } : {});
+    if (reply.status === 200) return { ok: true, status: 200 };
+    let error: string | undefined;
+    let errorDescription: string | undefined;
+    try {
+      const j = JSON.parse(reply.text) as { error?: unknown; error_description?: unknown };
+      if (typeof j.error === 'string') error = j.error;
+      if (typeof j.error_description === 'string') errorDescription = j.error_description;
+    } catch { /* not JSON: status only */ }
+    return { ok: false, status: reply.status, error, errorDescription };
+  },
+
+  /**
+   * A password grant as a web or IRC client would send it: through the
+   * PUBLIC client `irc-client` (no secret, so never a relay), with any
+   * `headers` added (e.g. an X-IRC-Client-Address the irc-brute-force
+   * provider must ignore from a non-relay client).  Keycloak counts such a
+   * login under the connection's own address -- the test host's address as
+   * Keycloak sees it.  Same verdict shape as relayGrant; only a timeout or a
+   * connection failure throws.
+   */
+  async webGrant(username: string, password: string,
+                 headers: Record<string, string> = {}): Promise<KcRelayGrantResult> {
+    const reply = await kcFetch(`web password grant for ${username}`, TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        client_id: 'irc-client',
+        username,
+        password,
+        scope: 'openid',
+      }).toString(),
+    });
     if (reply.status === 200) return { ok: true, status: 200 };
     let error: string | undefined;
     let errorDescription: string | undefined;
