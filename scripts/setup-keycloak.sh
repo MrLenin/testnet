@@ -473,16 +473,26 @@ fi
 # SCRAM), so it gets the scope as a DEFAULT client scope (in every token).
 # Idempotent.  An older Keycloak has no such scope and no such check.
 if [ -n "$X3_CLIENT" ]; then
+  # The scope's id, with "id" and "name" in either order: one line per JSON
+  # object start, the line naming kc-admin-api, its "id".  (Nested objects
+  # -- attributes, protocolMappers -- start lines of their own; Keycloak
+  # writes a scope's id and name before them.)  Not found: say only that.
   ADMIN_API_SCOPE=$(curl -s \
     -H "Authorization: Bearer $TOKEN" \
-    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/client-scopes" | grep -o '"id":"[^"]*","name":"kc-admin-api"' | head -1 | cut -d'"' -f4)
+    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/client-scopes" \
+    | sed 's/{/\n{/g' | grep '"name":"kc-admin-api"' | head -1 \
+    | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
   if [ -n "$ADMIN_API_SCOPE" ]; then
     SCOPE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
       "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$X3_CLIENT/default-client-scopes/$ADMIN_API_SCOPE" \
       -H "Authorization: Bearer $TOKEN")
-    echo "X3 services client: kc-admin-api default scope attached (HTTP $SCOPE_STATUS)"
+    if [ "$SCOPE_STATUS" = "204" ]; then
+      echo "X3 services client: kc-admin-api default scope attached (HTTP 204)"
+    else
+      echo "WARNING: X3 services client: attaching the kc-admin-api default scope answered HTTP $SCOPE_STATUS; X3's and the ircds' admin-API calls will be refused (401)"
+    fi
   else
-    echo "X3 services client: no kc-admin-api client scope in realm $REALM_NAME (Keycloak before 26.6); not attached"
+    echo "X3 services client: no client scope named kc-admin-api in realm $REALM_NAME; not attached"
   fi
 fi
 

@@ -6,8 +6,9 @@
  * X3Client connects to the legacy slot and leaves.  Does NOT pause Keycloak.
  * One case drives the brute-force helpers against the bed's irc-brute-force
  * provider: detection on, three wrong relay grants from 203.0.113.7 lock a
- * second throwaway user, unlock releases it; afterAll turns detection off
- * and clears every failure record, even after a failure.
+ * second throwaway user at that address only (203.0.113.8 still logs in),
+ * unlock releases it; afterAll turns detection off (restoring the realm's
+ * numbers) and clears every failure record, even after a failure.
  *
  * Each step logs its duration ("[kc-smoke] <step> <ms>ms"), so a slow run
  * shows which call it was.  Every Keycloak call is bounded by the helper's
@@ -118,12 +119,18 @@ describe('x3-keycloak helpers', () => {
     id = '';
   });
 
-  it('brute force: three wrong relay grants from one address lock the user; unlock releases', async () => {
-    // A fresh user and a documentation address (203.0.113.0/24): the
-    // irc-brute-force provider counts these failures per (user, address),
-    // and with failureFactor 3 the third locks that address for the user.
+  it('brute force: three wrong relay grants from one address lock that address only; unlock releases', async () => {
+    // A fresh user and documentation addresses (203.0.113.0/24).  The
+    // irc-brute-force provider counts failures per (user, address) from the
+    // relay's X-IRC-Client-Address; with failureFactor 3 the third locks
+    // 203.0.113.7 for this user, while 203.0.113.8 stays open (all strangers
+    // together have a limit of 3 x pool-factor 3 = 9).  Keycloak's default
+    // detector -- or the module with the header ignored -- would lock the
+    // user everywhere and record the relay's own address: the .8 login and
+    // lastIPFailure below fail then.
     const bfUser = `testkcbf${tag}`;
     const addr = '203.0.113.7';
+    const other = '203.0.113.8';
     bfId = await step('createUser (bf)', () => kcAdmin.createUser({ username: bfUser, password: PASSWORD }));
 
     bfOn = true;          // from here on afterAll turns detection off and clears the records
@@ -136,15 +143,26 @@ describe('x3-keycloak helpers', () => {
       expect(r.error).toBe('invalid_grant');
     }
 
+    // The status shows the user locked (the module reports "locked" when
+    // any address is locked for the user) and names the end user's address.
     const locked = await step('bruteForceStatus locked', () => kcAdmin.bruteForceStatus(bfId));
     expect(locked.disabled, JSON.stringify(locked)).toBe(true);
+    expect(locked.lastIPFailure, JSON.stringify(locked)).toBe(addr);
+
+    // Locked from .7: even the right password is refused there ...
+    const fromLocked = await step('relayGrant right, locked address', () => kcAdmin.relayGrant(bfUser, PASSWORD, addr));
+    expect(fromLocked.ok, JSON.stringify(fromLocked)).toBe(false);
+    expect(fromLocked.error).toBe('invalid_grant');
+    // ... and from another address the right password still works.
+    const fromOther = await step('relayGrant right, other address', () => kcAdmin.relayGrant(bfUser, PASSWORD, other));
+    expect(fromOther, JSON.stringify(fromOther)).toEqual({ ok: true, status: 200 });
 
     await step('unlockUser', () => kcAdmin.unlockUser(bfId));
     const released = await step('bruteForceStatus released', () => kcAdmin.bruteForceStatus(bfId));
     expect(released.disabled, JSON.stringify(released)).toBe(false);
 
-    // And the right password from that address works again.
-    const good = await step('relayGrant right', () => kcAdmin.relayGrant(bfUser, PASSWORD, addr));
+    // And the right password from the released address works again.
+    const good = await step('relayGrant right, released address', () => kcAdmin.relayGrant(bfUser, PASSWORD, addr));
     expect(good, JSON.stringify(good)).toEqual({ ok: true, status: 200 });
   });
 
