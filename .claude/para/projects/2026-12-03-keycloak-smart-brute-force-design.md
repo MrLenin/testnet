@@ -1,6 +1,6 @@
 # Keycloak brute-force detection that knows where a login came from — design
 
-Date: 2026-12-03. Status: **built, not shipped** (approved by the user 2026-12-03 23:55). Local branches, nothing pushed: `keycloak-webhook-spi` `feature/brute-force` (tip `9da192b`, on `40c692c`; module for Keycloak 26.8.2); `nefarious` `feat/kc-client-address` (tip `759c4b53`, rebased 2026-12-05 onto the fork tip `501defff`); `x3` `feature/kc-client-address` (tip `a4dca0e`, on `99f1f90`; rdrake's two commits first). Testnet: local commits on `main` (bed, tests, docs). Shipping waits for the user's go. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
+Date: 2026-12-03. Status: **pushed 2026-12-05, not installed in prod** (approved by the user 2026-12-03 23:55; the go to push 2026-12-05 14:51). Module: draft PR evilnet/keycloak-webhook-spi#3, branch `feature/brute-force` (tip `9da192b`, for Keycloak 26.8.2). Fork ircd: on `ircv3.2-upgrade` at `759c4b53`. X3: draft PR evilnet/x3#91, branch `feature/kc-client-address` on MrLenin (tip `423fadc`; contains #83 at `2293852`, rdrake's two commits first; to be rebased when #83 merges). Testnet `main` records all three. Prod: nothing installed; §4.8 and §7 still apply. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
 
 Markers: **[decided]** = the user said so. **[my call]** = chosen by the author,
 not ruled on; check these. **[builder]** = left to whoever implements it.
