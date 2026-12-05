@@ -216,8 +216,11 @@ A server refuses an opening `BATCH` sent before registration has completed
 that does not meet these conditions, from a client that has negotiated this
 capability, a metadata capability and `batch` (see Errors). It fails a batch
 that breaks them after it was opened: one that holds a `SET`, and one that is
-still open when the server receives `CAP END`. Registration then goes on as
-it would have. An opening that does meet the conditions is otherwise treated
+still open when the server receives `CAP END`. As after registration, no
+other command may be sent while the batch is open, `NICK`, `USER`,
+`AUTHENTICATE`, `PING` and `PONG` included; a server that fails the batch at
+such a command (see below) processes the command as it would with no batch
+open. Registration then goes on as it would have. An opening that does meet the conditions is otherwise treated
 as one after registration is: its reference is checked, the limit on openings
 applies, and the server judges the batch when it is closed as it judges one
 after registration.
@@ -236,23 +239,27 @@ After sending a metadata batch's closing `BATCH -` command, or after
 receiving a `FAIL BATCH` reply for it, clients MUST NOT send any further
 command tagged with its reference.
 
-The [client batch][] framework forbids nested client batches ("clients may
-not send `BATCH` commands with a `batch` tag") and, once a batch is open, any
-message that is not part of it. This specification relaxes the second rule
-for other commands, as described next, but not for `BATCH`: clients MUST NOT
-open another client batch, of this or any other type, with or without a
-`batch` tag, on a connection while a metadata batch they opened on it has
-neither been ended with `BATCH -` nor failed.
+The [client batch][] framework's rules apply to a metadata batch as to any
+client batch: "Once a client has opened a batch, it MUST NOT send any
+messages that are not part of the batch, until it is closed (with BATCH
+-reference-tag)", and "Clients MUST NOT send nested batches, i.e. clients may
+not send BATCH commands with a batch tag." So while a metadata batch is open
+on a connection -- it has neither been ended with `BATCH -` nor failed --
+clients MUST NOT send on it anything but the batch's own `METADATA` commands,
+tagged with its reference, and its closing `BATCH -`: no other command, a
+`PING` or `PONG` included, and no opening of another client batch, of this
+or any other type, with or without a `batch` tag. A client that has anything
+else to send sends it before the opening `BATCH` or after the closing one; a
+batch is open only briefly (a server fails one that is not ended in time, see
+Errors).
 
-While a metadata batch is open a client MAY send other commands without its
-`batch` tag, other than opening another client batch; the server processes
-them as usual and, except as Server implementation considerations describes
-for capability changes, they do not affect the batch. This is less strict
-than the [client batch][] framework, which says that once a client has opened
-a batch it MUST NOT send any messages that are not part of the batch until it
-is closed: a client has to be able to answer a `PING` while it sends a batch,
-and servers can treat commands sent during a [multiline][] batch the same
-way.
+The framework names no server action for a command that is not part of an
+open batch. A server MAY fail the batch at such a command
+(`METADATA_BATCH_INVALID`, see Errors) and then process the command as it
+would with no batch open. This server does: the batch fails with
+`METADATA_BATCH_INVALID` under the label of its opening `BATCH`, nothing of
+it is processed, and the command is then run as the ordinary command it is,
+answering its own label.
 
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
@@ -279,7 +286,8 @@ whole; see Errors.
 
 A batch is accepted once the server has received its closing `BATCH` and has
 sent no `FAIL BATCH` for it. A server MAY fail a batch wherever it finds the
-error: at its opening `BATCH`, at a command of the batch, at its closing
+error: at its opening `BATCH`, at a command of the batch, at a command that
+is not part of the batch (see Sent by clients), at its closing
 `BATCH`, or when the batch was not ended in time. A `FAIL BATCH` reply for a
 batch can therefore arrive at any point after its opening `BATCH`, before or
 after the client has sent the closing `BATCH -`. A server sends exactly one
@@ -425,6 +433,11 @@ notify clients of errors with a metadata batch as a whole. The command is
       receives `CAP END`;
     * a line received while the batch is open that was too long for the
       server to read whole;
+    * a command received while the batch is open that is not part of it: any
+      command other than the batch's own `METADATA` commands and its closing
+      `BATCH -` (a `PING` or `PONG` among them), and a `BATCH` command that
+      carries a `batch` tag (see Sent by clients). The server then processes
+      that command as it would with no batch open;
     * another client batch opened while the batch is open, or the client
       ceasing to use this capability, the metadata capability or `batch`
       while it is open (see Server implementation considerations)
@@ -687,7 +700,12 @@ and CR LF (2), 137 bytes; the closing line `BATCH -` (7), the reference (64)
 and CR LF (2), 73 bytes. At `max-lines` 100 that is 100 x 586 + 137 + 73 =
 58,810 bytes. A server that does this can fail a batch at a command longer
 than the largest a command of a batch can be (`METADATA_BATCH_INVALID`), so
-that the room holds.
+that the room holds. The room is for the batch, not for other commands queued
+behind it: a server can treat a command that is not part of the batch, taken
+from that input while a batch is in flight with more than the usual limit of
+unread input still behind it, as it treats any client that passes the limit.
+This server disconnects such a client, as it disconnects one whose unread
+input passes the limit.
 
 Consider the size of what a full batch causes the server to send. The
 `-set` batch holds one reply per `SET` command, each repeating the key
@@ -1109,6 +1127,23 @@ A command that does not belong in the batch
     Client: BATCH -s7
 
 Nothing was stored: the batch failed as a whole.
+
+---
+
+A command sent while the batch is open that is not part of it
+
+    Client: @label=b8 BATCH +s8 evilnet.github.io/metadata-batch *
+    Client: @batch=s8 METADATA * SET example.org/theme :dark
+    Client: @label=p8 PING :check
+    Server: @label=b8 :irc.example.com FAIL BATCH METADATA_BATCH_INVALID :Invalid metadata batch
+    Server: @label=p8 :irc.example.com PONG irc.example.com :check
+    Client: @batch=s8 METADATA * SET example.org/font-size :14
+    Client: BATCH -s8
+
+The `PING` is not part of the batch: the batch fails under its own label,
+and nothing was stored. The `PING` is then answered as it would be with no
+batch open. The rest of the batch's commands and its closing `BATCH -` are
+ignored.
 
 ---
 

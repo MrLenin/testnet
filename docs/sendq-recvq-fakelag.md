@@ -39,11 +39,15 @@ The cap is enforced with one full message of headroom
 single large in-flight line (SASL OAUTHBEARER, a big-tag PRIVMSG) before
 the parse loop has run:
 
-1. **Read gate** (`ircd/s_bsd.c:1118`): if a registered user's queue is
-   already over the limit, the server does not read the socket at all.
-   This is TCP back-pressure, not a kill.
-2. **Post-append check** (`ircd/s_bsd.c:1533`): if the queue is over the
-   limit after an append, the client is exited with `Excess Flood`.
+1. **Read gate** (`read_packet()`, `ircd/s_bsd.c`, at its top): if a
+   registered user's queue is already over the limit (`recvq_cap()`), the
+   server does not read the socket at all. This is TCP back-pressure, not
+   a kill.
+2. **Post-append check** (`read_packet()`, after the read is appended to
+   the queue, before the parse loop): if the queue is over the limit after
+   an append, the client is exited with `Excess Flood`.
+3. **Per-line check** (`read_packet()`'s parse loop, after each line is
+   handled; `batch_meter_line_floods()`): see the batch room below.
 
 One allowance is added to the limit of the post-append check
 (`recvq_cap()` = `recvq_normal()` + `batch_room()`, `ircd/s_bsd.c`): room
@@ -62,6 +66,21 @@ client may send (and the kind of a live tail), never the sum
 within one batch of the largest size it may send stays within it. With
 no batch in flight the normal size applies, whatever capabilities are
 negotiated. The read gate is unchanged.
+
+The room holds the batch, not ordinary commands queued behind it. Each
+line taken from the queue is judged again: a line taken while a batch is
+in flight (`batch_in_flight()`: one of either kind open, or either kind's
+tail live; an opening still waiting does not count) that is ordinary --
+not the open batch's own line, not a dead line, not a `BATCH` command, as
+the parser finds it (`con_line_own`, `con_line_dead`,
+`con_line_batch_cmd`) -- with more than `recvq_normal()` still behind it
+exits the client with `Excess Flood` once it has been handled. Ordinary
+lines within the normal size queued ahead of a batch's opening, and lines
+after a batch that was delivered, or that failed and whose `BATCH -` was
+read (which ends its tail), are never judged this way. A line that is
+not part of an open batch also fails that batch (`MULTILINE_INVALID` /
+`METADATA_BATCH_INVALID`; see `docs/features/multiline.md`), whatever the
+queue holds.
 
 Line handling details:
 
@@ -170,9 +189,10 @@ five commands and then one every two seconds.
   burst.
 - **Client batches** (`draft/multiline`, `evilnet.github.io/metadata-batch`)
   are not charged per line: only a batch's own lines (members tagged with
-  the open batch's reference, and its `BATCH -`) are exempt from the
-  per-command charge in `parse_client()`; its `BATCH +` is charged as any
-  command. Each member's price alone (`lagmin + bytes/lagfactor`, the raw
+  the open batch's reference, and its `BATCH -` without a `batch` tag) are
+  exempt from the per-command charge in `parse_client()`; its `BATCH +` is
+  charged as any command, and so is any other line sent while it is open
+  (which fails the batch). Each member's price alone (`lagmin + bytes/lagfactor`, the raw
   figure before the oper exemption and the credit; 2 and 120 before
   registration) is added to the batch, and the batch is judged once, at
   its `BATCH -`, by the **client-batch meter** (`include/batch_meter.h`,
