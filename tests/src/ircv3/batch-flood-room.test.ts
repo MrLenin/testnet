@@ -489,8 +489,8 @@ describe('Excess Flood: room for one batch in flight', () => {
     // multiline opening, found waiting first, gives before anything is
     // parsed (one batch's room of the larger kind the client may send), so
     // the metadata room is not what this case tests: a build without a
-    // metadata room passes it too.  (The larger room given behind an open
-    // metadata batch is batch-flood-room-metadata.test.ts case 8.)  Sized
+    // metadata room passes it too.  (The larger room given behind a metadata
+    // batch in flight is batch-flood-room-metadata.test.ts case 8.)  Sized
     // under the smaller room (58,810) so that it holds whichever kind's
     // room counts.  Members are padded with a source prefix (not counted
     // by either kind's max-bytes; every SUB names one key).  Both meters

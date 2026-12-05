@@ -468,8 +468,9 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const ref = newRef();
       const mark = c.allParsedLines.length;
       sendBatch(c, ref, '*', ['SUB mbc.x1'], { open: true });
-      await fencePre(c);
-      expect(failsSince(c, mark), 'open: not failed yet').toEqual([]);
+      // No fence line here: any line but the batch's own, sent while it is
+      // open, fails it (the client-batch rule).  The FAIL's description
+      // below shows it was CAP END's.
       c.capEnd();
       const welcome = await c.waitForNumeric('001', 20000);
       expect(welcome.params[0].toLowerCase()).toBe(nick!.toLowerCase());
@@ -482,6 +483,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       await fence(c);
       expectRefusedOnce(c, mark, 'open at CAP END');
       const fail = c.allParsedLines.slice(mark).find(isFailBatch)!;
+      expect(fail.params[2], `failed at CAP END: ${fail.raw}`).toMatch(/CAP END/);
       expect(at(c, fail), 'failed before 001').toBeLessThan(at(c, welcome));
       expect(await subs(c, false)).toEqual([]);
     }, 60000);
@@ -520,13 +522,13 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const { c } = await preregClient({ acct });
       const ref = newRef();
       const mark = c.allParsedLines.length;
-      sendBatch(c, ref, '*', ['SUB mbc.debt.k'], { open: true });
-      await fencePre(c);
-      expect(failsSince(c, mark), 'nothing refused before BATCH -').toEqual([]);
-      c.send(`BATCH -${ref}`);
+      // The whole batch, then a fence: a line sent while it is open would
+      // fail it (the client-batch rule).  Its one FAIL is the meter's, which
+      // only its close can give: nothing was refused before its BATCH -.
+      sendBatch(c, ref, '*', ['SUB mbc.debt.k']);
       await fencePre(c);
       const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
-      expect(fails.map(m => m.params.slice(0, 2)), 'refused at its close').toEqual([['BATCH', 'METADATA_BATCH_COOLDOWN']]);
+      expect(fails.map(m => m.params.slice(0, 2)), 'refused at its close, and only there').toEqual([['BATCH', 'METADATA_BATCH_COOLDOWN']]);
       expect(Number(fails[0].params[2]), `the wait ${fails[0].params[2]}: the account's debt`).toBeGreaterThanOrEqual(10);
       expect(repliesSince(c, mark), 'no 770').toEqual([]);
       expect(await subs(c, true), 'nothing subscribed').toEqual([]);
@@ -554,7 +556,10 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     await sleep(2500);
     const ref = newRef();
     sendBatch(c, ref, '*', ['SUB mbc.v3', 'SUB mbc.v4 mbc.v5'], { open: true });
-    await fencePre(c);
+    // No fence line: one sent while the batch is open would fail it (the
+    // client-batch rule).  A connection that has not registered is not
+    // fake-lagged: its lines are handled as they are read.
+    await sleep(1500);
     expect(failsSince(c, mark), 'the second batch is open').toEqual([]);
     const f = await c.waitForParsedLine(isFailBatch, 90000);
     const after = (Date.now() - t0) / 1000;
@@ -578,7 +583,8 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     await awaitMetadataBatchAnswer(d, dm, [METADATA_BATCH_SUB], 10000);
     await sleep(2500);
     sendBatch(d, newRef(), '*', ['SUB mbc.d2', 'SUB mbc.d3'], { open: true });
-    await fencePre(d);
+    await sleep(1500);   // no fence line: it would fail the open batch
+    expect(failsSince(d, dm), 'the batch is still open when the connection goes').toEqual([]);
     d.close();
   }, 120000);
 
@@ -677,9 +683,9 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const ref = newRef();
       const mark = c.allParsedLines.length;
       sendBatch(c, ref, '*', ['SUB mbc.co1', 'SUB mbc.co2'], { open: true });
-      await fencePre(c);
-      expect(c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL' || m.command === 'BATCH').map(m => m.raw),
-        'open: nothing answered yet').toEqual([]);
+      // No fence line before the CAP REQ: any other line sent while the
+      // batch is open would fail it (the client-batch rule).  The one FAIL
+      // below names the dropped capability: it is the CAP REQ's.
       expect((await c.capReq(['-draft/metadata-2'])).ack, 'dropped').toEqual(['-draft/metadata-2']);
       expect((await c.capReq(['draft/metadata-2'])).ack, 'requested again').toEqual(['draft/metadata-2']);
       // Its end, with the capability in use again: nothing answers it.
@@ -692,6 +698,8 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       // socket (md_batch_stopped()): the capability dropped too.
       expect(since.filter(m => m.command === 'FAIL').map(m => m.params.slice(0, 2)), 'one FAIL BATCH')
         .toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
+      const fail = since.find(m => m.command === 'FAIL')!;
+      expect(fail.params[2], `failed by the dropped capability: ${fail.raw}`).toMatch(/no longer in use/);
       expect(await subs(c, true), 'nothing subscribed').toEqual([]);
       // The next one is taken.
       const next = c.allParsedLines.length;
@@ -706,7 +714,10 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const ref = newRef();
       const mark = c.allParsedLines.length;
       sendBatch(c, ref, '*', ['SUB mbc.so1'], { open: true });
-      await fencePre(c);
+      // No fence line: one sent while the batch is open would fail it (the
+      // client-batch rule).  Lines before registration are handled as read.
+      await sleep(1500);
+      expect(failsSince(c, mark), 'open').toEqual([]);
       await setting('METADATA_BATCH_BEFORE_CONNECT', 'FALSE');
       try {
         // A line and the end after the switch.
@@ -1054,7 +1065,8 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
         const { c: first, nick } = await primaryWithHold(acct, { caps: ['draft/multiline'] });
         // Two openings (the second replaces the first, which fails FAIL
         // BATCH MULTILINE_INVALID: neither is closed); the third is over the
-        // limit.
+        // limit, and, refused, it is a line that is not part of the second
+        // batch, still open: that one fails too (the client-batch rule).
         const fm = first.allParsedLines.length;
         first.send(`BATCH +mra${uniqueId().slice(0, 5)} draft/multiline ${nick}`);
         first.send(`BATCH +mrb${uniqueId().slice(0, 5)} draft/multiline ${nick}`);
@@ -1062,7 +1074,7 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
         first.send(`BATCH +${over} draft/multiline ${nick}`);
         await fence(first);
         expect(failsSince(first, fm), 'the replaced batch, then the previous socket exhausted the limit')
-          .toEqual([['BATCH', 'MULTILINE_INVALID'], ['BATCH', 'RATE_LIMIT_EXCEEDED']]);
+          .toEqual([['BATCH', 'MULTILINE_INVALID'], ['BATCH', 'RATE_LIMIT_EXCEEDED'], ['BATCH', 'MULTILINE_INVALID']]);
         await dropToHold(first, nick);
         const { c } = await preregClient({ acct, nick: 'mbrn', caps: ['draft/multiline'] });
         await revive(c, nick);

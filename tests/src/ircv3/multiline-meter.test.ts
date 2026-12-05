@@ -199,15 +199,21 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
 
   /** Send a batch's BATCH + and members, check nothing refused it yet, then
    * its BATCH -: the MULTILINE_COOLDOWN FAIL must come after the close.
+   * No line may fence the open batch (any line that is not part of it fails
+   * it: the client-batch rule), so the fence is a PING BEFORE the opening
+   * -- its PONG says the fake-lag gate let it through -- and then time: the
+   * opening is taken within one more pass of the gate (2 s of lag, the
+   * process timer's 2 s), and a refusal there would have come within 4 s.
    * Returns the FAIL and the batch's price. */
   async function expectRefusedAtClose(c: RawSocketClient, chan: string, tag: string, n: number,
                                       label?: string): Promise<{ fail: IRCMessage; cost: number; size: number; wait: number; closed: number; seen: number }> {
     const ref = newRef();
     const lines = members(ref, chan, tag, n);
+    await sync(c);
     const mark = c.allParsedLines.length;
     c.send(`${label ? `@label=${label} ` : ''}BATCH +${ref} draft/multiline ${chan}`);
     for (const l of lines) c.send(l);
-    await sync(c);
+    await sleep(4000);
     const early = c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL');
     expect(early.map(m => m.raw), `${tag}: nothing refused the batch before its BATCH -`).toEqual([]);
     const closed = Date.now();

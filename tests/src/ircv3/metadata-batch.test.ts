@@ -85,6 +85,7 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import {
   createClientOnServer, createRawSocketClient, RawSocketClient, PRIMARY_SERVER, SECONDARY_SERVER, uniqueId,
   uniqueNick, uniqueChannel, IRC_OPER, getKeycloakAdminToken, authenticateSaslPlain,
+  createOperClient, OPSERV_NICK,
 } from '../helpers/index.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
 import {
@@ -440,6 +441,21 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
 
   afterEach(() => { closeAll(mine); });
 
+  /** Rename @a c (now @a from) to @a to as the server does, with no line
+   * from the client: OpServ's SVSNICK (X3, an oper of its own), so a
+   * client with a batch open sends nothing while it is open -- a NICK it
+   * sent itself would be a line that is not part of the batch, which fails
+   * it (the client-batch rule).  Lines @a c sent before are read first
+   * (500 ms: it has no fake lag here).  Returns its NICK line. */
+  async function serverRenames(c: RawSocketClient, from: string, to: string): Promise<Msg> {
+    await sleep(500);
+    const x3 = await createOperClient();
+    mine.push(x3 as unknown as RawSocketClient);
+    x3.send(`PRIVMSG ${OPSERV_NICK} :SVSNICK ${from} ${to}`);
+    return c.waitForParsedLine(m => m.command === 'NICK'
+      && (m.params[0] ?? '').toLowerCase() === to.toLowerCase(), 20000);
+  }
+
   afterAll(async () => {
     closeAll(mine);
     closeAll(shared);
@@ -626,7 +642,10 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     let before: string | null | undefined;
     await runBatch(one.c, '*', ['SET mb.n :later'], {
       beforeClose: async () => {
-        await sync(one.c);   // the SET line has been read by the server
+        // The SET line has been read by the server (no fake lag on this
+        // port).  No fence line: one sent while the batch is open would
+        // fail it (the client-batch rule).
+        await sleep(1000);
         before = await mdGet(two.c, 'mb.n');
       },
     });
@@ -929,8 +948,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     const mark = op.c.allParsedLines.length;
     op.c.send(`BATCH +${ref} ${CAP} ${oldNick}`);
     op.c.send(`@batch=${ref} METADATA ${oldNick} SET mb.self :mine`);
-    op.c.send(`NICK ${newNick}`);   // untagged, while the batch is open
-    const renamed = await op.c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    const renamed = await serverRenames(op.c, oldNick, newNick);   // while the batch is open
     // Someone else takes the old nick before the close.
     const other = await createClientOnServer(PRIMARY_SERVER);
     mine.push(other);
@@ -960,8 +978,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     const mark = c.allParsedLines.length;
     c.send(`BATCH +${ref} ${CAP} ${nick}`);
     c.send(`@batch=${ref} METADATA ${nick} SET mb.self2 :mine`);
-    c.send(`NICK ${newNick}`);
-    const renamed = await c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    const renamed = await serverRenames(c, nick, newNick);   // while the batch is open
     c.send(`BATCH -${ref}`);
     const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 10000);
     const inner = a.set ?? [];
@@ -982,8 +999,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     const ref = `o${uniqueId().slice(0, 6)}`;
     const mark = c.allParsedLines.length;
     c.send(`BATCH +${ref} ${CAP} ${nick}`);
-    c.send(`NICK ${newNick}`);   // untagged, while the batch is open
-    const renamed = await c.waitForParsedLine(m => m.command === 'NICK' && (m.params[0] ?? '').toLowerCase() === newNick.toLowerCase(), 10000);
+    const renamed = await serverRenames(c, nick, newNick);   // while the batch is open
     c.send(`@batch=${ref} METADATA ${nick} SET mb.or1 :old`);   // the old nick, after the rename
     c.send(`@batch=${ref} METADATA * SET mb.or2 :star`);
     c.send(`BATCH -${ref}`);
@@ -1582,12 +1598,17 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         const lines = ['mb.m2f', 'mb.m2g'].map(bigSet);
         const cost = batchPrice(lines);
         expect(cost, "the second batch's price").toBe(8);
-        // The refusal is at the close, not at the opening.
+        // The refusal is at the close, not at the opening.  No line may
+        // fence the open batch (one that is not part of it fails it: the
+        // client-batch rule): the fence is a PING before the opening, then
+        // time -- the opening is taken within one more pass of the fake-lag
+        // gate (2 s of lag, the process timer's 2 s).
         const ref = newRef();
+        await sync(c);
         const mark = c.allParsedLines.length;
         c.send(`BATCH +${ref} ${CAP} *`);
         for (const l of lines) c.send(`@batch=${ref} METADATA * ${l}`);
-        await sync(c);
+        await sleep(4000);
         expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'nothing refused before BATCH -').toEqual([]);
         c.send(`BATCH -${ref}`);
         const f = await c.waitForParsedLine(m => isFailBatch(m) && c.allParsedLines.indexOf(m) >= mark, 10000);
@@ -1691,11 +1712,14 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
       c.send(`BATCH +${s1} ${CAP} *`);
       c.send(`@batch=${s1} METADATA * SET mb.rp1 :1`);
       c.send(`BATCH +${s2} ${CAP} *`);                     // replaces s1
-      c.send(`@batch=${s1} METADATA * SET mb.rp2 :2`);     // s1's, after it was replaced
       c.send(`@batch=${s2} METADATA * SET mb.rp3 :3`);
       c.send(`BATCH -${s2}`);
       const a = await awaitMetadataBatchAnswer(c, mark, [METADATA_BATCH_SET], 10000);
       expect(a.set!.map(shape)).toEqual(['761 mb.rp3']);
+      // s1's, after it was replaced -- sent once s2 is closed: a line of
+      // another batch sent while s2 is open would fail s2 (the client-batch
+      // rule: a line that is not part of the open batch).
+      c.send(`@batch=${s1} METADATA * SET mb.rp2 :2`);
       await sync(c);
       const since = c.allParsedLines.slice(mark);
       expect(since.filter(isFailBatch).map(m => m.params.slice(0, 2)), 'the replaced batch fails').toEqual([['BATCH', 'METADATA_BATCH_INVALID']]);
