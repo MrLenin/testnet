@@ -653,6 +653,7 @@ or `keycloak_max_pending` is 0. `x3.conf.example` on the branch describes every 
 | `keycloak_field_oslevel` | `X3_KEYCLOAK_FIELD_OSLEVEL` | (empty) | User attribute that receives the OpServ level (bed `x3_opserv_level`); level 0 removes it. Empty = not written. Needs writeback. |
 | `keycloak_timeout` | `X3_KEYCLOAK_TIMEOUT` | `2500` | Every Keycloak call is answered within this many ms (as "unreachable" at the deadline; one limit for a call that makes several requests). Keep it below the ircd's 3 s login timeout. `0` = 10 s. |
 | `keycloak_max_pending` | `X3_KEYCLOAK_MAX_PENDING` | `64` | Requests in flight before new ones are answered "busy". Look-ups for announced logins and deletes beyond the limit wait in two queues instead (look-ups first); together they use at most `max(1, N - max(1, N/4))` slots, so logins keep a quarter. `0` is refused. |
+| `keycloak_fail_shared_sources` | (none) | empty | Not on X3 master yet: X3 branch `feature/kc-client-address`. A list of CIDR ranges or single addresses (at most 64, no host names) that have many unrelated users behind them (IRCCloud, bouncer hosts, carrier NAT). X3's per-address limit on failed Keycloak logins does not apply to logins from these addresses; they go straight to Keycloak. Keep it identical to the `shared-addresses` setting of the Keycloak `irc-brute-force` module (see below); the two are kept in step by hand. A bad entry is logged naming it and the previous list stays in force. X3 also sends the user's address to Keycloak on AUTH and login-on-connect (header `X-IRC-Client-Address`, see below). |
 | `sasl_announce` | `X3_SASL_ANNOUNCE` | `1` | Send X3's mechanism list (`SASL * * M :PLAIN,EXTERNAL`) to the network once linked and once per batch of servers linking (2 s coalescing). Independent of the account backend (LDAP, Keycloak or neither) and of the build. `0` = never sent; turning it off sends no empty list. |
 | `keycloak_id_reset` | `X3_KC_ID_RESET` | `0` | (From master's account-identity work, not this branch.) A login under a bound name carrying a different Keycloak id: `0` refuse and report (an oper REBINDs), `1` reset the handle's data. |
 
@@ -694,6 +695,11 @@ same bed tests 2026-11-21):
 - Its service account holds the `realm-management` role `manage-users` and nothing
   wider (it covers user search/read/update/delete, group-by-path and group
   membership; measured on Keycloak 26.4.7).
+- On the bed, `x3-services` carries the client attribute `irc.relay` = `true`, so Keycloak believes the address X3 sends in `X-IRC-Client-Address` (see the module section below).
+- On Keycloak 26.6 and newer, the client scope `kc-admin-api` attached to `x3-services` as a default
+  client scope (the bed does this). Since 26.6 the admin REST API
+  refuses (401) a token that lacks this scope, and the upgrade gives it to `admin-cli` only, so
+  X3's service account cannot call the admin API without it (see the module section below).
 - The oper group, if `keycloak_oper_group` is set (bed `/x3-opers`).
 - The level attribute declared in the realm's user profile with view/edit for
   `admin` only (bed `x3_opserv_level`), so a user's own account API write is refused
@@ -702,6 +708,52 @@ same bed tests 2026-11-21):
   (`resetPasswordAllowed`) on, and the account console reachable, because X3's replies
   send users there. The bed realm has `verifyEmail` off; a user with a pending
   VERIFY_EMAIL required action is told "That account is not fully set up".
+
+### Keycloak brute-force module (`irc-brute-force`)
+
+Keycloak's own brute-force protector counts failed logins per account. Every IRC login reaches
+Keycloak from the IRC server's address, so anyone who knows an account name can lock its owner
+out. The Keycloak provider `irc-brute-force` (repository `keycloak-webhook-spi`, directory
+`brute-force/`) replaces the protector and counts per account **and address**: an address where
+the owner logged in during the last 30 days is "familiar" and stays open whatever strangers do;
+strangers are limited one address at a time, all together per account at a higher limit, and one
+address across many accounts at a limit of its own. It never disables an account (every lock is
+temporary), and it does not apply the realm's permanent lockout or second-factor failure limit.
+Install, removal, the reverse-proxy checklist, realm settings and the upgrade check are in the
+module's `brute-force/README.md`.
+
+- **Keycloak version.** The module is built for and checked against Keycloak 26.8.2 (the bed
+  runs 26.8.2) and does not build against 26.6 or older. Build it for the exact version you run
+  and run `brute-force/check-keycloak.sh <version>` before every Keycloak upgrade.
+- **The address.** For IRC logins the IRC server sends the end user's address in the header
+  `X-IRC-Client-Address` (one IPv4 or IPv6 address) on the password grant. Keycloak believes the
+  header only from a confidential client that authenticated in that request with its secret and
+  carries the client attribute `irc.relay` = `true`; anywhere else it is ignored and the login
+  counts under the connection's own address. A login with no address counts per account only.
+  Senders: the fork ircd (SASL PLAIN through Keycloak) and X3 (`feature/kc-client-address`: AUTH
+  and login-on-connect). The ircd also keeps its cache of refused logins per address, so a
+  stranger's refused login is never answered to the owner from another address.
+- **Marking a relay client.** The admin console does not show custom client attributes; use
+  `kcadm.sh update clients/<client uuid> -r <realm> -s 'attributes."irc.relay"=true'`. A relay
+  client needs only *Direct access grants*.
+- **Admin API scope (Keycloak 26.6 and newer).** A client whose service account calls the admin
+  REST API (X3 does, for writeback) needs the client scope `kc-admin-api` assigned to it as a
+  client scope. Without it every `/admin/realms/...` call answers 401 while password grants keep
+  working.
+- **Wrong password answer.** From 26.6 the password grant answers 400 (`invalid_grant`), not
+  401, for a wrong password and for a login the module refuses; the two still look the same.
+
+Settings (`--spi-brute-force-protector--irc-brute-force--<name>=<value>`, or the environment
+variable `KC_SPI_BRUTE_FORCE_PROTECTOR__IRC_BRUTE_FORCE__<NAME>`):
+
+| Name | Default | Meaning |
+|---|---|---|
+| `shared-addresses` | empty | CIDRs of addresses many people share; a login from one counts per account only, with no familiar mark. Keep identical to X3's `keycloak_fail_shared_sources`. |
+| `pool-factor` | `3` | The limit for all strangers together on one account is the realm's Max login failures times this (1 to 1000). |
+| `familiar-ttl` | `2592000` (30 days) | Seconds an address stays familiar after the owner's last successful login from it; `0` = nothing is familiar. |
+| `source-limit` | `30` | Failures from one address across all accounts, per `source-window`, before that address is refused for accounts it is not familiar to; `0` = off. |
+| `source-window` | `600` | The window for `source-limit`, in seconds. |
+| `ipv6-prefix` | `64` | An IPv6 address counts as its first this many bits. |
 
 ### SASL Configuration
 
