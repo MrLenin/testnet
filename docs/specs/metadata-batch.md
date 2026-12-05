@@ -52,7 +52,10 @@ several hundred keys, such as one that stores its user's preferences on the
 server so that they follow the user to every device and survive a reinstall.
 Such a client has to write its whole set once, subscribe to all of it on every
 connection, and do both without being held back by flood protection that was
-tuned for one command at a time.
+tuned for one command at a time. A first sync of such a client is on the
+order of 130 `SET` commands; where each command is charged two seconds or
+more, that is several minutes of waiting, which is why a client today has to
+pack everything into one value or a file.
 
 One key per preference is deliberate. Keys are independent, so two devices
 that change different preferences at the same moment both succeed. A single
@@ -218,12 +221,12 @@ capability, a metadata capability and `batch` (see Errors). It fails a batch
 that breaks them after it was opened: one that holds a `SET`, and one that is
 still open when the server receives `CAP END`. As after registration, no
 other command may be sent while the batch is open, `NICK`, `USER`,
-`AUTHENTICATE`, `PING` and `PONG` included; a server that fails the batch at
-such a command (see below) processes the command as it would with no batch
-open. Registration then goes on as it would have. An opening that does meet the conditions is otherwise treated
-as one after registration is: its reference is checked, the limit on openings
-applies, and the server judges the batch when it is closed as it judges one
-after registration.
+`AUTHENTICATE`, `PING` and `PONG` included; the server fails the batch at
+such a command (see below) and processes the command as it would with no
+batch open. Registration then goes on as it would have. An opening that does
+meet the conditions is otherwise treated as one after registration is: its
+reference is checked, the limit on openings applies, and the server judges
+the batch when it is closed as it judges one after registration.
 
 The subscriptions a batch makes before registration are the connection's own
 and MUST be in effect when registration completes and afterwards, as those
@@ -254,13 +257,13 @@ batch is open only briefly (a server fails one that is not ended in time, see
 Errors).
 
 The framework names no server action for a command that is not part of an
-open batch. A server MAY fail the batch at such a command
-(`METADATA_BATCH_INVALID`, see Errors) and then process the command as it
-would with no batch open. This server does: the batch fails with
-`METADATA_BATCH_INVALID` under the label of its opening `BATCH`, nothing of
-it is processed, and the command is then run as the ordinary command it is,
-answering its own label. A command tagged with the batch's own reference that
-is not a `METADATA` command is not run (see Errors).
+open batch. This specification does: a server MUST fail the batch at such a
+command (`METADATA_BATCH_INVALID`, see Errors). The `FAIL BATCH` carries the
+label of the batch's opening `BATCH`, and nothing of the batch is processed.
+The server then processes the command as it would with no batch open, and
+the command's reply carries the command's own label. A command tagged with
+the batch's own reference that is not a `METADATA` command fails the batch
+the same way and MUST NOT be processed (see Errors).
 
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
@@ -286,16 +289,16 @@ the metadata capability's rate-limit reply (`FAIL METADATA RATE_LIMITED` in
 whole; see Errors.
 
 A batch is accepted once the server has received its closing `BATCH` and has
-sent no `FAIL BATCH` for it. A server MAY fail a batch wherever it finds the
+sent no `FAIL BATCH` for it. A server fails a batch where it finds the
 error: at its opening `BATCH`, at a command of the batch, at a command that
-is not part of the batch (see Sent by clients), at its closing
-`BATCH`, or when the batch was not ended in time. A `FAIL BATCH` reply for a
-batch can therefore arrive at any point after its opening `BATCH`, before or
-after the client has sent the closing `BATCH -`. A server sends exactly one
+is not part of the batch (see Sent by clients), at its closing `BATCH`, or
+when the batch was not ended in time. A `FAIL BATCH` reply for a batch can
+therefore arrive at any point after its opening `BATCH`, before or after the
+client has sent the closing `BATCH -`. A server sends exactly one
 `FAIL BATCH` reply for a batch that fails, and none for a batch it accepts.
-Servers SHOULD fail a batch at the command where the error is found, and
-leave to the closing `BATCH` only what can be known there alone, such as a
-refusal to take the batch now (`METADATA_BATCH_COOLDOWN`).
+Servers MUST fail a batch at the command where the error is found, and leave
+to the closing `BATCH` only what can be known there alone, such as a refusal
+to take the batch now (`METADATA_BATCH_COOLDOWN`).
 
 Servers SHOULD limit how often a client may open metadata batches, whether or
 not they succeed, and how often it may have one processed. Servers MAY take
@@ -338,7 +341,13 @@ replies to the `SUB` and `UNSUB` commands come in the order the commands were
 sent, and each reply that concerns a key names it. A command naming several
 keys is answered as it would be alone, as the metadata capability answers it:
 under `draft/metadata-2`, an `UNSUB` is answered with a `771` for every valid
-key it names, whether or not the client was subscribed to it.
+key it names, whether or not the client was subscribed to it. A command that
+stops at the subscription limit names the key it stopped at
+(`FAIL METADATA TOO_MANY_SUBS <key>`): that key and the keys after it in the
+same command were not processed and get no other reply, and the commands
+after it are still processed. Clients SHOULD NOT name a key more than once
+across the commands of one batch: replies are matched by the key they name,
+and a key named twice has replies a client cannot tell apart.
 
 Servers MAY send the following inside the `-set` batch:
 
@@ -443,7 +452,9 @@ notify clients of errors with a metadata batch as a whole. The command is
       one fails the batch the same way and is not processed;
     * another client batch opened while the batch is open, or the client
       ceasing to use this capability, the metadata capability or `batch`
-      while it is open (see Server implementation considerations)
+      while it is open (see Server implementation considerations). The
+      server MUST send the `FAIL BATCH` before the `CAP ACK` or `CAP DEL`
+      that takes the capability away
 
 A server also refuses or ends a metadata batch with the `FAIL BATCH` codes it
 uses for client batches of any type, among them `UNKNOWN_TYPE <reference> <type>` (once
@@ -471,7 +482,7 @@ reference that arrives before the batch's closing `BATCH -` command, whether
 it arrived before the failure or after it, unless the client has opened
 another client batch in between (which Sent by clients forbids). After the
 closing `BATCH -`, and after a batch has ended and been processed, the server
-SHOULD ignore a `METADATA` command tagged with its reference; clients MUST
+MUST ignore a `METADATA` command tagged with its reference; clients MUST
 NOT send one (see Sent by clients).
 
 A server is not required to drop other commands tagged with the reference of
@@ -491,7 +502,7 @@ batch.
 ### Message tags ([spec][message tags])
 
 Clients MUST NOT send tags other than `batch` on the commands within a
-metadata batch. A server MAY fail the batch at a command that carries any
+metadata batch. A server MUST fail the batch at a command that carries any
 other tag (`METADATA_BATCH_INVALID`). A `label` on such a command is not the
 batch's: the `FAIL BATCH` carries the label of the opening `BATCH`, and the
 command's own label is acknowledged as [labeled response][labeled response]
@@ -715,9 +726,8 @@ than the largest a command of a batch can be (`METADATA_BATCH_INVALID`), so
 that the room holds. The room is for the batch, not for other commands queued
 behind it: a server can treat a command that is not part of the batch, taken
 from that input while a batch is in flight with more than the usual limit of
-unread input still behind it, as it treats any client that passes the limit.
-This server disconnects such a client, as it disconnects one whose unread
-input passes the limit.
+unread input still behind it, as it treats any client that passes the limit:
+by disconnecting it.
 
 Consider the size of what a full batch causes the server to send. The
 `-set` batch holds one reply per `SET` command, each repeating the key
@@ -743,9 +753,13 @@ that is safe for every client; a server that cannot afford that should
 produce the burst at the pace the client reads it.
 
 The [metadata][] specification's own advice applies to the `-set` and `-sub`
-batches as it does to a `metadata` batch: a server with a traditional send queue should
-make sure it does not disconnect a client over a large batch, for example by
-producing the batch at the pace the client reads it.
+batches as it does to a `metadata` batch: a server with a traditional send
+queue should make sure it does not disconnect a client over a large batch,
+for example by producing the batch at the pace the client reads it. A server
+that paces a synchronization this way should hold back the notification of a
+change to a key the synchronization carries until that batch has closed: a
+client that applies a batch when it closes would otherwise put the batch's
+older value over the newer one it was notified of.
 
 A batch left open holds its commands in memory until it ends. Servers should
 fail a batch that is not ended within a reasonable time (`TIMEOUT`). A server
@@ -799,9 +813,12 @@ then be replaced whole, so two devices changing different preferences would
 overwrite each other, and every server-side limit on value size would have to
 be raised. This specification keeps values small and independent.
 
-**A file upload**, where the network offers one, stores a document of any size
-but offers neither per-key merging nor notification of other connected
-devices.
+**A file upload**, where the network offers one, stores a document of any
+size. A client can merge such a document entry by entry and announce a new
+version through a metadata key. The cost is in every client: each has to
+implement the merge, and the retry when another device uploaded first. And
+the server sees one document: it cannot keep the entries independent, limit
+them, or notify a device of the one entry that changed.
 
 **Raising per-command rate limits** for `METADATA` would help writes but would
 apply to every client at all times, and would not group the answers.
@@ -1093,9 +1110,9 @@ A registered client that has not negotiated `batch`
     Server: :irc.example.com FAIL BATCH UNKNOWN_TYPE s13 evilnet.github.io/metadata-batch :Unknown batch type
 
 Nothing is stored. Without `batch` the client cannot use the metadata
-capability either, which also depends on `batch`; this server answers each
-`METADATA` command such a client sends, tagged with `s13` or not, as an
-unknown command (`421`).
+capability either, which also depends on `batch`; the server in this example
+answers each `METADATA` command such a client sends, tagged with `s13` or
+not, as an unknown command (`421`).
 
 ---
 
