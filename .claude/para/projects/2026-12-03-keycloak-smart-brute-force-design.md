@@ -1,6 +1,6 @@
 # Keycloak brute-force detection that knows where a login came from — design
 
-Date: 2026-12-03. Status: **built, not shipped** (approved by the user 2026-12-03 23:55). Local branches, nothing pushed: `keycloak-webhook-spi` `feature/brute-force` (tip `75f4a96`, on `40c692c`; module for Keycloak 26.8.2); `nefarious` `feat/kc-client-address` (tip `759c4b53`, rebased 2026-12-05 onto the fork tip `501defff`); `x3` `feature/kc-client-address` (tip `a4dca0e`, on `99f1f90`; rdrake's two commits first). Testnet: local commits on `main` (bed, tests, docs). Shipping waits for the user's go. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
+Date: 2026-12-03. Status: **built, not shipped** (approved by the user 2026-12-03 23:55). Local branches, nothing pushed: `keycloak-webhook-spi` `feature/brute-force` (tip `9da192b`, on `40c692c`; module for Keycloak 26.8.2); `nefarious` `feat/kc-client-address` (tip `759c4b53`, rebased 2026-12-05 onto the fork tip `501defff`); `x3` `feature/kc-client-address` (tip `a4dca0e`, on `99f1f90`; rdrake's two commits first). Testnet: local commits on `main` (bed, tests, docs). Shipping waits for the user's go. Plan `2026-12-03-keycloak-smart-brute-force-plan.md`; changes made during the build are marked "2026-12-04" below.
 
 Markers: **[decided]** = the user said so. **[my call]** = chosen by the author,
 not ruled on; check these. **[builder]** = left to whoever implements it.
@@ -264,6 +264,17 @@ linear/multiple strategy) unless stated:
   or unknown source for that user; familiar sources are unaffected. Stored in
   Keycloak's own per-user record (`UserLoginFailureProvider`), so the console's
   lock status and unlock button show and clear it.
+  **[decided]** by the user 2026-12-05 14:19 ("exempt the pool"): the pool
+  takes no quick-login wait. Quick Login Check and Minimum Quick Login Wait
+  apply to each pair record only; the pool locks only at Max Login Failures ×
+  `pool-factor`. As first built the pool used every realm setting, and with
+  Keycloak's defaults (1000 ms, 60 s) two strangers' failures within a second
+  locked the pool for 60 s, so two requests a minute kept every unfamiliar or
+  unknown source out (the owner at a new address, at a shared address, through
+  a relay that sends no address). What the exemption gives up: a guesser
+  spread over many addresses is not slowed after two fast tries; each address
+  keeps the rule and its own limit, and the pool still stops that guesser at
+  its limit.
 - **Source record** (source, no user): failures from one address across all
   users (spraying). Limit `source-limit` per `source-window` (provider
   settings; default 30 per 10 minutes) [my call: on by default; the default
@@ -286,8 +297,8 @@ once when `lastFailure` is 0 (`SessionTimeouts.getLoginFailuresLifespanMs`; in
   console's "last failure" is then the last failure of any kind.
 - The pool keeps its own last-failure time in the module's index record, not
   in the per-user record, so a failure from a familiar source still does not
-  move the pool's reset time or its quick-login check. A new generation
-  clears it.
+  move the pool's reset time (the pool has no quick-login check since
+  2026-12-05, see the pool record above). A new generation clears it.
 
 A lock that would outlast the Failure Reset Time (a realm with Max Wait above
 Failure Reset Time) ends when Keycloak drops the record. Keycloak's own lock
