@@ -328,6 +328,13 @@ describe('lines that are not part of an open client batch', () => {
     expect(fails[0].tags.label, `the FAIL under the BATCH + label: ${fails[0].raw}`).toBe('fb3');
     expect(s.allParsedLines.indexOf(fails[0]), 'the FAIL before the PONG')
       .toBeLessThan(s.allParsedLines.indexOf(pong));
+    // Each label answered once: the FAIL and the two PONGs (the labelled
+    // one, and the fence's), nothing else -- no ACK under either label.
+    const other = since(s, mark).filter(m => !(m.command === 'FAIL' && m.params[0] === 'BATCH')
+      && m.command !== 'PONG');
+    expect(other.map(m => m.raw), 'nothing else').toEqual([]);
+    expect(since(s, mark).filter(m => m.tags.label === 'fb3').length, 'fb3 answered once').toBe(1);
+    expect(since(s, mark).filter(m => m.tags.label === 'fp3').length, 'fp3 answered once').toBe(1);
     expect(received(w, chan, 'fc'), 'nothing delivered').toEqual([]);
   }, 60000);
 

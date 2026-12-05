@@ -445,8 +445,11 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
    * from the client: OpServ's SVSNICK (X3, an oper of its own), so a
    * client with a batch open sends nothing while it is open -- a NICK it
    * sent itself would be a line that is not part of the batch, which fails
-   * it (the client-batch rule).  Lines @a c sent before are read first
-   * (500 ms: it has no fake lag here).  Returns its NICK line. */
+   * it (the client-batch rule).  Lines @a c sent before are read first:
+   * it is on 6667, whose class has no fake lag, so each is parsed in the
+   * pass that reads it (milliseconds); 500 ms, and the SVSNICK then still
+   * travels through X3 and the stock slot before it reaches the hub.
+   * Returns its NICK line. */
   async function serverRenames(c: RawSocketClient, from: string, to: string): Promise<Msg> {
     await sleep(500);
     const x3 = await createOperClient();
@@ -642,10 +645,13 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     let before: string | null | undefined;
     await runBatch(one.c, '*', ['SET mb.n :later'], {
       beforeClose: async () => {
-        // The SET line has been read by the server (no fake lag on this
-        // port).  No fence line: one sent while the batch is open would
-        // fail it (the client-batch rule).
-        await sleep(1000);
+        // The SET line has been read by the server.  No fence line: one
+        // sent while the batch is open would fail it (the client-batch
+        // rule).  This client is on 6667, whose class has no fake lag:
+        // every line is parsed in the pass that reads it, a few
+        // milliseconds after it is sent on the bed; 2 s leaves the margin
+        // for a hub under valgrind.
+        await sleep(2000);
         before = await mdGet(two.c, 'mb.n');
       },
     });
@@ -938,7 +944,7 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
     for (const k of keys) expect(await mdGet(other.c, k), k).toBeNull();
   }, 60000);
 
-  it('a nick change cannot redirect a batch on the own nick: an oper renames, another client takes the old nick, the key lands on the oper', async () => {
+  it('a nick change cannot redirect a batch on the own nick: services rename an oper (OpServ SVSNICK), another client takes the old nick, the key lands on the oper', async () => {
     const op = await accountClient(await freshAccount(), 'mbno');
     op.c.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await op.c.waitForNumeric('381', 20000);
@@ -1601,14 +1607,24 @@ describe('evilnet.github.io/metadata-batch: a batch is applied when it closes', 
         // The refusal is at the close, not at the opening.  No line may
         // fence the open batch (one that is not part of it fails it: the
         // client-batch rule): the fence is a PING before the opening, then
-        // time -- the opening is taken within one more pass of the fake-lag
-        // gate (2 s of lag, the process timer's 2 s).
+        // time.  On 6675 (2 s + bytes/120 a line; lines wait while the
+        // fake-lag clock is 10 s or more ahead; the 2-second process timer
+        // looks again): the fence PING is taken under 10 s ahead and adds 2,
+        // so the clock is at most 11 s ahead when the opening arrives, under
+        // 10 at most 2 s later, and the timer comes back within 2 s of the
+        // read that left the opening waiting (one more second for the
+        // one-second clock): the opening is taken within 3 s of the PONG.
+        // 5 s leaves 2 s for a slow hub.  (The refusal needs the debt from
+        // the first batch, 20 - e, plus 8 over the window of 20: e under 8 s
+        // between the two closes: the fence PING plus the 5 s, about 5 s
+        // when its PONG comes at once, as it does on the bed, where this
+        // client's clock is far under the gate.)
         const ref = newRef();
         await sync(c);
         const mark = c.allParsedLines.length;
         c.send(`BATCH +${ref} ${CAP} *`);
         for (const l of lines) c.send(`@batch=${ref} METADATA * ${l}`);
-        await sleep(4000);
+        await sleep(5000);
         expect(c.allParsedLines.slice(mark).filter(isFailBatch).map(m => m.raw), 'nothing refused before BATCH -').toEqual([]);
         c.send(`BATCH -${ref}`);
         const f = await c.waitForParsedLine(m => isFailBatch(m) && c.allParsedLines.indexOf(m) >= mark, 10000);

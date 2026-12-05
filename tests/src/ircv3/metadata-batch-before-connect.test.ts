@@ -522,10 +522,15 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const { c } = await preregClient({ acct });
       const ref = newRef();
       const mark = c.allParsedLines.length;
-      // The whole batch, then a fence: a line sent while it is open would
-      // fail it (the client-batch rule).  Its one FAIL is the meter's, which
-      // only its close can give: nothing was refused before its BATCH -.
-      sendBatch(c, ref, '*', ['SUB mbc.debt.k']);
+      // The opening and its line, nothing refused yet, then its BATCH -.
+      // No fence line while it is open (one would fail it: the client-batch
+      // rule): time instead.  Lines before registration are not fake-lagged:
+      // each is parsed in the pass that reads it (milliseconds on the bed);
+      // 2 s leaves the margin for a hub under valgrind.
+      sendBatch(c, ref, '*', ['SUB mbc.debt.k'], { open: true });
+      await sleep(2000);
+      expect(failsSince(c, mark), 'nothing refused before BATCH -').toEqual([]);
+      c.send(`BATCH -${ref}`);
       await fencePre(c);
       const fails = c.allParsedLines.slice(mark).filter(isFailBatch);
       expect(fails.map(m => m.params.slice(0, 2)), 'refused at its close, and only there').toEqual([['BATCH', 'METADATA_BATCH_COOLDOWN']]);
@@ -557,9 +562,12 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     const ref = newRef();
     sendBatch(c, ref, '*', ['SUB mbc.v3', 'SUB mbc.v4 mbc.v5'], { open: true });
     // No fence line: one sent while the batch is open would fail it (the
-    // client-batch rule).  A connection that has not registered is not
-    // fake-lagged: its lines are handled as they are read.
-    await sleep(1500);
+    // client-batch rule).  Lines before registration are not fake-lagged: each
+    // is parsed in the pass that reads it (milliseconds on the bed); 2 s
+    // leaves the margin for a hub under valgrind.  (A slow read only
+    // delays this check; the TIMEOUT and the close below do not depend on
+    // it.)
+    await sleep(2000);
     expect(failsSince(c, mark), 'the second batch is open').toEqual([]);
     const f = await c.waitForParsedLine(isFailBatch, 90000);
     const after = (Date.now() - t0) / 1000;
@@ -583,7 +591,10 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
     await awaitMetadataBatchAnswer(d, dm, [METADATA_BATCH_SUB], 10000);
     await sleep(2500);
     sendBatch(d, newRef(), '*', ['SUB mbc.d2', 'SUB mbc.d3'], { open: true });
-    await sleep(1500);   // no fence line: it would fail the open batch
+    // No fence line: it would fail the open batch.  Lines before registration are not fake-lagged: each
+    // is parsed in the pass that reads it (milliseconds on the bed); 2 s
+    // leaves the margin for a hub under valgrind.
+    await sleep(2000);
     expect(failsSince(d, dm), 'the batch is still open when the connection goes').toEqual([]);
     d.close();
   }, 120000);
@@ -715,8 +726,11 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       const mark = c.allParsedLines.length;
       sendBatch(c, ref, '*', ['SUB mbc.so1'], { open: true });
       // No fence line: one sent while the batch is open would fail it (the
-      // client-batch rule).  Lines before registration are handled as read.
-      await sleep(1500);
+      // client-batch rule).  Lines before registration are not fake-lagged:
+      // each is parsed in the pass that reads it (milliseconds on the bed);
+      // the opening must be taken before the setting goes off, so 2 s, the
+      // margin for a hub under valgrind.
+      await sleep(2000);
       expect(failsSince(c, mark), 'open').toEqual([]);
       await setting('METADATA_BATCH_BEFORE_CONNECT', 'FALSE');
       try {

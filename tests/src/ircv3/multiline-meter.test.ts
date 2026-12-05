@@ -201,9 +201,18 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
    * its BATCH -: the MULTILINE_COOLDOWN FAIL must come after the close.
    * No line may fence the open batch (any line that is not part of it fails
    * it: the client-batch rule), so the fence is a PING BEFORE the opening
-   * -- its PONG says the fake-lag gate let it through -- and then time: the
-   * opening is taken within one more pass of the gate (2 s of lag, the
-   * process timer's 2 s), and a refusal there would have come within 4 s.
+   * -- its PONG says the fake-lag gate let it through -- and then time.
+   * On 6675 (class RequireSASL: 2 s + bytes/120 a line, lines wait while
+   * the fake-lag
+   * clock is 10 s or more ahead, the queue looked at again by the 2-second
+   * process timer): the fence PING is taken with the clock under 10 s
+   * ahead and adds 2 (a short PING: 2 + 0), so the clock is at most 11 s
+   * ahead (whole seconds) when the opening arrives; it is under 10 again
+   * at most 2 s later, and the timer comes back within 2 s of the read
+   * that left the opening waiting (one more second for the one-second
+   * clock): the opening is taken within 3 s of the PONG.  5 s leaves 2 s
+   * for a slow hub.
+   * A refusal at the opening would have come within that time.
    * Returns the FAIL and the batch's price. */
   async function expectRefusedAtClose(c: RawSocketClient, chan: string, tag: string, n: number,
                                       label?: string): Promise<{ fail: IRCMessage; cost: number; size: number; wait: number; closed: number; seen: number }> {
@@ -213,7 +222,7 @@ describe('draft/multiline: the meter judges a batch at its close', () => {
     const mark = c.allParsedLines.length;
     c.send(`${label ? `@label=${label} ` : ''}BATCH +${ref} draft/multiline ${chan}`);
     for (const l of lines) c.send(l);
-    await sleep(4000);
+    await sleep(5000);
     const early = c.allParsedLines.slice(mark).filter(m => m.command === 'FAIL');
     expect(early.map(m => m.raw), `${tag}: nothing refused the batch before its BATCH -`).toEqual([]);
     const closed = Date.now();
