@@ -754,7 +754,10 @@ above). (3) Then install the jar. A relay client that is not marked, with the ja
 ordinary client: every login through it counts under the relay's own address. One stranger's
 failures for an account through it then lock that account for everyone on that relay, and
 `source-limit` failures within `source-window` from all its users together lock the relay's
-address for every account it is not yet familiar to. Right after install, and after a restart of
+address for every account it is not yet familiar to. The module logs a WARN once per client when
+a confidential client sends `X-IRC-Client-Address` on a password grant without the mark (only
+while the realm's detection is on, since Keycloak consults the module only then); a relay that
+sends no header gives no signal. Right after install, and after a restart of
 a single-node Keycloak, nobody is familiar anywhere until their next successful password login,
 so at that moment that is every account.
 
