@@ -551,6 +551,15 @@ allow, but not for several. A client that sends one batch and waits for its
 answer before it sends the next, or keeps what it has sent and not yet seen
 answered within one batch of the largest size, stays within that room.
 
+A batch the server has failed is still open on the client's side until the
+client sends its closing `BATCH` command. A client that receives a
+`FAIL BATCH` for a batch it is still sending stops sending the batch's
+commands and sends the closing `BATCH` command before any other command.
+Sent by clients forbids other commands until the batch is closed, and a
+server may count the failed batch's room as in use until then, so a command
+sent before the close with much input queued behind it can get the client
+disconnected.
+
 A `SUB` command names several keys, so a client can subscribe to several
 hundred keys in a few dozen lines. `draft/metadata-3` advises no more than 12
 keys per `GET`, `SUB` or `UNSUB` command unless the server is known to accept

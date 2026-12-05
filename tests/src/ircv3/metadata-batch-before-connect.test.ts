@@ -526,7 +526,10 @@ describe('evilnet.github.io/metadata-batch before registration (before-connect)'
       // No fence line while it is open (one would fail it: the client-batch
       // rule): time instead.  Lines before registration are not fake-lagged:
       // each is parsed in the pass that reads it (milliseconds on the bed);
-      // 2 s leaves the margin for a hub under valgrind.
+      // 2 s leaves the margin for a hub under valgrind.  The wait counts
+      // against the time the account's debt stays over the window (it
+      // drains one second per second from the first connection's batch):
+      // the close must arrive while it still is.
       sendBatch(c, ref, '*', ['SUB mbc.debt.k'], { open: true });
       await sleep(2000);
       expect(failsSince(c, mark), 'nothing refused before BATCH -').toEqual([]);
