@@ -259,7 +259,8 @@ open batch. A server MAY fail the batch at such a command
 would with no batch open. This server does: the batch fails with
 `METADATA_BATCH_INVALID` under the label of its opening `BATCH`, nothing of
 it is processed, and the command is then run as the ordinary command it is,
-answering its own label.
+answering its own label. A command tagged with the batch's own reference that
+is not a `METADATA` command is not run (see Errors).
 
 When receiving a metadata batch, servers MUST collect its commands and wait
 until the full batch has been received before processing any of them. Once the
@@ -437,7 +438,9 @@ notify clients of errors with a metadata batch as a whole. The command is
       command other than the batch's own `METADATA` commands and its closing
       `BATCH -` (a `PING` or `PONG` among them), and a `BATCH` command that
       carries a `batch` tag (see Sent by clients). The server then processes
-      that command as it would with no batch open;
+      that command as it would with no batch open, except a command tagged
+      with the batch's own reference that is not a `METADATA` command: that
+      one fails the batch the same way and is not processed;
     * another client batch opened while the batch is open, or the client
       ceasing to use this capability, the metadata capability or `batch`
       while it is open (see Server implementation considerations)
