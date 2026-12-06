@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   URL, adminToken, createRealm, deleteRealm, createUser, setPassword, putUser, runRealmSetup, uniqueRealm,
-  ircdToken, ircCredentials, certfpAdd, certfpDelete, certfpList,
+  ircdToken, ircCredentials, certfpAdd, certfpDelete, certfpList, passwordGrant, pbkdf2Cred, verifierMatches,
 } from '../helpers/kc-spi-it';
 
 function cert(): { sha256: string; sha512: string } {
@@ -249,5 +249,76 @@ describe('realm set-up tool: a run that stopped part-way', () => {
     expect((await adminJson('GET', realm)).directGrantFlow).toBe('direct grant');
     expect((await admin('GET', `${realm}/roles/irc-read-credentials`)).status).toBe(404);
     expect(await executions(realm, 'irc direct grant')).toEqual([]);
+  });
+});
+
+describe('the SCRAM iteration count is the password policy\'s value', () => {
+  const realms: string[] = [];
+  const newRealm = async (passwordPolicy: string) => {
+    const realm = uniqueRealm('iter');
+    realms.push(realm);
+    await createRealm(realm, { passwordPolicy });
+    runRealmSetup(realm, ['--service-client', 'ircd']);
+    return realm;
+  };
+  afterAll(async () => { for (const r of realms) await deleteRealm(r); });
+
+  const scramOf = async (realm: string, username: string) =>
+    (await ircCredentials(realm, username, await ircdToken(realm))).body.scram;
+
+  /** The verifier once the login's after-commit job has stored one with `iterations`. */
+  async function scramWith(realm: string, username: string, iterations: number): Promise<any> {
+    for (let i = 0; i < 20; i++) {
+      const scram = await scramOf(realm, username);
+      if (scram?.iterations === iterations) return scram;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return scramOf(realm, username);
+  }
+
+  it('scramSha256 without a value derives with 4096', async () => {
+    const realm = await newRealm('scramSha256');
+    const id = await createUser(realm, 'plain');
+    expect(await setPassword(realm, id, 'Pw-iter-1')).toBe(204);
+    const scram = await scramOf(realm, 'plain');
+    expect(scram.iterations).toBe(4096);
+    expect(verifierMatches(scram, 'Pw-iter-1')).toBe(true);
+  });
+
+  it('scramSha256(20000) derives with 20000, at a password set and at a login that finds no verifier', async () => {
+    const realm = await newRealm('scramSha256(20000)');
+    const id = await createUser(realm, 'more');
+    expect(await setPassword(realm, id, 'Pw-iter-1')).toBe(204);
+    const scram = await scramOf(realm, 'more');
+    expect(scram.iterations).toBe(20000);
+    expect(verifierMatches(scram, 'Pw-iter-1')).toBe(true);
+
+    await createUser(realm, 'hashed', { credentials: [pbkdf2Cred('Pw-iter-2')] });   // pre-hashed: no verifier yet
+    expect(await scramOf(realm, 'hashed')).toBeUndefined();
+    expect((await passwordGrant(realm, 'hashed', 'Pw-iter-2')).status).toBe(200);
+    const atLogin = await scramWith(realm, 'hashed', 20000);
+    expect(atLogin.iterations).toBe(20000);
+    expect(verifierMatches(atLogin, 'Pw-iter-2')).toBe(true);
+  });
+
+  it('after the value is raised, a user keeps their verifier until their next password login, which replaces it', async () => {
+    const realm = await newRealm('scramSha256');
+    const id = await createUser(realm, 'raised');
+    expect(await setPassword(realm, id, 'Pw-iter-1')).toBe(204);
+    expect((await admin('PUT', realm, { passwordPolicy: 'scramSha256(20000)' })).status).toBe(204);
+    expect((await scramOf(realm, 'raised')).iterations).toBe(4096);
+
+    expect((await passwordGrant(realm, 'raised', 'Pw-iter-1')).status).toBe(200);
+    const after = await scramWith(realm, 'raised', 20000);
+    expect(after.iterations).toBe(20000);
+    expect(verifierMatches(after, 'Pw-iter-1')).toBe(true);
+  });
+
+  it('a value outside 4096 to 10000000 is refused when the policy is set', async () => {
+    const realm = await newRealm('scramSha256');
+    for (const bad of ['scramSha256(100)', 'scramSha256(4095)', 'scramSha256(10000001)', 'scramSha256(many)']) {
+      expect((await admin('PUT', realm, { passwordPolicy: bad })).status).toBe(400);
+    }
+    expect((await adminJson('GET', realm)).passwordPolicy).toBe('scramSha256');
   });
 });
