@@ -36,12 +36,14 @@ describe('IRCv3 CAP Negotiation', () => {
       capLines.push(firstLine.raw);
 
       // Check for multiline indicator - if present, wait for final line
-      const isMultiline = /CAP \* LS \*/.test(firstLine.raw);
-      if (isMultiline) {
-        // Wait for the final line (no * after LS, pattern: "CAP * LS :" without *)
-        const lastLine = await client.waitForCap('LS');
-        console.log('Last CAP LS line:', lastLine.raw);
-        capLines.push(lastLine.raw);
+      // Every line but the last has "*" after LS; the list can take any
+      // number of lines (three on the bed today).
+      let more = /CAP \* LS \* :/.test(firstLine.raw);
+      while (more) {
+        const next = await client.waitForCap('LS');
+        console.log('Next CAP LS line:', next.raw);
+        capLines.push(next.raw);
+        more = /CAP \* LS \* :/.test(next.raw);
       }
 
       // Parse capabilities from ALL CAP LS lines
@@ -97,11 +99,14 @@ describe('IRCv3 CAP Negotiation', () => {
     // Check if multiline (has * after LS before the colon)
     // Multiline format: "CAP * LS * :caps..." (asterisk before colon)
     // Final format:     "CAP * LS :caps..." (no asterisk, just space-colon)
-    if (/CAP \* LS \* :/.test(firstLine.raw)) {
-      // Wait for final line - it does NOT have asterisk after LS (just space-colon)
-      // The second CAP LS will be the final one (without continuation marker)
-      const lastLine = await client.waitForCap('LS');
-      lines.push(lastLine.raw);
+    // Every line but the last has the asterisk; the list can take any
+    // number of lines (three on the bed today), so read until the one
+    // without it.
+    let more = /CAP \* LS \* :/.test(firstLine.raw);
+    while (more) {
+      const next = await client.waitForCap('LS');
+      lines.push(next.raw);
+      more = /CAP \* LS \* :/.test(next.raw);
     }
 
     return lines;

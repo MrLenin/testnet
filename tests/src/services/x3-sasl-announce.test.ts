@@ -326,9 +326,10 @@ describe('X3 announces its SASL mechanism list', () => {
       leafOp.send('SET SASL_DEFAULT_MECHANISMS PLAIN');
       expect(await getFeature('SASL_LOCAL')).toMatch(/FALSE|OFF/i);
       expect(await getFeature('SASL_DEFAULT_MECHANISMS')).toMatch(/PLAIN$/);
-      // SET tells nobody; the next event does.  The first fake server's
-      // leaving can reach the leaf after the SET (the hub runs under
-      // Valgrind) and tells the list X3 announced in step 1.
+      // Each SET tells cap-notify clients the difference at once (fork
+      // 12404db2).  The first fake server's leaving can still reach the
+      // leaf after the SETs (the hub runs under Valgrind) and tells the
+      // list X3 announced in step 1.
       await sleep(3000);
 
       // A held burst: before its EB the fake server withdraws the list
