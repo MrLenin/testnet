@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,8 +62,16 @@ describe('LDAP hash import tool', () => {
     expect((await passwordGrant(realm, 'alice', 'secret')).status).toBe(401);
   });
 
-  it('--apply loads the hashes and the original passwords work', async () => {
+  it('--apply alone is refused: it needs the recorded links or an explicit match by user name', async () => {
     const r = run(realm, ldif, ['--apply']);
+    expect(r.status).toBe(2);
+    expect(r.out).toContain('--links');
+    expect(r.out).toContain('--match-by-username');
+    expect(await passwordCount('alice')).toBe(0);
+  });
+
+  it('--apply loads the hashes and the original passwords work', async () => {
+    const r = run(realm, ldif, ['--apply', '--match-by-username']);
     expect(r.status).toBe(0);
     expect(r.counts).toEqual({ loaded: 2, 'no-password': 1, 'no-such-user': 1, 'unsupported:{CRYPT}': 1 });
     expect((await passwordGrant(realm, 'alice', 'wrong')).status).toBe(401);
@@ -78,7 +86,7 @@ describe('LDAP hash import tool', () => {
   });
 
   it('a second --apply loads nothing and creates no second password', async () => {
-    const r = run(realm, ldif, ['--apply']);
+    const r = run(realm, ldif, ['--apply', '--match-by-username']);
     expect(r.status).toBe(0);
     expect(r.counts['already-has-password']).toBe(2);
     expect(r.counts.loaded).toBe(0);
@@ -88,7 +96,7 @@ describe('LDAP hash import tool', () => {
 
   it('the output never contains a hash', async () => {
     const ssha = SSHA_SECRET.slice('{SSHA}'.length);
-    for (const args of [[], ['--apply']]) {
+    for (const args of [[], ['--apply', '--match-by-username']]) {
       const out = run(realm, ldif, args).out;
       expect(out).not.toContain(MD5_BODY);
       expect(out).not.toContain(ssha.slice(0, 20));
@@ -112,7 +120,7 @@ describe('LDAP hash import tool', () => {
       await put({ ...badge, required: { roles: ['admin'] } });
       const f = join(dir, 'fail.ldif');
       writeFileSync(f, [entry('fred', 'userPassword: ' + MD5_SECRET), entry('gina', 'userPassword: ' + MD5_SECRET)].join('\n\n') + '\n');
-      const r = run(r2, f, ['--apply']);
+      const r = run(r2, f, ['--apply', '--match-by-username']);
       expect(r.status).toBe(1);
       expect(r.counts).toEqual({ failed: 1, loaded: 1 });
       expect(r.out).toMatch(/user fred: .*HTTP 400/);
@@ -133,7 +141,10 @@ describe('LDAP hash import: users still linked to the directory', () => {
   const realm = uniqueRealm('himport-ldap');
   const uid = `hlink${randomBytes(3).toString('hex')}`;
   const PW = 'Ldap-Orig-Pass-1';
-  let dir: string, ldif: string, token: string, provider: string, id: string;
+  let dir: string, ldif: string, both: string, links: string, token: string, provider: string, id: string, localId: string;
+  const other = `hlocal${randomBytes(3).toString('hex')}`;   // a Keycloak account that never was in the directory
+  // The DN as the directory has it: the link is recorded by DN.
+  const real = (u: string, ...lines: string[]) => [`dn: uid=${u},ou=users,dc=spi-it,dc=invalid`, `uid: ${u}`, ...lines].join('\n');
   const admin = async (method: string, path: string) =>
     fetch(`${URL}/admin/realms/${realm}/${path}`, { method, headers: { Authorization: `Bearer ${await adminToken()}` } });
   // Local password credentials only: for a linked user the list also shows the directory's password, without credentialData.
@@ -149,7 +160,12 @@ describe('LDAP hash import: users still linked to the directory', () => {
     expect((await getUser(realm, id)).federationLink).toBe(provider);
     dir = mkdtempSync(join(tmpdir(), 'hash-import-ldap-'));
     ldif = join(dir, 'linked.ldif');
-    writeFileSync(ldif, entry(uid, 'userPassword: ' + ssha(PW)) + '\n');
+    writeFileSync(ldif, real(uid, 'userPassword: ' + ssha(PW)) + '\n');
+    // The same export with one more entry, whose uid is also the name of a Keycloak account that is not from the directory.
+    localId = await createUser(realm, other);
+    both = join(dir, 'both.ldif');
+    writeFileSync(both, [real(uid, 'userPassword: ' + ssha(PW)), real(other, 'userPassword: ' + ssha('Not-Their-Pass-1'))].join('\n\n') + '\n');
+    links = join(dir, 'links.json');
   });
   afterAll(async () => { rmSync(dir, { recursive: true, force: true }); await deleteRealm(realm); ldapDeleteUser(uid); });
 
@@ -157,12 +173,23 @@ describe('LDAP hash import: users still linked to the directory', () => {
     const dry = run(realm, ldif);
     expect(dry.status).toBe(0);
     expect(dry.counts).toEqual({ linked: 1, 'would-load': 0 });
-    const applied = run(realm, ldif, ['--apply']);
+    const applied = run(realm, ldif, ['--apply', '--match-by-username']);
     expect(applied.status).toBe(0);
     expect(applied.counts).toEqual({ linked: 1, loaded: 0 });
     expect(await passwords()).toBe(0);
     expect(run(realm, ldif, ['--allow-linked']).counts).toEqual({ 'would-load': 1 });
     expect(await passwords()).toBe(0);
+  });
+
+  it('while linked, --record-links writes which user each entry belongs to and changes nothing', async () => {
+    const r = run(realm, both, ['--record-links', links]);
+    expect(r.status).toBe(0);
+    expect(r.counts).toEqual({ recorded: 1, 'not-linked-to-this-entry': 1 });
+    const recorded = JSON.parse(readFileSync(links, 'utf-8'));
+    expect(Object.values(recorded.links)).toEqual([{ id, username: uid }]);
+    expect(readFileSync(links, 'utf-8')).not.toMatch(/SSHA/);
+    expect(await passwords()).toBe(0);
+    expect((await getUser(realm, id)).federationLink).toBe(provider);
   });
 
   it('the documented order: unlink the users, remove the provider, load; the original password logs in', async () => {
@@ -174,10 +201,14 @@ describe('LDAP hash import: users still linked to the directory', () => {
     expect((await getUser(realm, id)).federationLink).toBeUndefined();   // same account, same id, no link
     expect((await passwordGrant(realm, uid, PW)).status).toBe(401);       // no password until the load
 
-    const r = run(realm, ldif, ['--apply']);
+    // By name, the other account would be loaded with a directory password that was never its own.
+    expect(run(realm, both, ['--match-by-username']).counts).toEqual({ 'would-load': 2 });
+    expect(run(realm, both, ['--links', links]).counts).toEqual({ 'would-load': 1, 'not-recorded': 1 });
+    const r = run(realm, both, ['--links', links, '--apply']);
     expect(r.status).toBe(0);
-    expect(r.counts).toEqual({ loaded: 1 });
+    expect(r.counts).toEqual({ loaded: 1, 'not-recorded': 1 });
     expect(await passwords()).toBe(1);
+    expect((await getCredentials(realm, localId)).filter(c => c.type === 'password').length).toBe(0);
     // The loaded hash changes the password fingerprint, so the verifier made while linked is not served ...
     expect((await ircCredentials(realm, uid, token)).body.scram).toBeUndefined();
     expect((await passwordGrant(realm, uid, 'wrong')).status).toBe(401);
