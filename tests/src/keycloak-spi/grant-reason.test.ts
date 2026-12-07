@@ -149,7 +149,8 @@ describe('password grant: the reason an account was refused', () => {
     const withCode = await passwordGrant(realm, 'otpdone', 'Pw-otpdone-1', { totp: totp(OTP_SECRET) });
     expect(withCode.status).toBe(200);
     expectNoReason(withCode.body);
-    expect(verifierMatches((await ircCredentials(realm, 'otpdone', t)).body.scram, 'Pw-otpdone-1')).toBe(true);
+    // A full login, yet no verifier is served for an account with a second factor (second-factor.test.ts).
+    expect((await ircCredentials(realm, 'otpdone', t)).body.scram).toBeUndefined();
   });
 
   it('a complete account still gets its token', async () => {
