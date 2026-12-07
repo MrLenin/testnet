@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   URL, auth, adminToken, createRealm, deleteRealm, createUser, setPassword, getUser, putUser, getCredentials,
   passwordGrant, ircdToken, ircCredentials, runRealmSetup, pbkdf2Cred, uniqueRealm, verifierMatches,
-  ldapAddUser, ldapSetPassword, ldapDeleteUser, addLdapProvider, setLdapEditMode, legacyScramAttributes, userIdOf,
+  ldapAddUser, ldapSetPassword, ldapDeleteUser, addLdapProvider, setLdapEditMode, legacyScramAttributes, userIdOf, wrongPasswordStatus,
 } from '../helpers/kc-spi-it';
 
 const LEGACY_ATTRIBUTES = {
@@ -91,7 +91,7 @@ describe('SCRAM verifier lifecycle (password set, login, LDAP, account page, cle
 
   it('a failed login derives nothing and no user attribute is ever written', async () => {
     await createUser(realm, 'imported2', {credentials: [pbkdf2Cred('Imported-Pass-2')]});
-    expect((await passwordGrant(realm, 'imported2', 'Wrong-Pass-2')).status).toBe(401);
+    expect((await passwordGrant(realm, 'imported2', 'Wrong-Pass-2')).status).toBe(await wrongPasswordStatus());
     expect((await ircCredentials(realm, 'imported2', t)).body.scram).toBeUndefined();
     const users = await allUsers(realm);
     expect(users.map(u => u.username)).toEqual(expect.arrayContaining(['life', 'imported', 'linked', 'imported2']));
@@ -263,7 +263,7 @@ describe('logins with the old password racing a password change', () => {
       await Promise.all(loops);
       await sleep(300);   // the after-commit jobs of the last grants
       expect(granted).toBeGreaterThan(0);
-      expect((await passwordGrant(realm, name, oldPw)).status).toBe(401);
+      expect((await passwordGrant(realm, name, oldPw)).status).toBe(await wrongPasswordStatus());
       const s = (await ircCredentials(realm, name, t)).body.scram;
       expect(verifierMatches(s, oldPw), `round ${round}: the verifier served is one of the old password`).toBe(false);
       if (s !== undefined) expect(verifierMatches(s, newPw)).toBe(true);

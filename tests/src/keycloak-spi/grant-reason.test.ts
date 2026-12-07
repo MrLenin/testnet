@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
   URL, auth, adminToken, createRealm, deleteRealm, createUser, setPassword, getUser, passwordGrant, runRealmSetup,
-  uniqueRealm, otpCred, totp, pbkdf2Cred, ircdToken, ircCredentials, verifierMatches,
+  uniqueRealm, otpCred, totp, pbkdf2Cred, ircdToken, ircCredentials, verifierMatches, wrongPasswordStatus,
 } from '../helpers/kc-spi-it';
 
 const OTP_SECRET = 'grant-reason-otp-secret';
@@ -92,7 +92,7 @@ describe('password grant: the reason an account was refused', () => {
 
   it('a wrong password on an incomplete account gets no reason', async () => {
     const r = await passwordGrant(realm, 'verify', 'wrong');
-    expect(r.status).toBe(401);
+    expect(r.status).toBe(await wrongPasswordStatus());
     expect(r.body.error_description).toBe('Invalid user credentials');
     expectNoReason(r.body);
   });
@@ -142,7 +142,7 @@ describe('password grant: the reason an account was refused', () => {
     await createUser(realm, 'otpdone', { credentials: [pbkdf2Cred('Pw-otpdone-1'), otpCred(OTP_SECRET)] });
     const t = await ircdToken(realm);
     const alone = await passwordGrant(realm, 'otpdone', 'Pw-otpdone-1');
-    expect(alone.status).toBe(401);
+    expect(alone.status).toBe(await wrongPasswordStatus());
     expect(alone.body).toEqual({ error: 'invalid_grant', error_description: 'Invalid user credentials' });
     expect((await ircCredentials(realm, 'otpdone', t)).body.scram).toBeUndefined();
 

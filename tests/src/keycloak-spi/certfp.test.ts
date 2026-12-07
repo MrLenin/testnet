@@ -478,22 +478,16 @@ describe('certificate credential: duplicates and names set outside the jar', () 
   });
   afterAll(async () => { await deleteRealm(realm); });
 
-  it('a certificate stored twice is listed once, and one removal removes every copy', async () => {
-    // Concurrent adds of one certificate by one user can store it more than once (no unique constraint).
-    let C = cert();
-    let stored = 0;
-    for (let attempt = 0; attempt < 6 && stored < 2; attempt++) {
-      C = cert();
-      await Promise.all(Array.from({ length: 8 }, () => certfpAdd(realm, 'dup', { ...C, name: 'twin' }, m)));
-      stored = await copies(C);
-      if (stored < 2) expect((await certfpDelete(realm, 'dup', C.sha512, m)).status).toBe(204);
-    }
-    expect(stored, 'concurrent adds stored the certificate more than once').toBeGreaterThan(1);
+  it('eight adds of one certificate at once store it once, and one removal removes it', async () => {
+    // Adding is done one at a time per realm: the first request stores the certificate, the others find it.
+    const C = cert();
+    const answers = await Promise.all(Array.from({ length: 8 }, () => certfpAdd(realm, 'dup', { ...C, name: 'twin' }, m)));
+    expect(answers.map(a => a.status).sort()).toEqual([200, 200, 200, 200, 200, 200, 200, 201]);
+    expect(await copies(C)).toBe(1);
     const listed = (await certfpList(realm, 'dup', m)).body.certificates;
     expect(listed.map((x: any) => x.sha512)).toEqual([C.sha512]);
     expect(await certFingerprints(realm, 'dup')).toEqual([C.sha256]);
-    // Concurrent rewrites can leave the attribute holding the value more than once; only that value, though.
-    expect([...new Set(await mirror(realm, id))]).toEqual([C.sha256]);
+    expect(await mirror(realm, id)).toEqual([C.sha256]);
 
     expect(await certfpDelete(realm, 'dup', C.sha512, m)).toEqual({ status: 204, body: null });
     expect(await copies(C)).toBe(0);

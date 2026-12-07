@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   URL, adminToken, createRealm, deleteRealm, createUser, getCredentials, passwordGrant, ircdToken, ircCredentials,
-  runRealmSetup, uniqueRealm, verifierMatches, userIdOf, getUser, ldapAddUser, ldapDeleteUser, addLdapProvider,
+  runRealmSetup, uniqueRealm, verifierMatches, userIdOf, getUser, ldapAddUser, ldapDeleteUser, addLdapProvider, wrongPasswordStatus,
 } from '../helpers/kc-spi-it';
 
 const TOOL = resolve(dirname(fileURLToPath(import.meta.url)), '../../../keycloak-webhook-spi/tools/import_ldap_hashes.py');
@@ -59,7 +59,7 @@ describe('LDAP hash import tool', () => {
     expect(r.status).toBe(0);
     expect(r.counts).toEqual({ 'would-load': 2, 'no-password': 1, 'no-such-user': 1, 'unsupported:{CRYPT}': 1 });
     expect(await passwordCount('alice')).toBe(0);
-    expect((await passwordGrant(realm, 'alice', 'secret')).status).toBe(401);
+    expect((await passwordGrant(realm, 'alice', 'secret')).status).toBe(await wrongPasswordStatus());
   });
 
   it('--apply alone is refused: it needs the recorded links or an explicit match by user name', async () => {
@@ -74,7 +74,7 @@ describe('LDAP hash import tool', () => {
     const r = run(realm, ldif, ['--apply', '--match-by-username']);
     expect(r.status).toBe(0);
     expect(r.counts).toEqual({ loaded: 2, 'no-password': 1, 'no-such-user': 1, 'unsupported:{CRYPT}': 1 });
-    expect((await passwordGrant(realm, 'alice', 'wrong')).status).toBe(401);
+    expect((await passwordGrant(realm, 'alice', 'wrong')).status).toBe(await wrongPasswordStatus());
     expect((await passwordGrant(realm, 'alice', 'secret')).status).toBe(200);
     expect((await passwordGrant(realm, 'bob', 'secret')).status).toBe(200);
     expect(await passwordCount('erin')).toBe(0);
@@ -199,7 +199,7 @@ describe('LDAP hash import: users still linked to the directory', () => {
     expect((await admin('POST', `user-storage/${provider}/unlink-users`)).status).toBe(204);
     expect((await admin('DELETE', `components/${provider}`)).status).toBe(204);
     expect((await getUser(realm, id)).federationLink).toBeUndefined();   // same account, same id, no link
-    expect((await passwordGrant(realm, uid, PW)).status).toBe(401);       // no password until the load
+    expect((await passwordGrant(realm, uid, PW)).status).toBe(await wrongPasswordStatus());       // no password until the load
 
     // By name, the other account would be loaded with a directory password that was never its own.
     expect(run(realm, both, ['--match-by-username']).counts).toEqual({ 'would-load': 2 });
@@ -211,7 +211,7 @@ describe('LDAP hash import: users still linked to the directory', () => {
     expect((await getCredentials(realm, localId)).filter(c => c.type === 'password').length).toBe(0);
     // The loaded hash changes the password fingerprint, so the verifier made while linked is not served ...
     expect((await ircCredentials(realm, uid, token)).body.scram).toBeUndefined();
-    expect((await passwordGrant(realm, uid, 'wrong')).status).toBe(401);
+    expect((await passwordGrant(realm, uid, 'wrong')).status).toBe(await wrongPasswordStatus());
     expect((await passwordGrant(realm, uid, PW)).status).toBe(200);
     // ... until the next password login makes one for the re-hashed password.
     expect(verifierMatches((await ircCredentials(realm, uid, token)).body.scram, PW)).toBe(true);

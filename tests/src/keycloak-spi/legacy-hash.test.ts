@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { createRealm, deleteRealm, createUser, putUser, getUser, getCredentials, passwordGrant, uniqueRealm } from '../helpers/kc-spi-it';
+import { createRealm, deleteRealm, createUser, putUser, getUser, getCredentials, passwordGrant, uniqueRealm, wrongPasswordStatus,
+} from '../helpers/kc-spi-it';
 
 // A pre-hashed credential, as Keycloak's admin API takes it: the SPI's stored form.
 const cred = (algorithm: string, value: string, salt: string) => ({
@@ -17,7 +18,7 @@ describe('legacy password hashes (x3-md5, ldap-ssha)', () => {
   it('an x3-md5 hash loaded onto an existing user logs in, keeps the id, and is re-hashed', async () => {
     const id = await createUser(realm, 'legacy');
     expect(await putUser(realm, id, { credentials: [md5('Xr4ilOzQ4PCOq3aQ0qbuaQ==')] })).toBe(204);
-    expect((await passwordGrant(realm, 'legacy', 'wrong')).status).toBe(401);
+    expect((await passwordGrant(realm, 'legacy', 'wrong')).status).toBe(await wrongPasswordStatus());
     expect((await passwordGrant(realm, 'legacy', 'secret')).status).toBe(200);
     expect((await getUser(realm, id)).id).toBe(id);
     const algo = JSON.parse((await getCredentials(realm, id))[0].credentialData).algorithm;
@@ -28,7 +29,7 @@ describe('legacy password hashes (x3-md5, ldap-ssha)', () => {
   it('an ldap-ssha hash logs in', async () => {
     const id = await createUser(realm, 'ssha');
     expect(await putUser(realm, id, { credentials: [cred('ldap-ssha', 'uJDd0BIdJ9Z7yDCZNWdgYeb33+c=', 'AQIDBA==')] })).toBe(204);
-    expect((await passwordGrant(realm, 'ssha', 'wrong')).status).toBe(401);
+    expect((await passwordGrant(realm, 'ssha', 'wrong')).status).toBe(await wrongPasswordStatus());
     expect((await passwordGrant(realm, 'ssha', 'secret')).status).toBe(200);
   });
 

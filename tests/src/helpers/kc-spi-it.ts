@@ -35,6 +35,22 @@ export async function adminToken(): Promise<string> {
   return (await r.json()).access_token;
 }
 
+let refusedGrantStatus: number | undefined;
+
+/**
+ * The status the password grant answers a wrong password with on the Keycloak under test:
+ * 400 (`invalid_grant`) since 26.6, 401 before.
+ */
+export async function wrongPasswordStatus(): Promise<number> {
+  if (refusedGrantStatus === undefined) {
+    const r = await fetch(`${URL}/admin/serverinfo`, auth(await adminToken()));
+    if (!r.ok) throw new Error(`serverinfo failed: ${r.status}`);
+    const [major, minor] = String((await r.json()).systemInfo.version).split('.').map(Number);
+    refusedGrantStatus = major > 26 || (major === 26 && minor >= 6) ? 400 : 401;
+  }
+  return refusedGrantStatus;
+}
+
 export async function createRealm(name: string, extra: object = {}): Promise<void> {
   const token = await adminToken();
   const confidential = (clientId: string) => ({
