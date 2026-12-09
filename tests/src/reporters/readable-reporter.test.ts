@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import ReadableReporter from './readable-reporter';
 
 type Fake = Record<string, any>;
@@ -12,7 +12,7 @@ function makeReporter(tasks: Fake[]) {
 
 describe('ReadableReporter hook failures', () => {
   let lines: string[];
-  let spy: ReturnType<typeof vi.spyOn>;
+  let spy: MockInstance<Parameters<Console['log']>, ReturnType<Console['log']>>;
 
   beforeEach(() => {
     lines = [];
