@@ -99,6 +99,30 @@ On first connection to a new git server:
 3. Oper runs: `GITSYNC ACCEPT <fingerprint>`
 4. Fingerprint stored in HOST_FINGERPRINT for future connections
 
+## Config Shared Between Builds
+
+While servers of different builds (legacy upstream, or a fork build one
+ship back) read the same GitSync file, the file may hold only lines every
+build parses; the four rules are in the fork's `doc/readme.confcompat`.
+Before pushing a change, check it with one binary of each build
+(`tools/conf-compat-check.sh` ships in the fork repo; exit 1 blocks the
+push). It cannot see features: `-k` keeps its logs quiet, so it prints a
+NOTE and a human checks each features line against rule 2.
+
+On the bed, with the tool and the shared file mounted (the images run it
+as an ordinary user and it writes only under `mktemp -d`):
+
+```bash
+docker run --rm --entrypoint sh \
+  -v <fork-worktree>/tools:/t:ro -v $PWD/linesync-data:/d:ro \
+  testnet-nefarious sh /t/conf-compat-check.sh /d/linesync.data /home/nefarious/bin/ircd
+```
+
+Run the same with `testnet-nefarious-upstream` for the legacy half (or give
+both binaries in one run on a host that has both). Fixtures and their
+runner: `tools/test/conf-compat/run.sh FORK_IRCD LEGACY_IRCD` (`-` skips a
+half).
+
 ## Build Requirements
 
 ```bash
