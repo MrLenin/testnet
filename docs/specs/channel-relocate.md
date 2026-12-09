@@ -350,7 +350,9 @@ wire design:
    `RN <old> <new> C :<reason>` — the marker is honored only in the
    5-parameter shape and the trailing reason is always emitted (possibly
    empty). The origin server's `RENAME_CONSENT` feature decides; relays
-   obey the marker regardless of local policy.
+   obey the marker regardless of local policy. `RENAME_CONSENT` is a
+   sub-flag of `RENAME`, the one switch for channel rename: it does
+   nothing while `RENAME` is off.
 2. **Deployment ordering constraint**: every IRCv3-aware server must run a
    relocation-aware build BEFORE any server enables `RENAME_CONSENT` — a
    pre-relocation peer parses the marker as a reason and force-moves
@@ -407,6 +409,15 @@ the core untouched:
   non-issuer keeps standing, so it is captured for every member); and the
   `RELOCATE=` ISUPPORT token. (The withdrawn 2026-08-02 build additionally
   carried umode `+F`/`FLAG_RELOCATE_FOLLOW`; that is being removed.)
-* Mode selection (force-move vs. relocation) would be a feature flag
-  (e.g. `FEAT_RENAME_CONSENT`) consulted at the single point where the
-  authorized rename executes; both modes ship, networks pick one.
+* Mode selection (force-move vs. relocation) is the feature
+  `RENAME_CONSENT`, consulted at the single point where the authorized
+  rename executes; both modes ship, networks pick one. It is a sub-flag of
+  `RENAME` (default TRUE), the one switch for channel rename: `RENAME`
+  advertises `draft/channel-rename` and lets a local client issue `RENAME`
+  (off, the issuing server refuses with `FAIL RENAME CANNOT_RENAME`; a
+  rename from a peer is still applied). With both on, the server
+  advertises `evilnet.github.io/channel-relocate` and the `RELOCATE=`
+  ISUPPORT token; with either off, neither. The old names stay for old
+  configurations until neither the bed's nor Afternet's set them:
+  `CAP_draft_channel_rename` is a deprecated alias of `RENAME`, and
+  `CAP_evilnet_channel_relocate` is obsolete (accepted, nothing reads it).

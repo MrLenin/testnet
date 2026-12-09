@@ -55,7 +55,8 @@ Feature flags are configured in the `features {}` block of the IRCd config file.
 | `FEAT_CAP_draft_account_registration` | TRUE | Enable `draft/account-registration` capability |
 | `FEAT_REGISTER_SERVER` | "*" | Target server for REGISTER command routing (use `*` for auto-detect services) |
 | `FEAT_CAP_read_marker` | TRUE | Enable `draft/read-marker` capability |
-| `FEAT_CAP_channel_rename` | TRUE | Enable `draft/channel-rename` capability |
+| `FEAT_RENAME` | TRUE | Channel rename, one switch: advertises `draft/channel-rename`, and only while it is on may a local client issue `RENAME`. Off, `RENAME` is answered `FAIL RENAME CANNOT_RENAME <channel> :Channel rename is disabled on this server`, and a registered channel's request still waiting on services is denied the same way when the approval arrives. Only the issuing server refuses: a rename from a peer is applied whatever this says. Switching it sends CAP NEW/DEL of `draft/channel-rename`, then of `evilnet.github.io/channel-relocate` when whether that is offered changes. `CAP_draft_channel_rename` is a deprecated alias of it (a `SET` of the old name answers `Feature deprecated, use RENAME`) |
+| `FEAT_RENAME_CONSENT` | FALSE | Relocation mode (spec `docs/specs/channel-relocate.md`), a sub-flag of `RENAME`: it does nothing while `RENAME` is off. With `RENAME` on it also advertises `evilnet.github.io/channel-relocate` and the ISUPPORT token `RELOCATE=<RELOCATE_GRACE>` (a REHASH that turns either flag off takes the token away). `CAP_evilnet_channel_relocate` is obsolete: accepted, and nothing reads it. Both old names are removed once neither the bed's configs nor Afternet's set them, and no earlier than the ship after the one that brought `RENAME` |
 | `FEAT_CAP_metadata` | TRUE | Enable `draft/metadata-2` capability |
 | `FEAT_CAP_draft_webpush` | FALSE | Enable `draft/webpush` capability (the bed and prod set it TRUE; the cap value carries `vapid=<key>` only once a key is provisioned) |
 
