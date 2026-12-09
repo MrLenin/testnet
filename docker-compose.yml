@@ -206,7 +206,7 @@ services:
     logging: *default-logging
     container_name: nefarious3-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -246,7 +246,7 @@ services:
     logging: *default-logging
     container_name: nefarious3
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -268,12 +268,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd3.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data3:/home/nefarious/ircd/history
      - metadata_data3:/home/nefarious/ircd/metadata
      - webpush_data3:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data3:/home/nefarious/ircd/ssl
+     - ./nefcores3:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6669:6667
       - 0.0.0.0:6699:6697
@@ -283,6 +286,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=hub2.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=3
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious:
         condition: service_healthy
@@ -301,7 +305,7 @@ services:
     logging: *default-logging
     container_name: nefarious4-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -341,7 +345,7 @@ services:
     logging: *default-logging
     container_name: nefarious4
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -363,12 +367,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd4.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data4:/home/nefarious/ircd/history
      - metadata_data4:/home/nefarious/ircd/metadata
      - webpush_data4:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data4:/home/nefarious/ircd/ssl
+     - ./nefcores4:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6670:6667
       - 0.0.0.0:6700:6697
@@ -378,6 +385,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf2.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=4
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious3:
         condition: service_healthy
@@ -396,7 +404,7 @@ services:
     logging: *default-logging
     container_name: nefarious5-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -436,7 +444,7 @@ services:
     logging: *default-logging
     container_name: nefarious5
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -458,12 +466,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd5.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data5:/home/nefarious/ircd/history
      - metadata_data5:/home/nefarious/ircd/metadata
      - webpush_data5:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data5:/home/nefarious/ircd/ssl
+     - ./nefcores5:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6672:6667
       - 0.0.0.0:6702:6697
@@ -473,8 +484,9 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf3.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=6
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
-      nefarious4:
+      nefarious3:
         condition: service_healthy
       nefarious5-init:
         condition: service_completed_successfully
@@ -491,7 +503,7 @@ services:
     logging: *default-logging
     container_name: nefarious6-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -531,7 +543,7 @@ services:
     logging: *default-logging
     container_name: nefarious6
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -553,12 +565,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd6.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data6:/home/nefarious/ircd/history
      - metadata_data6:/home/nefarious/ircd/metadata
      - webpush_data6:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data6:/home/nefarious/ircd/ssl
+     - ./nefcores6:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6673:6667
       - 0.0.0.0:6703:6697
@@ -568,6 +583,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf4.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=7
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious4:
         condition: service_healthy
@@ -586,7 +602,7 @@ services:
     logging: *default-logging
     container_name: nefarious7-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -626,7 +642,7 @@ services:
     logging: *default-logging
     container_name: nefarious7
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -648,12 +664,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd7.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data7:/home/nefarious/ircd/history
      - metadata_data7:/home/nefarious/ircd/metadata
      - webpush_data7:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data7:/home/nefarious/ircd/ssl
+     - ./nefcores7:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6674:6667
       - 0.0.0.0:6704:6697
@@ -663,6 +682,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf5.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=8
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious5:
         condition: service_healthy
