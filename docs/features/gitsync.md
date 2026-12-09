@@ -115,7 +115,7 @@ as an ordinary user and it writes only under `mktemp -d`):
 ```bash
 docker run --rm --entrypoint sh \
   -v <fork-worktree>/tools:/t:ro -v $PWD/linesync-data:/d:ro \
-  testnet-nefarious sh /t/conf-compat-check.sh /d/linesync.data /home/nefarious/bin/ircd
+  testnet-nefarious /t/conf-compat-check.sh /d/linesync.data /home/nefarious/bin/ircd
 ```
 
 Run the same with `testnet-nefarious-upstream` for the legacy half (or give
