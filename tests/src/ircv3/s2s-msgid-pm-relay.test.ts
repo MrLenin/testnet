@@ -100,6 +100,7 @@ class Bed {
     this.track(p.client);
     this.primaries.push(p.client);
     expect(await bouncerEnableHold(p.client), 'hold could not be enabled').toBe(true);
+    await this.sessionKnown(p.nick, aliasAt);
     const a = await createSaslBouncerClient(acc.account, acc.password, { host: aliasAt.host, port: aliasAt.port, extraCaps: caps });
     this.track(a.client);
     expect(a.nick, 'the second connection did not attach to the session').toBe(p.nick);
@@ -107,15 +108,40 @@ class Bed {
     return { p, a };
   }
 
+  /** The oper client for `server`, opened on first use and kept for the run
+   * (`aliasAt` may be a server the bed does not watch). */
+  private async operFor(server: ServerConfig): Promise<RawSocketClient> {
+    let oper = this.opers.get(server.name);
+    if (!oper) {
+      oper = await createIrcOper(server);
+      this.opers.set(server.name, oper);
+    }
+    return oper;
+  }
+
+  /** Poll `server`'s CHECK -b until its copy of `nick`'s primary carries the
+   * session id, that is until the primary's `BS C` has reached it. A second
+   * connection that registers before then finds no session there and mints
+   * its own; the primary's `BS C` takes one hop from the hub but two from
+   * hub2 to the leaf. */
+  async sessionKnown(nick: string, server: ServerConfig): Promise<void> {
+    const oper = await this.operFor(server);
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const state = await runCheck(oper, nick, 5000).catch(() => null);
+      if (state?.primary && state.primary.sessid !== '-') return;
+      if (Date.now() > deadline) {
+        throw new Error(`the session did not reach ${server.name} before the second connection`);
+      }
+      await sleep(250);
+    }
+  }
+
   /** Poll each watched server's CHECK -b until its replica of `nick`'s
    * session lists an alias on `aliasServer`. */
   async aliasKnown(nick: string, aliasServer: string): Promise<void> {
     for (const server of this.watch) {
-      let oper = this.opers.get(server.name);
-      if (!oper) {
-        oper = await createIrcOper(server);
-        this.opers.set(server.name, oper);
-      }
+      const oper = await this.operFor(server);
       const deadline = Date.now() + 15_000;
       for (;;) {
         const state = await runCheck(oper, nick, 5000).catch(() => null);
