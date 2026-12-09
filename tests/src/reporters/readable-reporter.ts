@@ -10,6 +10,7 @@ export default class ReadableReporter implements Reporter {
   passCount = 0;
   failCount = 0;
   skipCount = 0;
+  hookFailCount = 0;
   // Vitest can emit the same final state for a task more than once (e.g. once
   // when the test completes and again when the file aggregate flushes).  Track
   // taskIds we've already counted to keep the summary honest.
@@ -47,6 +48,10 @@ export default class ReadableReporter implements Reporter {
     for (const pack of packs) {
       const [taskId, result] = pack;
       const task = this.ctx.state.idMap.get(taskId);
+      if (task && task.type === 'suite') {
+        this.reportHookFailure(task, result);
+        continue;
+      }
       if (!task || task.type !== 'test') continue;
 
       const finalStates = new Set(['pass', 'fail', 'skip']);
@@ -79,6 +84,28 @@ export default class ReadableReporter implements Reporter {
         this.skipCount++;
         console.log(`${indent}\x1b[33m\u25CB\x1b[0m ${task.name} \x1b[90m(skipped)\x1b[0m`);
       }
+    }
+  }
+
+  // A suite (or file) that fails with its own errors failed in a beforeAll /
+  // afterAll hook or while loading; its tests alone would never show it.
+  private reportHookFailure(task: Task, result: Task['result'] | undefined) {
+    if (result?.state !== 'fail' || !result.errors || result.errors.length === 0) return;
+    if (this.seenFinal.has(task.id)) return;
+    this.seenFinal.add(task.id);
+    this.hookFailCount++;
+    const name = [...this.getSuitePath(task), task.name].filter(Boolean).join(' > ');
+    for (const error of result.errors) {
+      const msg = error.message?.split('\n')[0] || 'Unknown error';
+      console.log(`\x1b[31m\u2717 [hook] ${name}: ${msg}\x1b[0m`);
+    }
+  }
+
+  private collectHookFailures(tasks: Task[]) {
+    for (const task of tasks) {
+      if (task.type !== 'suite') continue;
+      this.reportHookFailure(task, task.result);
+      if (task.tasks) this.collectHookFailures(task.tasks);
     }
   }
 
@@ -183,6 +210,7 @@ export default class ReadableReporter implements Reporter {
   }
 
   onFinished(files?: File[], errors?: unknown[]) {
+    if (files) this.collectHookFailures(files);
     const duration = ((Date.now() - this.startTime) / 1000).toFixed(2);
 
     console.log('\n' + '-'.repeat(70));
@@ -194,6 +222,9 @@ export default class ReadableReporter implements Reporter {
     }
     if (this.failCount > 0) {
       console.log(`  \x1b[31m\u2717 ${this.failCount} failed\x1b[0m`);
+    }
+    if (this.hookFailCount > 0) {
+      console.log(`  \x1b[31m\u2717 ${this.hookFailCount} setup/teardown failed\x1b[0m`);
     }
     if (this.skipCount > 0) {
       console.log(`  \x1b[33m\u25CB ${this.skipCount} skipped\x1b[0m`);
