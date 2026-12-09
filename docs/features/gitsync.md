@@ -109,6 +109,22 @@ Before pushing a change, check it with one binary of each build
 push). It cannot see features: `-k` keeps its logs quiet, so it prints a
 NOTE and a human checks each features line against rule 2.
 
+The shared file's Connect, Operator and Client blocks name classes that
+each server defines in its own config, ahead of the shared part, and a
+build refuses a block naming a class it has not seen. Give the check
+those definitions in a prelude file, at least the Class blocks the
+shared file names:
+
+```bash
+tools/conf-compat-check.sh -p PRELUDE FILE /path/to/fork/ircd /path/to/legacy/ircd
+```
+
+A prelude that does not parse is reported as `FAIL: prelude:`, and the
+shared file is not checked with that binary. A shared file whose blocks
+name no class needs no `-p`. Neither file may hold a relative `include`:
+the check reads them from a temporary directory, where it does not
+resolve.
+
 On the bed, with the tool and the shared file mounted (the images run it
 as an ordinary user and it writes only under `mktemp -d`):
 
@@ -117,6 +133,14 @@ docker run --rm --entrypoint sh \
   -v <fork-worktree>/tools:/t:ro -v $PWD/linesync-data:/d:ro \
   testnet-nefarious /t/conf-compat-check.sh /d/linesync.data /home/nefarious/bin/ircd
 ```
+
+The bed's `linesync-data/linesync.data` fails this check today, on both
+builds: exit 7, a syntax error at its line 21, because its `Quarantine {}`
+block uses `nick =` / `reason =` items where the parser takes
+`"<name>" = "<reason>";` pairs. So the command above prints FAIL first.
+The fix belongs in the data file's repository (deferred register:
+"testnet's linesync-data/linesync.data fails to parse on both builds").
+The file names no class, so it needs no `-p`.
 
 Run the same with `testnet-nefarious-upstream` for the legacy half (or give
 both binaries in one run on a host that has both). Fixtures and their
