@@ -26,13 +26,16 @@ import {
 } from '../helpers/index.js';
 import { authenticateSaslPlain } from '../helpers/sasl.js';
 import { bouncerDisableHold } from '../helpers/bouncer.js';
-import { SERVERS, SERVER_NAMES } from '../helpers/multiserver.js';
+import { SERVERS, SERVER_NAMES, TOPOLOGY } from '../helpers/multiserver.js';
 
 type Client = RawSocketClient;
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 const KEY = 'bed-del3';
+const KEEP = 'bed-keep3';          // control key: set before the split, never deleted
+const KEEP_VALUE = 'keep-v3';
+const SERVER_LINK_PORT = 4497;      // every bed server's server-link listener
 const HUB2 = SERVER_NAMES.hub2;
 const LEAF2 = SERVER_NAMES.leaf2;
 const NOT_SET: unique symbol = Symbol('766 key not set');
@@ -56,37 +59,37 @@ async function operOn(server: ServerConfig): Promise<Client> {
 }
 
 /** One SET (a value) or delete (none); a RATE_LIMITED FAIL is pacing, retried. */
-async function setKey(c: Client, value: string | null): Promise<void> {
+async function setKey(c: Client, value: string | null, key = KEY): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
-    c.send(value === null ? `METADATA * SET ${KEY}` : `METADATA * SET ${KEY} :${value}`);
+    c.send(value === null ? `METADATA * SET ${key}` : `METADATA * SET ${key} :${value}`);
     const r = await c.waitForParsedLine(
       m => (m.command === 'FAIL' && m.params[0] === 'METADATA') ||
-           ((m.command === '761' || m.command === '766') && m.params[2]?.toLowerCase() === KEY),
+           ((m.command === '761' || m.command === '766') && m.params[2]?.toLowerCase() === key),
       10000);
     if (r.command === 'FAIL') {
       if (r.raw.includes('RATE_LIMITED')) { await sleep(1100); continue; }
-      throw new Error(`SET ${KEY} refused: ${r.raw}`);
+      throw new Error(`SET ${key} refused: ${r.raw}`);
     }
     return;
   }
-  throw new Error(`SET ${KEY}: still RATE_LIMITED`);
+  throw new Error(`SET ${key}: still RATE_LIMITED`);
 }
 
 /** `METADATA <target> GET bed-del3`: the value, or NOT_SET; any other FAIL throws. */
-async function getKey(c: Client, target: string): Promise<string | typeof NOT_SET> {
+async function getKey(c: Client, target: string, key = KEY): Promise<string | typeof NOT_SET> {
   for (let attempt = 0; attempt < 8; attempt++) {
     c.clearRawBuffer();
-    c.send(`METADATA ${target} GET ${KEY}`);
+    c.send(`METADATA ${target} GET ${key}`);
     const m = await c.waitForParsedLine(
       x => (x.command === 'FAIL' && x.params[0] === 'METADATA') ||
-           ((x.command === '761' || x.command === '766') && x.params[2]?.toLowerCase() === KEY),
+           ((x.command === '761' || x.command === '766') && x.params[2]?.toLowerCase() === key),
       5000);
     if (m.command === '761') return m.trailing ?? '';
     if (m.command === '766') return NOT_SET;
     if (m.raw.includes('RATE_LIMITED')) { await sleep(1100); continue; }
-    throw new Error(`GET ${target} ${KEY} refused: ${m.raw}`);
+    throw new Error(`GET ${target} ${key} refused: ${m.raw}`);
   }
-  throw new Error(`GET ${target} ${KEY}: still RATE_LIMITED`);
+  throw new Error(`GET ${target} ${key}: still RATE_LIMITED`);
 }
 
 /** Poll `fn` every 500 ms until `ok` or `ms` passes; a rejection is "not yet". */
@@ -117,6 +120,14 @@ async function serverLinked(op: Client, name: string): Promise<boolean> {
     if (/ 365 /.test(l)) break;
   }
   return lines.some(l => / 364 /.test(l) && l.includes(` ${name} `));
+}
+
+/** The oper CONNECT that relinks `name`, issued through its parent in TOPOLOGY. */
+function connectVia(op: Client, name: string): void {
+  const key = Object.keys(SERVER_NAMES).find(k => SERVER_NAMES[k] === name)!;
+  const parent = TOPOLOGY[key].uplink;
+  if (!parent || parent === 'hub1') op.send(`CONNECT ${name}`);
+  else op.send(`CONNECT ${name} ${SERVER_LINK_PORT} ${SERVER_NAMES[parent]}`);
 }
 
 const linkedWithin = (op: Client, name: string, want: boolean, ms: number): Promise<boolean> =>
@@ -159,7 +170,7 @@ describe('metadata delete across a split, on three servers', () => {
 
   afterAll(async () => {
     if (!available) { try { hubOper?.close(); } catch { /* gone */ } return; }
-    try { await setKey(device, null); } catch { /* best effort */ }
+    try { await setKey(device, null); await setKey(device, null, KEEP); } catch { /* best effort */ }
     for (const c of [device, watchHub2, watchLeaf2]) {
       try { c?.send('QUIT'); } catch { /* gone */ }
       try { c?.close(); } catch { /* gone */ }
@@ -168,11 +179,11 @@ describe('metadata delete across a split, on three servers', () => {
     // Relink anything still split: the parent CONNECTs it.
     try {
       if (!(await serverLinked(hubOper, HUB2))) {
-        hubOper.send(`CONNECT ${HUB2}`);
+        connectVia(hubOper, HUB2);
         console.log(`[del3] afterAll: hub2 relinked: ${await linkedWithin(hubOper, HUB2, true, 60000)}`);
       }
       if (!(await serverLinked(hubOper, LEAF2))) {
-        hubOper.send(`CONNECT ${LEAF2} 6667 ${HUB2}`);   // leaf2's parent is hub2
+        connectVia(hubOper, LEAF2);
         console.log(`[del3] afterAll: leaf2 relinked: ${await linkedWithin(hubOper, LEAF2, true, 60000)}`);
       }
     } catch (e) {
@@ -185,6 +196,7 @@ describe('metadata delete across a split, on three servers', () => {
   /** Set the key, wait for both watchers, split with `squit`, delete, relink. */
   async function deleteAcrossSplit(squit: string, splitServers: string[]): Promise<void> {
     await setKey(device, 'before-split');
+    await setKey(device, KEEP_VALUE, KEEP);
     for (const [name, w] of [['hub2', watchHub2], ['leaf2', watchLeaf2]] as const)
       expect(await pollUntil(() => getKey(w, deviceNick), v => v === 'before-split', 15000),
         `${name} sees the value before the split`).toBe(true);
@@ -200,15 +212,18 @@ describe('metadata delete across a split, on three servers', () => {
     // The relink: autoconnect (30 s), or an oper CONNECT on the parent as recovery.
     for (const s of splitServers) {
       if (await linkedWithin(hubOper, s, true, 90000)) continue;
-      hubOper.send(`CONNECT ${s}`);
+      connectVia(hubOper, s);
       expect(await linkedWithin(hubOper, s, true, 60000), `${s} came back`).toBe(true);
     }
     for (const [name, w] of [['hub2', watchHub2], ['leaf2', watchLeaf2]] as const)
-      expect(await pollUntil(() => getKey(w, deviceNick), v => v === NOT_SET, 30000),
-        `key not set on ${name} after the relink`).toBe(true);
+      expect(await pollUntil(async () => [await getKey(w, deviceNick), await getKey(w, deviceNick, KEEP)],
+        v => v[0] === NOT_SET && v[1] === KEEP_VALUE, 30000),
+        `${name} after the relink: ${KEY} not set and ${KEEP} still ${KEEP_VALUE}`).toBe(true);
     await sleep(3000);
-    for (const [name, w] of [['hub2', watchHub2], ['leaf2', watchLeaf2]] as const)
+    for (const [name, w] of [['hub2', watchHub2], ['leaf2', watchLeaf2]] as const) {
       expect(await getKey(w, deviceNick), `${name} still not set`).toBe(NOT_SET);
+      expect(await getKey(w, deviceNick, KEEP), `${name} still holds the control key`).toBe(KEEP_VALUE);
+    }
   }
 
   it('a delete made while leaf2 is split reaches leaf2 at relink', async (ctx) => {
