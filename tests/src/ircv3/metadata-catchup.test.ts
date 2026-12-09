@@ -53,7 +53,8 @@
  * lifted before acrossLeafSplit's CONNECT; afterAll lifts it again and
  * relinks if the link is not there.
  *
- * METADATA_MAX_KEYS is raised to 400 on both servers by oper SET (confirmed
+ * METADATA_MAX_KEYS is raised to 400 on all three servers (server 3 only when it is up and
+ * linked) by oper SET (confirmed
  * by GET) and RESET in afterAll (confirmed).  The account is REGISTERed for
  * the run and deleted from Keycloak afterwards.
  *
@@ -325,7 +326,8 @@ describe('metadata catch-up across a split, at size (B6)', () => {
   const acct = `cu${uniqueId()}`.slice(0, 15);
   const password = `pw${uniqueId()}x`;
   let registered = false;
-  const oldCap: { hub: string; leaf: string } = { hub: '', leaf: '' };
+  const oldCap: { hub: string; leaf: string; hub2: string } = { hub: '', leaf: '', hub2: '' };
+  let hub2Oper: Client | null = null;   // oper on server 3, only when it is up and linked
   const extra: Client[] = [];
   let hub2Held: string | null = null;   // server 3's name while its split may be held
 
@@ -338,6 +340,21 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     oldCap.leaf = await operFeature(leafOper, null, 'METADATA_MAX_KEYS');
     expect(await operFeature(hubOper, `SET METADATA_MAX_KEYS ${CAP}`, 'METADATA_MAX_KEYS')).toBe(String(CAP));
     expect(await operFeature(leafOper, `SET METADATA_MAX_KEYS ${CAP}`, 'METADATA_MAX_KEYS')).toBe(String(CAP));
+    // Server 3, when it is up and linked: its receive ceiling is 4 x its cap,
+    // and the account holds about 295 keys by the last case.
+    try {
+      const o3 = await operOn(SERVERS.hub2);
+      if (await serverLinked(hubOper, SERVERS.hub2.name ?? 'hub2.fractalrealities.net')) {
+        hub2Oper = o3;
+        oldCap.hub2 = await operFeature(o3, null, 'METADATA_MAX_KEYS');
+        expect(await operFeature(o3, `SET METADATA_MAX_KEYS ${CAP}`, 'METADATA_MAX_KEYS')).toBe(String(CAP));
+      } else {
+        try { o3.send('QUIT'); o3.close(); } catch { /* gone */ }
+      }
+    } catch (e) {
+      if ((e as Error).name === 'AssertionError') throw e;
+      /* server 3 not reachable: nothing to raise */
+    }
 
     writer = await createClientOnServer(PRIMARY_SERVER);
     await writer.capLs();
@@ -386,11 +403,14 @@ describe('metadata catch-up across a split, at size (B6)', () => {
     try {
       const hub = await operFeature(hubOper, 'RESET METADATA_MAX_KEYS', 'METADATA_MAX_KEYS');
       const leaf = await operFeature(leafOper, 'RESET METADATA_MAX_KEYS', 'METADATA_MAX_KEYS');
-      console.log(`[catchup] afterAll: METADATA_MAX_KEYS hub ${hub} (was ${oldCap.hub}), leaf ${leaf} (was ${oldCap.leaf})`);
+      const hub2 = hub2Oper ? await operFeature(hub2Oper, 'RESET METADATA_MAX_KEYS', 'METADATA_MAX_KEYS') : null;
+      console.log(`[catchup] afterAll: METADATA_MAX_KEYS hub ${hub} (was ${oldCap.hub}), leaf ${leaf} (was ${oldCap.leaf}), server 3 ${hub2} (was ${hub2Oper ? oldCap.hub2 : 'not raised'})`);
       expect(hub).toBe(oldCap.hub);
       expect(leaf).toBe(oldCap.leaf);
+      if (hub2Oper) expect(hub2).toBe(oldCap.hub2);
     } finally {
-      for (const c of [hubOper, leafOper]) {
+      for (const c of [hubOper, leafOper, hub2Oper]) {
+        if (!c) continue;
         try { c.send('QUIT'); } catch { /* gone */ }
         try { c.close(); } catch { /* gone */ }
       }
@@ -647,6 +667,9 @@ describe('metadata catch-up across a split, at size (B6)', () => {
       return;
     }
     extra.push(third);
+    // Server 3 must hold the raised cap, or its ceiling (4 x 20) refuses the key.
+    expect(hub2Oper, 'an oper on server 3').not.toBeNull();
+    expect(await operFeature(hub2Oper!, null, 'METADATA_MAX_KEYS'), 'server 3 has the raised key cap').toBe(String(CAP));
     const key = 'cu/three';
     expect(await setKeyPaced(writer, key, 'three-v')).toMatch(/ 761 /);
     expect(await pollUntil(() => getKey(third!, writerNick, key), v => v === 'three-v', 15000)).not.toBeNull();
