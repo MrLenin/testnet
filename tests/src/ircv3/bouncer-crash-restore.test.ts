@@ -26,6 +26,7 @@ import {
   type CheckBouncerState,
 } from '../helpers/index.js';
 import { leafAddress } from '../helpers/webhook-post';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
@@ -359,7 +360,7 @@ async function inChannel(observer: RawSocketClient, channel: string, nick: strin
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     leafUnpaused();
     if (!hub2Stopped) return;
     try {
@@ -367,7 +368,8 @@ async function inChannel(observer: RawSocketClient, channel: string, nick: strin
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     leafUnpaused();

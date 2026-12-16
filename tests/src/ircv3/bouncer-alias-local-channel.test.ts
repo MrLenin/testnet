@@ -25,6 +25,7 @@ import {
   type CheckBouncerState,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -168,7 +169,8 @@ describe('bouncer: another server\'s device is never filed in a local (&) channe
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 90_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {

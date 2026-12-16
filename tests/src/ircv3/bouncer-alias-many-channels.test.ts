@@ -24,6 +24,7 @@ import {
   NO_DRIFT,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -128,14 +129,15 @@ describe('bouncer: a device of a primary in many channels', () => {
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     if (!hub2Stopped) return;
     try {
       execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     for (const t of tlsSocks) t.close();

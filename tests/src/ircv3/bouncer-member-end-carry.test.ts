@@ -43,6 +43,7 @@ import {
   accountDisabledEvent,
 } from '../helpers/webhook-post';
 import { IRC_OPER } from '../helpers/x3-client';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -301,10 +302,11 @@ describe("bouncer: a member's end of a session is carried to the server that hol
       } catch (err) {
         console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
       }
+      try { await bedWhole(); } catch (err) { failure ??= err as Error; }
     }
     if (failure) throw failure;
     expect(changed, 'P10_MESSAGE_TAGS was TRUE on both fork servers when the file ended').toEqual([]);
-  }, 180_000);
+  }, 420_000);
 
   afterEach(async () => {
     leafUnpaused();

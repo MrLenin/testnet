@@ -25,6 +25,7 @@ import {
 } from '../helpers/index.js';
 import { leafAddress, createLeafOperClient } from '../helpers/webhook-post';
 import { netemOffAll, loginRace } from '../helpers/netem.js';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -187,7 +188,7 @@ describe('bouncer: a same-nick login race on the hub and the leaf makes one sess
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     netemOffAll();
     if (!hub2Stopped) return;
     try {
@@ -195,7 +196,8 @@ describe('bouncer: a same-nick login race on the hub and the leaf makes one sess
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     netemOffAll();

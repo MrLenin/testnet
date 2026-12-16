@@ -38,6 +38,7 @@ import {
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 import { netemOffAll, loginRace } from '../helpers/netem.js';
 import { IRC_OPER } from '../helpers/x3-client';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -316,7 +317,7 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     netemOffAll();
     if (!hub2Stopped) return;
     try {
@@ -324,7 +325,8 @@ describe('bouncer: the link burst announces a held session\'s live aliases', () 
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     netemOffAll();

@@ -17,6 +17,7 @@ import {
   type IRCMessage,
 } from '../helpers/index.js';
 import { leafAddress } from '../helpers/webhook-post';
+import { bedWhole } from '../helpers/bed-control.js';
 
 /**
  * A closed user socket always tells iauth: "<fd> D", including a bouncer
@@ -182,14 +183,15 @@ describe('bouncer: a closed user socket tells iauth (<fd> D), a hold and a BX X 
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     if (!hub2Stopped) return;
     try {
       execFileSync('docker', ['start', HUB2_CONTAINER], { encoding: 'utf8' });
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {

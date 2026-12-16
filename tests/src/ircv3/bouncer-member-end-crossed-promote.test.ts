@@ -38,6 +38,7 @@ import {
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 import { netemOn, netemOffAll } from '../helpers/netem.js';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
@@ -254,7 +255,7 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     netemOffAll();
     if (!hub2Stopped) return;
     try {
@@ -262,7 +263,8 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     netemOffAll();

@@ -38,6 +38,7 @@ import {
   postWebhook,
   accountDisabledEvent,
 } from '../helpers/webhook-post';
+import { bedWhole } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -247,7 +248,7 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     }
   }, 60_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     if (leafPaused) {
       try { execFileSync('docker', ['unpause', LEAF_CONTAINER], { encoding: 'utf8' }); } catch { /* not paused */ }
       leafPaused = false;
@@ -259,7 +260,8 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     } catch (err) {
       console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
     }
-  }, 60_000);
+    await bedWhole();
+  }, 300_000);
 
   afterEach(async () => {
     if (leafPaused) {

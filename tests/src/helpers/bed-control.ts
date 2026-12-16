@@ -146,6 +146,57 @@ async function hubLinks(oper: RawSocketClient): Promise<Set<string> | null> {
   }
 }
 
+/** The containers that are servers of the bed's network: each one that runs
+ * is a row of the hub's LINKS once it has linked. */
+export const SERVER_CONTAINERS: readonly string[] = [
+  'nefarious', 'nefarious2', 'nefarious3', 'nefarious4', 'nefarious5', 'nefarious6', 'nefarious7',
+  'nefarious-upstream', 'x3',
+];
+
+/**
+ * Wait until the hub's LINKS lists as many servers as the bed has server
+ * containers running: every server that is up has linked back.
+ *
+ * For a file that stopped a server (hub2, for the two-fork-server prod
+ * graph) and started it again.  `docker start` returns at once, and hub2
+ * with the four servers behind it takes about two minutes to link.  A file
+ * that begins in that time meets a hub that knows history stores are away
+ * (its chathistory pages are marked partial and carry no end tag) and a map
+ * that still grows under any counters check.  Throws naming the count it
+ * reached.
+ */
+export async function bedWhole(timeoutMs = 240_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let oper: RawSocketClient | undefined;
+  let seen = 0;
+  let want = 0;
+  try {
+    for (;;) {
+      want = SERVER_CONTAINERS.filter((c) => {
+        try { return isRunning(c); } catch { return false; }
+      }).length;
+      try {
+        oper ??= await createIrcOper(PRIMARY_SERVER);
+        const links = await hubLinks(oper);
+        if (links) {
+          seen = links.size;
+          if (seen >= want) return;
+        }
+      } catch {
+        await closeQuietly(oper);
+        oper = undefined;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`the bed is not whole after ${timeoutMs} ms: the hub's LINKS lists ${seen} servers, `
+          + `${want} server containers run`);
+      }
+      await sleep(3000);
+    }
+  } finally {
+    await closeQuietly(oper);
+  }
+}
+
 /**
  * Wait until an oper on the hub sees all of BED_LINKS in LINKS, and ChanServ
  * answers (a message to `X3` comes back as a NOTICE naming its token).
