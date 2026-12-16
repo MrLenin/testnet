@@ -36,11 +36,12 @@
  * Side effects (plan note 18): the flooder's rows down to its share stay
  * on the bed and age out with retention.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterAll } from 'vitest';
+import { kcAdmin } from '../helpers/x3-keycloak.js';
 import { randomBytes } from 'node:crypto';
 import {
   RawSocketClient, PRIMARY_SERVER, uniqueId, uniqueNick,
-  getTestAccount, releaseTestAccount, createX3Client,
+  getTestAccount, releaseTestAccount,
 } from '../helpers/index.js';
 import { createSaslBouncerClient, bouncerDisableHold } from '../helpers/bouncer.js';
 import { createIrcOper } from '../helpers/s2s-wire.js';
@@ -72,18 +73,25 @@ function noise(): string {
   return randomBytes(240).toString('base64').slice(0, 300);
 }
 
+/** Keycloak ids of the accounts freshSaslAccount() made; deleted when the file ends. */
+const madeUsers: string[] = [];
+
+afterAll(async () => {
+  for (const id of madeUsers.splice(0)) {
+    try { await kcAdmin.deleteUser(id); } catch (err) {
+      console.warn(`could not delete Keycloak user ${id}: ${(err as Error).message}`);
+    }
+  }
+}, 60_000);
+
 /** A fresh account that SASL accepts: AuthServ REGISTER (e-mail
  * verification is off on this bed), then SASL polled until the account
  * has reached Keycloak through LDAP. */
 async function freshSaslAccount(): Promise<{ account: string; password: string }> {
   const acc = await getTestAccount({ requireFresh: true });
-  const x3 = await createX3Client();
-  try {
-    const reg = await x3.registerAccount(acc.account, acc.password, acc.email);
-    expect(reg.success, `REGISTER ${acc.account}: ${JSON.stringify(reg)}`).toBe(true);
-  } finally {
-    x3.close();
-  }
+  // Made in Keycloak through its admin API: X3 keeps its accounts there, and
+  // AuthServ REGISTER only answers with the address of the web page.
+  madeUsers.push(await kcAdmin.createUser({ username: acc.account, password: acc.password, email: acc.email }));
   for (let i = 0; i < 18; i++) {
     try {
       const probe = await createSaslBouncerClient(acc.account, acc.password, { nick: uniqueNick('trfp') });
