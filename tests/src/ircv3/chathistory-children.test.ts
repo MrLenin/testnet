@@ -159,9 +159,14 @@ function leafQueries(chan: string, sub: string, mark: string): string[] {
   return parsedServerLines('nefarious2', mark).filter((l) => re.test(l));
 }
 
-/** A children request line: its msgid list. */
+/** A children request line: its msgid list.  The request id ends in K,
+ * and, since a query goes out under an id of the store asked, in
+ * `.<store>` after it. */
 const K_LINE = (chan: string): RegExp =>
-  new RegExp(` CH Q ${esc(chan)} K \\* \\d+ \\S+K \\S+ \\* [PF]\\S+ \\S+ :(.*)$`, 'i');
+  new RegExp(` CH Q ${esc(chan)} K \\* \\d+ \\S+?K(?:\\.\\S+)? \\S+ \\* [PF]\\S+ \\S+ :(.*)$`, 'i');
+
+/** A reply's request id without the store it was asked of. */
+const legOf = (reqid: string): string => reqid.replace(/\.[^.]+$/, '');
 
 describe('chathistory: a federated page asks K-capable stores for its rows\' children (W5 Task 14)', () => {
   const clients: RawSocketClient[] = [];
@@ -248,12 +253,16 @@ describe('chathistory: a federated page asks K-capable stores for its rows\' chi
     expect(after.context, 'the page fanned out for its context').toBe(before.context + 1);
     const kAfter = await fedChildren(r.opHub);
     expect(kAfter, 'STATS has the children line').toBeTruthy();
-    expect(kAfter!.asked, 'one store asked').toBe((kBefore?.asked ?? 0) + 1);
+    // Every K-capable store linked is asked: one on a two-server bed.
+    expect(kAfter!.asked, 'the stores were asked').toBeGreaterThanOrEqual((kBefore?.asked ?? 0) + 1);
     expect(kAfter!.rows, 'one child came back').toBe((kBefore?.rows ?? 0) + 1);
 
     await sleep(500);
-    const k = leafQueries(r.chan, 'K', mark).map((l) => K_LINE(r.chan).exec(l)).filter((m) => m);
-    expect(k.length, 'the leaf was sent one children request line').toBe(1);
+    // One request lists the page's rows.  (A second, for rows only a peer
+    // returned, lists others.)
+    const k = leafQueries(r.chan, 'K', mark).map((l) => K_LINE(r.chan).exec(l)).filter((m) => m)
+      .filter((m) => m![1].split(' ').includes(r.parent));
+    expect(k.length, 'the leaf was sent one children request line for the page\'s rows').toBe(1);
     const listed = k[0]![1].split(' ');
     expect(listed).toContain(r.p0);
     expect(listed).toContain(r.parent);
@@ -318,7 +327,7 @@ describe('chathistory: a federated page asks K-capable stores for its rows\' chi
     // The hub received it on both legs.
     const decl = new RegExp(` CH C (\\S+) ${esc(r.l1)} (\\S+)`);
     const legs = parsedServerLines('nefarious', mark)
-      .map((l) => decl.exec(l)).filter((m) => m).map((m) => m![1]);
+      .map((l) => decl.exec(l)).filter((m) => m).map((m) => legOf(m![1]));
     expect(legs.some((q) => !q.endsWith('K')), `the page leg declared it: ${legs.join(' ')}`).toBe(true);
     expect(legs.some((q) => q.endsWith('K')), `the children leg brought it: ${legs.join(' ')}`).toBe(true);
   }, 60_000);
@@ -357,7 +366,12 @@ describe('chathistory: a federated page asks K-capable stores for its rows\' chi
     expect(page.rows.map((x) => x.text)).toEqual([r.t('n1')]);
     await sleep(500);
     expect(leafQueries(r.chan, 'A', mark).length, 'the page federated').toBe(1);
-    expect(leafQueries(r.chan, 'K', mark), 'no children request').toEqual([]);
+    // n1 is not asked about.  A children request may still go out for rows
+    // only the leaf returned (the reactions, said in the hub's gap).
+    const n1 = page.rows[0]!.msgid;
+    expect(n1, 'n1 has a msgid').toBeTruthy();
+    for (const l of leafQueries(r.chan, 'K', mark))
+      expect(l, 'n1 is not asked about').not.toContain(n1);
   }, 90_000);
 
   describe('under strict presence', () => {
