@@ -565,9 +565,11 @@ describe('bouncer: a session\'s end reaches every device; bans end it, faults ha
     const mObs = observer.allParsedLines.length;
     const mP = p.allParsedLines.length;
     const mC = c.allParsedLines.length;
-    // One line whose body is over 512 bytes: "Excess Flood: message region
-    // too large", a fault of the connection.
-    p.send(`PRIVMSG ${chan} :${'x'.repeat(600)}`);
+    // One line that does not end within 65536 bytes: "Excess Flood: line too
+    // long", a fault of the connection.  A line that is merely over 512 bytes
+    // is cut and answered 417 since nefarious 6271a3ad, and the client stays
+    // (recvq-flood.test.ts has that case).
+    p.send(`PRIVMSG ${chan} :${'x'.repeat(66_000)}`);
     expect(await errorLine(p, mP, 8000), 'P was dropped for the flood').toMatch(/Excess Flood/);
     bouncers.splice(bouncers.indexOf(p), 1);
     await sleep(2000);
