@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -23,6 +23,7 @@ import {
   type IRCMessage,
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -60,7 +61,8 @@ const HUB2_NAME = 'hub2.fractalrealities.net';
  * realname the user registered with.
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
- * the hub; the prod graph has two fork servers, so hub2 must not be linked.
+ * the hub; the prod graph has two fork servers, so hub2's container is
+ * stopped while this file runs.
  */
 
 /** The realname (311) and the server (312) `op`'s WHOIS shows for `nick`; nulls when there is no such nick. */
@@ -146,6 +148,12 @@ describe('bouncer: a session\'s realname crosses whole, and a device\'s own SETN
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
   const accounts: { account: string; password: string }[] = [];
+  let hub2Stopped = false;
+
+  // The cases assert the prod graph of two fork servers: hub2 is stopped
+  // while this file runs, and the file ends when the bed is whole again.
+  beforeAll(() => { hub2Stopped = hub2Away(); }, 90_000);
+  afterAll(async () => { await hub2Back(hub2Stopped); }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {

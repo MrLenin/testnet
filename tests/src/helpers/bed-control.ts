@@ -197,6 +197,37 @@ export async function bedWhole(timeoutMs = 240_000): Promise<void> {
   }
 }
 
+/** hub2's container: the third fork server of the bed's multi profile. */
+export const HUB2_CONTAINER = 'nefarious3';
+
+/**
+ * Stop hub2's container, for a file whose cases need the prod graph of two
+ * fork servers (hub and leaf) and assert that hub2 is not linked.  Call it
+ * in beforeAll and hand what it returns to hub2Back() in afterAll.
+ * @returns true when hub2 was running and this call stopped it.
+ */
+export function hub2Away(): boolean {
+  try {
+    if (!isRunning(HUB2_CONTAINER)) return false;
+    run('docker', ['stop', HUB2_CONTAINER]);
+    return true;
+  } catch (err) {
+    console.warn(`could not stop hub2 (${HUB2_CONTAINER}): ${(err as Error).message}`);
+    return false;
+  }
+}
+
+/** Start hub2 again when hub2Away() stopped it, and wait for the whole bed. */
+export async function hub2Back(stopped: boolean): Promise<void> {
+  if (!stopped) return;
+  try {
+    run('docker', ['start', HUB2_CONTAINER]);
+  } catch (err) {
+    console.warn(`could not start hub2 (${HUB2_CONTAINER}) again: ${(err as Error).message}`);
+  }
+  await bedWhole();
+}
+
 /**
  * Wait until an oper on the hub sees all of BED_LINKS in LINKS, and ChanServ
  * answers (a message to `X3` comes back as a NOTICE naming its token).

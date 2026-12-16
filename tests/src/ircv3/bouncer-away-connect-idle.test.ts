@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -25,6 +25,7 @@ import {
   waitParsedServerLines,
 } from '../helpers/index.js';
 import { leafAddress } from '../helpers/webhook-post';
+import { hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 /**
  * PR #312, the cross-server half: a connection that declared itself away
@@ -44,7 +45,8 @@ import { leafAddress } from '../helpers/webhook-post';
  * parameters).
  *
  * Prod shape: the hub (F1) and the leaf (F2) linked directly, the stock
- * slot behind the hub; hub2 must not be linked.  The primary P is on the
+ * slot behind the hub; hub2's container is stopped while this file runs.
+ * The primary P is on the
  * hub, a device D on the leaf, an observer on each fork server.
  *
  * Readings:
@@ -150,6 +152,12 @@ describe('bouncer: a declared-away connect and a promotion are no activity on an
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
   const accounts: { account: string; password: string }[] = [];
+  let hub2Stopped = false;
+
+  // The cases assert the prod graph of two fork servers: hub2 is stopped
+  // while this file runs, and the file ends when the bed is whole again.
+  beforeAll(() => { hub2Stopped = hub2Away(); }, 90_000);
+  afterAll(async () => { await hub2Back(hub2Stopped); }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {
