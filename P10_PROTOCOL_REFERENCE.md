@@ -1751,12 +1751,20 @@ A key whose private scalar does not derive its id is dropped without propagation
 [SERVER] WP R [ACCOUNT] [ENDPOINT] [P256DH] [AUTH] [ARMED] [KEY_ID|-]
 ```
 
-**Unregister Subscription** (→ all; also sent by the stale-subscription sweep for every record
-it reaps, by delivery after three HTTP 403s in a row, and by PERSISTENCE DETACH for every
-endpoint of the account):
+**Unregister Subscription** (→ all: a client's `WEBPUSH UNREGISTER` of an endpoint, an id or `*`;
+delivery, when the push service says the subscription is gone; PERSISTENCE DETACH for every
+endpoint of the account.  NOT the expiry sweep, since fork 19eadfde (2026-12-16): each server
+ages its own copy and tells nobody):
 ```
-[SERVER] WP U [ACCOUNT] [ENDPOINT]
+[SERVER] WP U [ACCOUNT] [ENDPOINT] [REMOVED]
 ```
+`REMOVED` is the unix second of the removal.  Every server the line reaches keeps a removal
+marker (account, subscription id, that second) and from then on takes no `WP R`/`WP B` of the
+subscription whose `ARMED` is not later than it, does not relay it, and answers its sender with
+this same line (sent to that one link), which drops the stale copy there: a server that was
+split away during an unregister can no longer bring the subscription back at the relink.  A
+server one release older sends and relays the line without `REMOVED`; it is read as a removal
+with no time.
 
 **Burst** (on link, one per stored subscription; **relayed onward** since 2026-09-03 so servers
 behind the peer learn a split-off leaf's registrations — idempotent at every hop, newer
@@ -1773,8 +1781,10 @@ advertised, or clients register subscriptions nobody can push to.
 ```
 
 `ARMED` is the unix second of the client's last `WEBPUSH REGISTER`; the receiver keeps the
-newer of its own stamp and the peer's, so a burst never re-arms a record the expiry sweep
-(`FEAT_WEBPUSH_EXPIRE`, default 180 days) has removed.  `KEY_ID` is the bound key (`-` when
+newer of its own stamp and the peer's, and a record already expired by the RECEIVER's own clock
+and `FEAT_WEBPUSH_EXPIRE` (default 0 = no expiry) is not stored, so a burst never brings back
+what the sweep there removed.  A burst row that says no arming time is a copy of unknown age:
+stored as 0, never stamped, and it replaces no copy held.  `KEY_ID` is the bound key (`-` when
 unbound: a pre-ring record, or a connection that never saw a token).  Peers that predate a
 field read the shorter prefix and ignore the rest.
 Stored form on every server: `endpoint|p256dh|auth|armed|keyid`; pre-ring records are
@@ -1787,7 +1797,7 @@ stamped with the migrated single key at the first boot of the ring code.
 | `K` | burst + server→servers | One ring key, private half included; propagated only when new |
 | `V` | server→servers | Advertised public key (legacy, advisory; fanned out, never adopted) |
 | `R` | server→servers | Register push subscription (`ARMED`, `KEY_ID`) |
-| `U` | server→servers | Unregister push subscription (client, expiry sweep, 403 reap, DETACH) |
+| `U` | server→servers, or back to one link | Unregister push subscription, with the second of the removal (client by endpoint, id or `*`; push service gone; DETACH; the answer to a `WP R`/`WP B` a removal marker refuses) |
 | `B` | link burst, relayed | One stored subscription per line (`ARMED`, `KEY_ID`) |
 
 #### Operations
@@ -2364,6 +2374,7 @@ Certificates can be stored as git tags and automatically synchronized:
 | `D` | Broadcast | Client detached from session |
 | `X` | Broadcast | Session destroyed |
 | `U` | Broadcast | Update session metadata |
+| `O` | Broadcast/Burst | The oper grant a session's record keeps (set or clear) |
 
 #### Wire Formats
 
@@ -2398,6 +2409,21 @@ Certificates can be stored as git tags and automatically synchronized:
 ```
 
 Currently only `name=<value>` is implemented for session rename.
+
+**Oper grant (O)** — the grant a restart of the session's holder gives back:
+```
+[SERVER] BS O [ACCOUNT] [SESSID] [GRANTED_TS] [OPER_NAME] [kcid=<KEYCLOAK_ID>]    set
+[SERVER] BS O [ACCOUNT] [SESSID]                                                clear
+```
+A grant is the record only: it opers nobody.  Since fork 19eadfde (2026-12-16) the set form names the
+Keycloak user the grant was MADE for in a last word `kcid=<id>` (absent when it was made for a user
+nobody named: a services login, or a server one release older; a relay passes the word it got, and a
+malformed word drops the line).  A receiver records a grant only on a record under that session id
+whose Keycloak user is not another one; otherwise it forwards the line and logs "not applied" (two
+users' sessions can share an id after a delete and recreate during a split).  A grant that names
+nobody is not recorded on a record that took a Keycloak id at or after the grant's time.  The clear
+names nobody and applies to every record under the id; it de-opers the session's user on its own
+server, which is why a session that takes an id drops its stored grant locally and sends no clear.
 
 #### Fields
 
@@ -2555,7 +2581,7 @@ SIGN is `+` to add an alias's CHFL_ALIAS membership to a channel, `-` to remove.
 | NICK | String(NICKLEN) | IRC nickname |
 | NEW_NICK | String(NICKLEN) | New nick on a BX N nick-sync |
 | TS | Number | Unix timestamp (used by N for nick-change ordering) |
-| FIELD=VALUE | String | Identity-update key/value (BX U). `host`/`realhost`/`realname`/`fakehost`/`cloakhost`/`cloakip`/`username`/`account` (identity mirroring), `caps=<hex>` (BX_CAP_* bitmask: 0x01 draft/multiline, 0x02 batch, 0x04 echo-message (2026-09-15; lets the sending server skip a session echo to a member that cannot place it)), `profile=<name>` (active persistence profile), `la=<unix ts>` (activity, 2026-09-03: emitted by a connection's own server on its first message after a quiet period of min(5 min, half the account's webpush idle window) (2026-09-11, `bounce_activity_quiet`; was a flat 5 min); the numeric may name an ALIAS or the PRIMARY — receivers update `ba_last_active` or `hs_last_active` and forward; it is handled before the alias guard so a primary's numeric is never deferred). Consumers: promotion (most recently active alias wins), session-wide WHOIS idle, oper CHECK per-connection idle, webpush attention. `aw=<0\|1\|2>` (2026-09-11: the connection's OWN away state, 0 present / 1 away / 2 `AWAY *` per draft/pre-away; emitted by its server on every change in the session path and in the link burst for locally hosted aliases that are not present; receivers keep `ba_away`/`hs_primary_away` + `_known` and forward). Consumers: webpush attention for remote members (instead of the session's mirrored effective away, which a present sibling hides), away aggregation (a remote `*` is invisible, like a local one) |
+| FIELD=VALUE | String | Identity-update key/value (BX U). `host`/`realhost`/`realname`/`fakehost`/`cloakhost`/`cloakip`/`username`/`account` (identity mirroring), `caps=<hex>` (BX_CAP_* bitmask: 0x01 draft/multiline, 0x02 batch, 0x04 echo-message (2026-09-15; lets the sending server skip a session echo to a member that cannot place it)), `profile=<name>` (active persistence profile), `la=<unix ts>` (activity, 2026-09-03: emitted by a connection's own server on its first message after a quiet period of min(5 min, half the account's webpush idle window) (2026-09-11, `bounce_activity_quiet`; was a flat 5 min); the numeric may name an ALIAS or the PRIMARY — receivers update `ba_last_active` or `hs_last_active` and forward; it is handled before the alias guard so a primary's numeric is never deferred). Consumers: promotion (most recently active alias wins), session-wide WHOIS idle, oper CHECK per-connection idle, webpush attention. `aw=<0\|1\|2>` (2026-09-11: the connection's OWN away state, 0 present / 1 away / 2 `AWAY *` per draft/pre-away; emitted by its server on every change in the session path and in the link burst for locally hosted aliases that are not present; receivers keep `ba_away`/`hs_primary_away` + `_known` and forward). Consumers: webpush attention for remote members (instead of the session's mirrored effective away, which a present sibling hides), away aggregation (a remote `*` is invisible, like a local one). `kcid=<id>` (the numeric names the session's PRIMARY): the Keycloak user the session belongs to, sent after BS C, after BS A and in the burst, and, since fork 19eadfde (2026-12-16), alone when a session adopts the id of a login Keycloak itself confirmed (no `BS O` clear goes with it). A copy without an id takes it and drops its own stored oper grant that does not name that id; a copy bound to another id keeps its own and logs it |
 | TOK | String | IRC verb (`PRIVMSG`, `NOTICE`) on echo paths |
 | MSGID | String | IRCv3 message id for echo dedup |
 | PM_TARGET / TARGET_NICK | String | Original PM destination nick on the echo path |
@@ -2898,7 +2924,7 @@ In a network with mixed old/new servers:
 |--------|--------|---------|
 | `V` | `[SERVER] WP V :[vapid_key]` | VAPID broadcast |
 | `R` | `[SERVER] WP R [account] [endpoint] [p256dh] [auth] [armed]` | Register (armed = unix s of the last REGISTER; newer wins on receipt) |
-| `U` | `[SERVER] WP U [account] [endpoint]` | Unregister (client, expiry sweep, DETACH) |
+| `U` | `[SERVER] WP U [account] [endpoint] [removed]` | Unregister (client, push service gone, DETACH; `removed` = unix s of the removal, kept as a marker that refuses an older `R`/`B`) |
 | `B` | `[SERVER] WP B [account] [endpoint] [p256dh] [auth] [armed]` | Link burst, not propagated |
 
 ### GITSYNC Subcmds

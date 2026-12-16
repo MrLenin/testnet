@@ -86,8 +86,15 @@ ISUPPORT tokens.
 | `FEAT_WEBPUSH_NOTIFY` | TRUE | Send pushes at all (PM/NOTICE to held sessions, highlights, read-marker relays) |
 | `FEAT_WEBPUSH_COOLDOWN` | 60 | Seconds between pushes for one (account, sender or channel); read-marker relays use a fixed 3 s coalescing window instead |
 | `FEAT_WEBPUSH_HIGHLIGHTS` | TRUE | Push channel messages that mention a held member |
-| `FEAT_WEBPUSH_EXPIRE` | 15552000 | Seconds a subscription may go without a re-REGISTER before the hourly sweep removes it (180 days; 0 disables). The arming time replicates with the record (`WP R`/`WP B`) and the sweep broadcasts `WP U`, so all servers age it from the same instant |
+| `FEAT_WEBPUSH_EXPIRE` | 0 | Seconds a subscription is kept after its last `WEBPUSH REGISTER`; 0 (the default since fork 19eadfde, 2026-12-16) = never: no sweep, and nothing is refused for its age. Above 0: at start-up and every hour each server removes its OWN copy of a subscription armed at least that long ago, by its own clock, and tells no other server; a subscription a peer sends (`WP R`/`WP B`) that is already that old here is not taken; a record with no arming time is never swept. Turn it on only once the clients in use send `WEBPUSH REGISTER` at every login (a client that registers once loses a working subscription that many seconds later, unannounced), and use one value on every server: a server with a shorter one stops pushing to a subscription the others still hold |
 | `FEAT_WEBPUSH_MAX_REGISTRATIONS` | 10 | Endpoints one account may hold; the next `REGISTER` gets `FAIL WEBPUSH MAX_REGISTRATIONS`; re-registering a held endpoint never counts (0 = unlimited) |
+| `FEAT_CAP_evilnet_webpush_manage` | TRUE | Sub-flag of `CAP_draft_webpush` (does nothing while that is FALSE or the server has no push transport). Offers the `evilnet.github.io/webpush-manage` capability and, to a connection that holds it, enables three subcommands the draft does not define: `WEBPUSH LIST` (one `:<server> WEBPUSH LIST <id> <armed> <endpoint>` per subscription of the account, then `:<server> WEBPUSH LIST *`), `WEBPUSH UNREGISTER <id>` and `WEBPUSH UNREGISTER *`. `<id>` is 16 hex digits, the same on every server; `<armed>` is the unix second of the last REGISTER (0 when the record carries none); an endpoint too long for the line shows as `*`. Without the capability, LIST is an unknown subcommand and UNREGISTER's parameter is an endpoint, as the draft defines. One setting for the capability and the subcommands; both go once the specification defines these operations |
+
+A removed subscription stays removed, whatever `WEBPUSH_EXPIRE` is: a `WEBPUSH UNREGISTER` (of an endpoint, an id or `*`) and a push service's
+answer that a subscription is gone leave a removal marker (account, subscription id, second of the removal) on every fork server the
+removal reaches (`WP U … <removed>`). A server that missed it still holds the subscription and sends it when it links again; a server
+holding the marker takes no subscription whose last REGISTER is not later than the removal, does not pass it on, and tells the sender,
+which drops its copy. A REGISTER made after the removal is newer and is taken.
 
 Per-account client-settable metadata: `draft/webpush/payload` = `full` (default) / `route` / `ping`;
 `draft/webpush/mute` = `target:until;…` (`*` global, `0` or negative indefinite; names compare with
@@ -215,6 +222,7 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 | `FEAT_CHATHISTORY_RETENTION` | 7 | Days to keep messages (0 = disable purge) |
 | `FEAT_CHATHISTORY_PRIVATE` | TRUE | Enable private message (DM) history; with it on, every `CHATHISTORY TARGETS` asks the storage peers (a conversation is stored only where one of its parties had a connection) |
 | `FEAT_CHATHISTORY_PRIVATE_CONSENT` | 2 | PM consent mode (0=global, 1=single-party, 2=multi-party) |
+| `FEAT_EPHEMERAL_HISTORY_BYTES` | 65536 | Bytes of private-message history ONE CONNECTION may keep in this server's memory (oldest out first; 0 = none). Kept in no store, sent to no server, gone when the connection ends (its exit, or a held session's socket closing). Two kinds: the conversation of two users who both have no account, each party's connection keeping its own copy; and a private message whose recipient silences the sender (PRIVMSG, NOTICE, a reaction TAGMSG, a multiline batch), which is answered as delivered and kept for the SENDING connection alone, so that connection's `CHATHISTORY` pages and `TARGETS` show it like a stored one and nobody else's do (not the recipient, not the sender's other devices, not a later connection) |
 | `FEAT_CHATHISTORY_ADVERTISE_PM` | FALSE | Include `pm=` in capability value |
 | `FEAT_CHATHISTORY_PM_NOTICE` | FALSE | Send policy notice on connect |
 | `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S chathistory queries to other servers. Off while a storage peer is linked, a page (or TARGETS, or a bouncer catch-up leg) that would have asked it is answered locally, `evilnet.github.io/chathistory-partial` with no end tag (W5 Push F) |
@@ -348,6 +356,25 @@ cherry-pick. Application-level zstd (above) owns metadata value compression.
 **Away Throttle**: When `AWAY_THROTTLE` is set to a value > 0, users are rate-limited on how frequently they can change their away status. This prevents abuse and reduces network traffic from clients that rapidly toggle away state. The value represents the minimum seconds between AWAY command changes.
 
 **Persistence**: `last_present` is served **virtually** from live bouncer/presence state; the reserved metadata key of the same name is a legacy TTL-tier row whose store writer (`account_conn.c`) is dead code — do not rely on the CF row. (Network-wide `last_present` is a separate deferred track.)
+
+### Bouncer Sessions and +Z (Nefarious)
+
+The settings the 2026-12-16 fork landing (tip 19eadfde) added or changed, and the hold settings, which the fork's own
+`doc/readme.features` does not list yet. The session model itself is in the `bouncer-architecture` skill.
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_BOUNCER_REQUIRE_TLS` | TRUE | Bouncer sessions take TLS connections only. A connection counts as TLS when it has user mode +z (a TLS listener, STARTTLS, or a WEBIRC gateway passing `secure` from a WebIRC block with `enableoptions`); a TLS-terminating proxy that does not pass the flag makes its clients plaintext, for this and for +Z. A plaintext login is never refused for it: it registers as an ordinary client in no session. If the account has a session (held or live, on any server) it stays beside it under a nick of its own, outside the session's channels, without replay, and its JOIN/PART change no persistence profile. It is told once per connection by `NOTE BOUNCER TLS_REQUIRED`. Turning hold on from a plaintext connection (`MODE +b`, `BOUNCER SET HOLD on`, `PERSISTENCE SET ON`), `BOUNCER TOKEN` and `BOUNCER RESUME` answer `TLS_REQUIRED`; the other BOUNCER and PERSISTENCE subcommands still work there. Each server's own setting, not sent to the others: set it the same everywhere (a server with it FALSE, or one release older, still lets its plaintext logins into a session held anywhere) |
+| `FEAT_BOUNCER_SESSION_HOLD` | 14400 | Base hold, in seconds, of a session whose last connection dropped. The hold a session gets is the EARNED one: base + base/4 per connection of the session + 1 h per full 24 h attached, capped at `BOUNCER_MAX_HOLD`. `BOUNCER INFO` shows `connects=` and `hold_time=` |
+| `FEAT_BOUNCER_MAX_HOLD` | 1209600 | Cap of the earned hold (14 days) |
+| `FEAT_BOUNCER_HOLD_DECAY_PERCENT` | 50 | While a session is held and idle: after this share of the earned hold, what is left halves per quarter of it, never below the base |
+| `FEAT_CHMODE_Z_STRICT` | TRUE | With it, +Z cannot be set while a plaintext user the channel can see is in it, and the +A/+U keys do not get a plaintext user past +Z. A session's plaintext DEVICE (in no NAMES or WHO) never holds +Z back: +Z is judged per connection, and the device leaves the channel when +Z is set, with or without this setting. A server one release older refuses that +Z from its own users and takes no device out |
+
+### SASL positive login cache (IRCd)
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_SASL_POSCACHE_TTL` | 300 | With `SASL_LOCAL`, seconds this server remembers that Keycloak accepted a name and password: a PLAIN login with the same pair inside that time is answered from the cache and Keycloak is not asked (0 = no cache). PLAIN only, in memory, as a keyed hash, and only when Keycloak's answer carried the user's id. Meant to run WITH the Keycloak webhook (which drops an account's entries on every server when a credential changes or the account is deleted or disabled) or with a short TTL: with neither, a changed or removed password keeps logging in here until its entry expires. A login answered from the cache proves no Keycloak id: a bouncer session adopts none from it |
 
 ### P10 Protocol Features
 
