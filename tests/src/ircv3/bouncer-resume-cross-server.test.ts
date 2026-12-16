@@ -314,7 +314,9 @@ describe('bouncer: BOUNCER RESUME by token', () => {
     expect(m, `BOUNCER TOKEN answered 781 (got ${t})`).not.toBeNull();
     const sess = m![1];
     const token = m![2];
-    p.send(`MODE ${X} -o`);
+    // -i too: a pool account may carry a stored +i from an earlier file, and
+    // an invisible ghost is not in the NAMES a non-member is given.
+    p.send(`MODE ${X} -oi`);
     await sleep(1000);
     if (chan) {
       p.clearRawBuffer();
