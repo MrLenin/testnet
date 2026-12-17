@@ -2532,6 +2532,21 @@ Emitted when an alias is promoted to primary on its server (e.g. the previous pr
 
 In both modes the receiver must also set the session's `hs_state = BOUNCE_ACTIVE` to mirror the sending side; missing this destroys the session on disconnect (bouncer-architecture invariant #1).
 
+**Rebind told (B)** — a held ghost reused in place for another server's client (fork `8bf19b71`):
+```
+[SERVER] BX B [OLD_NUMERIC] [SESSID] [L|H] :[NICK] [HOPS] [TS] [USER] [HOST] [+MODES [ARGS]] [IP] [NEW_NUMERIC] :[REALNAME]
+```
+Emitted by the server that held a session's ghost when another server's `N` introduces a client of the same session and the ghost is renumbered in place (a rebind). That `N` is relayed to nobody, so this line is how the other fork servers learn the new numeric; legacy links are told by `BX P`. `L`: the client is live on its server; `H`: it is held there.
+
+- **The `N` is one trailing parameter**, from its nick on, and the receiver splits it again as the parser splits a line. `parse_server()` splits a server line into at most `MAXPARA` (15) parameters and the last takes the rest; an `N` has up to 14, so with the four in front its tail would merge. The text from the subcommand letter on is at most 504 bytes: a longer one gives up bytes of the realname only (cut between characters), and an `N` that does not fit with an empty realname is not told (the rebind still happens; WARNING).
+- **Sent** to every fork link but the one the `N` came over, and but a link whose burst is still held back, while the ghost still carries OLD_NUMERIC and before any other line names NEW_NUMERIC.
+- **Receiver:** tells its own legacy links `BX P`, renumbers its copy of OLD_NUMERIC in place and applies the `N` with the function the rebinding server ran (so every server ends with the same client, the shown host included), sets the session record (`L` live, `H` held by the new server), passes the line on under its original source, and announces its own devices of the session again.
+- **Refusals:** a line that is not what the rebinding server says stops there with a WARNING and is not passed on (source not a server; OLD_NUMERIC not the source's own; NEW_NUMERIC's server unknown, the receiver, not behind the link the line came over, or the source itself; an IP that does not decode). A line refused only for what the receiver's own copy lacks (no such client, a device, NEW_NUMERIC in use) is passed on. A line that is not whole is dropped.
+- **Skew:** a fork server without the handler changes nothing and forwards the bare letter, which the next server drops; it and the servers behind it keep OLD_NUMERIC, as before this line existed. No flag, no deployment order.
+- **Open:** a SQUIT of NEW_NUMERIC's server from the receiver's side that crosses the line leaves OLD_NUMERIC there (the line stops: its new server is unknown).
+
+Full detail: `nefarious/.claude/skills/p10-protocol/SKILL.md`, "Bouncer rebind told: `BX B`".
+
 **Nick Sync (N)** — alias nick change:
 ```
 [SERVER] BX N [PRIMARY_NUMERIC] [NEW_NICK] [TS]
