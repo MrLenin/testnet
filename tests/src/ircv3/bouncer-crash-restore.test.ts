@@ -96,6 +96,28 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  *     start with it on: the session comes back (RED before: the start with
  *     the bouncer off kept no heartbeat and its clean shutdown swept the
  *     marker it had left; now every start rewrites the markers first).
+ *  (f) The shown host. The record keeps the host the user showed at its
+ *     last write, and nothing wrote it when the user hid afterwards: -x,
+ *     a JOIN and a persist tick (the record now holds the real host), +x,
+ *     a persist tick, SIGKILL. The restored ghost shows the hidden host
+ *     to the hub's own users, as the leaf does, and so does the login
+ *     that revives it (RED before: the hub showed the real host under
+ *     +x, and MODE +x changed nothing). The +x is itself written now:
+ *     the restore finds a hidden host in the record and says nothing.
+ *  (g) The same with the SIGKILL right behind the +x, before a tick can
+ *     write it: the record still holds the real host, and the restore
+ *     shows what the hiding rules give instead (and logs that it did,
+ *     unless a tick slipped in between; the case tells which).
+ *  (h) A login that joins nothing and sets nothing. The session and its
+ *     first record are made during registration, before registration
+ *     hides the host: the record carries the restart marker and the REAL
+ *     host, and nothing wrote it again until the first join. The
+ *     registration's own host hiding now writes it again within a
+ *     persist tick, and the restore shows the hidden host (RED before:
+ *     the session came back and the hub showed the real host, held and
+ *     revived, while the leaf showed the hidden one). The account must
+ *     have hold on before the login: a pool account's stored preference
+ *     is off, and such a login makes no session at all.
  *
  * Gated behind RUN_RESTART_TESTS=1: SIGKILLs the hub, which knocks every
  * other test off it. The bed's multi profile also links hub2 (an older
@@ -307,6 +329,26 @@ async function whoisIsOper(observer: RawSocketClient, target: string): Promise<b
   } catch { /* no 318: sawOper stays as it is */ }
   observer.clearRawBuffer();
   return sawOper;
+}
+
+/**
+ * What WHOIS shows `c` for `nick`: the user@host of 311, and the real host
+ * of 338 (operators only; '' otherwise).
+ */
+async function whoisFace(c: RawSocketClient, nick: string): Promise<{ shown: string; host: string; real: string }> {
+  c.clearRawBuffer();
+  const mark = c.allParsedLines.length;
+  c.send(`WHOIS ${nick}`);
+  await c.waitForParsedLine(m => m.command === '318', 15_000).catch(() => undefined);
+  const rows = c.allParsedLines.slice(mark);
+  const shown = rows.find(m => m.command === '311');
+  const actual = rows.find(m => m.command === '338');
+  c.clearRawBuffer();
+  return {
+    shown: shown ? `${shown.params[2] ?? ''}@${shown.params[3] ?? ''}` : '',
+    host: shown ? (shown.params[3] ?? '') : '',
+    real: actual ? (actual.params[2] ?? '').replace(/^[^@]*@/, '') : '',
+  };
 }
 
 /** A plain client on the hub, registered. */
@@ -816,5 +858,159 @@ async function inChannel(observer: RawSocketClient, channel: string, nick: strin
     expect(m.yes, `${X} is in ${chan} after both restarts; NAMES: ${m.got}`).toBe(true);
     await bouncerDisableHold(s);
   }, 480_000);
+
+  /** The restored ghost of `X` shows what `X` showed before the restart
+   * (`before`) and never its real host: held, on the hub and on the leaf,
+   * and after the login revives it.  Returns the revived client. */
+  async function restoredShowsTheHiddenHost(acct: { account: string; password: string }, X: string,
+    sess: string, before: { host: string; shown: string }, real: string): Promise<RawSocketClient> {
+    // Held: what the hub shows its own users, and what the leaf shows.
+    const hubUser = await plainClient();
+    clients.push(hubUser);
+    const held = await whoisFace(hubUser, X);
+    expect(held.shown, 'the restored ghost is there').not.toBe('');
+    expect.soft(held.shown, 'held: the hub shows the hidden host, as before the restart').toBe(before.shown);
+    expect.soft(held.host, 'held: the hub never shows the real host').not.toBe(real);
+    if (await isSecondaryServerAvailable()) {
+      const leafUser = await createRawSocketClient(LEAF.host, LEAF.port);
+      clients.push(leafUser);
+      await leafUser.capLs();
+      leafUser.capEnd();
+      leafUser.register(uniqueNick('crlf'));
+      await leafUser.waitForNumeric('001', 20_000);
+      await sleep(300);
+      const onLeaf = await whoisFace(leafUser, X);
+      expect.soft(onLeaf.shown, 'held: the leaf and the hub show the same user@host').toBe(held.shown);
+    }
+
+    // Revived: the same.
+    const s = await resumesSameSessionHeld(acct, X, sess);
+    const live = await whoisFace(hubUser, X);
+    expect.soft(live.host, 'revived: the hub shows the hidden host').toBe(before.host);
+    expect.soft(live.host, 'revived: the hub never shows the real host').not.toBe(real);
+    return s;
+  }
+
+  /** (f) and (g): a user shown unhidden at the record's last write hides
+   * again, and the hub is killed -- after the next persist tick
+   * (`tickAfterHide`), or at once. */
+  async function hidAfterTheLastWrite(ctx: { skip: () => void }, prefix: string,
+    tickAfterHide: boolean): Promise<void> {
+    const acct = await account();
+    const c1 = uniqueChannel('crK');
+    const c2 = uniqueChannel('crL');
+    const { p, X, sess } = await liveHoldOn(acct, prefix, c1);
+    const hubOp = await ircOper();
+    clients.push(hubOp);
+    const observer = await plainClient();
+    clients.push(observer);
+
+    // A SASL login is hidden at registration.
+    const before = await whoisFace(observer, X);
+    const real = (await whoisFace(hubOp, X)).real;
+    expect(before.host, 'premise: the login is hidden').not.toBe('');
+    expect(real, 'premise: an operator is shown the real host').not.toBe('');
+    expect(before.host, 'premise: the shown host is not the real one').not.toBe(real);
+
+    // -x (allowed under this bed's host-hiding style), then a JOIN: the
+    // tick writes the record while the user shows the real host.
+    p.send(`MODE ${X} -x`);
+    await sleep(1500);
+    const bare = await whoisFace(observer, X);
+    if (bare.host !== real) {
+      console.warn(`SKIPPED: -x did not show the real host here (${bare.shown}); the case needs it`);
+      ctx.skip();
+    }
+    p.send(`JOIN ${c2}`);
+    await p.waitForJoin(c2, undefined, 10_000);
+    await sleep(PERSIST_TICK_MS);
+
+    // +x again: hidden to everyone.
+    p.clearRawBuffer();
+    p.send(`MODE ${X} +x`);
+    if (tickAfterHide) {
+      await sleep(1500);
+      expect((await whoisFace(observer, X)).shown, 'premise: +x hides the user again').toBe(before.shown);
+      await sleep(PERSIST_TICK_MS);
+    } else {
+      // 396: the hub has hidden the user; nothing else is waited for.
+      await p.waitForNumeric('396', 10_000);
+    }
+
+    const since = await sigkillAndRestartHub();
+    clients.length = 0;   // every socket to the hub died with it
+    const boot = await restoredAtBoot(since, sess);
+    expect(boot.hit, `the hub restored session ${sess}: ${boot.all.join(' | ')}`).not.toBe('');
+    // What the restore found in the record: it says so ("the record of
+    // <nick> (session <id>) kept ...") when the record held no hidden
+    // host and the hiding rules gave the ghost's.
+    const fromRules = await persistLine(since, ['bouncer_persist: the record of', `(session ${sess})`], 3000);
+    if (tickAfterHide)
+      expect.soft(fromRules, 'the +x was written: the record held the hidden host').toBe('');
+    else
+      console.info(`(g) the restore took the host from ${fromRules ? 'the hiding rules (the record held the real host)' : 'the record (a persist tick wrote the +x before the SIGKILL)'}`);
+
+    const s = await restoredShowsTheHiddenHost(acct, X, sess, before, real);
+    await bouncerDisableHold(s);
+  }
+
+  it('(f) a user who hid after the record\'s last write: the restored ghost shows the hidden host, held and revived',
+    (ctx) => hidAfterTheLastWrite(ctx, 'crf', true), 300_000);
+
+  it('(g) a user who hid and lost the server at once: the restored ghost shows the hidden host, held and revived',
+    (ctx) => hidAfterTheLastWrite(ctx, 'crg', false), 300_000);
+
+  it('(h) a login that joins nothing: its hide at registration is written, and the restored ghost shows the hidden host', async (ctx) => {
+    const acct = await account();
+    const asked = uniqueNick('crh');
+    // The session has to be made BY the registration, before the login is
+    // hidden, and a pool account's stored preference is "off" (every case
+    // ends with it): turn it on from a first connection and end the
+    // session that makes.  BOUNCER RESET ends the session and its
+    // connections and leaves the preference alone.
+    {
+      const first = await createSaslBouncerClient(acct.account, acct.password);
+      clients.push(first.client);
+      expect(await bouncerEnableHold(first.client), 'the preference: hold on').toBe(true);
+      first.client.send('BOUNCER RESET');
+      await first.client.waitForLine(/Bouncer session reset|^ERROR /i, 10_000).catch(() => undefined);
+      first.client.close();
+      await sleep(500);
+    }
+    // No JOIN and no command: nothing after the registration writes the record.
+    const rp = await createSaslBouncerClient(acct.account, acct.password, { nick: asked });
+    clients.push(rp.client);
+    if (rp.nick !== asked) {
+      console.warn(`SKIPPED: the account already had a held session (${rp.nick}); the case needs a new one`);
+      ctx.skip();
+    }
+    const info = await bouncerInfo(rp.client);
+    const sess = info?.sessionId ?? '';
+    expect(sess, `premise: the registration made a session (${info?.raw ?? 'no answer'})`).not.toBe('');
+    expect(info?.state, 'premise: a live session').toBe('active');
+    const hubOp = await ircOper();
+    clients.push(hubOp);
+    const observer = await plainClient();
+    clients.push(observer);
+    const before = await whoisFace(observer, rp.nick);
+    const real = (await whoisFace(hubOp, rp.nick)).real;
+    expect(before.host, 'premise: the login is hidden').not.toBe('');
+    expect(real, 'premise: an operator is shown the real host').not.toBe('');
+    expect(before.host, 'premise: the login was hidden at registration').not.toBe(real);
+    await sleep(PERSIST_TICK_MS);
+
+    const since = await sigkillAndRestartHub();
+    clients.length = 0;   // every socket to the hub died with it
+    const boot = await restoredAtBoot(since, sess);
+    expect(boot.hit, `the hub restored session ${sess}: ${boot.all.join(' | ')}`)
+      .toMatch(/live at an unclean exit/);
+    // The record was made before the registration hid the login, and
+    // nothing wrote it again but the hide itself: a restore that had to
+    // take the host from the hiding rules says so.
+    const fromRules = await persistLine(since, ['bouncer_persist: the record of', `(session ${sess})`], 3000);
+    expect.soft(fromRules, 'the hide at registration was written: the record held the hidden host').toBe('');
+    const s = await restoredShowsTheHiddenHost(acct, rp.nick, sess, before, real);
+    await bouncerDisableHold(s);
+  }, 300_000);
 
 });
