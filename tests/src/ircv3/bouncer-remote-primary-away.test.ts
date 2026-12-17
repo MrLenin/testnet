@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import {
   RawSocketClient,
   createRawSocketClient,
@@ -28,6 +28,7 @@ import {
   type IRCMessage,
 } from '../helpers/index.js';
 import { leafAddress } from '../helpers/webhook-post';
+import { hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -81,8 +82,9 @@ const RUN_SPLIT = process.env.RUN_RESTART_TESTS === '1';
  * away and back (B-4..B-7, B-5b, B-5c, B-9, behind RUN_RESTART_TESTS=1, run
  * alone).
  *
- * The bed's multi profile also links hub2 (an older third fork server) to
- * the hub; the prod graph has two fork servers, so hub2 must not be linked.
+ * The bed's multi profile also links hub2 (a third fork server) to the
+ * hub; the prod graph has two fork servers, so the file stops hub2 while
+ * it runs (and starts it again only if it stopped it).
  */
 
 /** The 301 text `c`'s WHOIS shows for `nick`, or null when it shows none. */
@@ -189,6 +191,10 @@ const HUB = { host: PRIMARY_SERVER.host, port: PRIMARY_SERVER.port };
 
 describe('bouncer: the server holding the primary decides the session\'s away state', () => {
   const clients: RawSocketClient[] = [];
+  let hub2Stopped = false;
+
+  beforeAll(() => { hub2Stopped = hub2Away(); }, 60_000);
+  afterAll(async () => { await hub2Back(hub2Stopped); }, 300_000);
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
   const accounts: { account: string; password: string }[] = [];

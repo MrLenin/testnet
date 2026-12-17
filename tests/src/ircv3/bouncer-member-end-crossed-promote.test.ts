@@ -679,7 +679,7 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
 
   /**
    * Design test 4 (trigger (c)): E and A are P's devices on the leaf, E the
-   * more recently active (the hub promotes E when P quits). A ends the
+   * later to attach (the hub promotes E when P quits). A ends the
    * session (O) 200 ms before P's QUIT, leaf->hub delayed 1.5 s. The hub
    * returns the end; the leaf ends the session: E, its primary there,
    * carries on outside it; A, a device, ends with it.
@@ -690,10 +690,12 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     const hubZ0 = await stableCounters(hubOp);
     const leafZ0 = await stableCounters(leafOp);
     const X = uniqueNick('xpc');
-    const { p, devices: [e, a], sess } = await liveWithLeafDevices(account, password, X, 2);
-    // E's activity is the latest the hub knows: the hub promotes E. A
-    // connection's activity is its last message (IDLE_FROM_MSG), told to
-    // the other servers by BX U la= (an unknown target: nobody hears it).
+    // E attaches last, more than a second after A: its clock is the
+    // latest the hub knows, so the hub promotes E. A device's attach
+    // states its clock (BX U la=) and counts as told (since 2026-12-05),
+    // so its message below, inside the quiet period, tells the hub
+    // nothing: the attach order alone ranks the two.
+    const { p, devices: [a, e], sess } = await liveWithLeafDevices(account, password, X, 2);
     e.send('PRIVMSG w3t12c4-nobody :activity');
     await sleep(1500);
 

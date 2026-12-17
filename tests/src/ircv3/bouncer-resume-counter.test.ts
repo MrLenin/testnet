@@ -12,7 +12,7 @@ import {
   type BouncerInfo,
 } from '../helpers/index.js';
 import { HUB, LEAF, acrossLeafSplit, operOn, sleep } from '../helpers/chathistory-bed.js';
-import { assertBedLinks } from '../helpers/bed-control.js';
+import { assertBedLinks, hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 /**
  * Bouncer accounting: connects counter increments on each new attach.
@@ -35,6 +35,9 @@ import { assertBedLinks } from '../helpers/bed-control.js';
  * And the count is the session's on every server: a server that was
  * split away while the session was resumed is told the count when it
  * links again, so a device that attaches there adds to the real figure.
+ * When each side of a split kept a primary of the session and counted on
+ * its own, the sides say their figures to each other at the merge and
+ * every server ends on the larger one.
  */
 
 /** The reading of a live session, or a failure that says what came back. */
@@ -252,6 +255,73 @@ describe('Bouncer connects counter via BOUNCER INFO', () => {
     oneMore(await liveInfo(device, 'the device, on the leaf'), before, 'the device, on the leaf');
     oneMore(await infoAt(resumed!, before.connects! + 1, 'the primary, on the hub'), before, 'the primary, on the hub');
   }, 240_000);
+
+  it('after a split in which each side kept a primary, every server ends on the larger count', async () => {
+    const account = await getTestAccount();
+    poolAccounts.push(account.account);
+    // Two fork servers, as the sibling split files have it: with hub2
+    // linked, it meets both primaries under one nick at the relink and
+    // KILLs them by the classic collision rules, which ends the session
+    // before any count is compared (the three-fork audit's 0.1, open).
+    // hub2 is away for this case alone and back before the next.
+    const hub2Stopped = hub2Away();
+    let hub: BouncerInfo;
+    let leaf: BouncerInfo;
+    try {
+    const hubOp = await operOn(HUB);
+    opers.push(hubOp);
+    const nick = uniqueNick('hcs');
+
+    const { client: primary } = await createSaslBouncerClient(
+      account.account, account.password, { nick },
+    );
+    clients.push(primary);
+    expect(await bouncerEnableHold(primary), 'the primary turns hold on').toBe(true);
+    const { client: device } = await createSaslBouncerClient(
+      account.account, account.password,
+      { host: LEAF.host, port: LEAF.port, nick: uniqueNick('hcd') },
+    );
+    clients.push(device);
+    const atStart = await infoAt(primary, 2, 'the primary, with its device on the leaf');
+    expect(atStart.connects, 'setup: the primary and its device').toBe(2);
+
+    // The hub keeps the primary; the leaf, which lost it, makes its device
+    // the session's primary there.  Each side then counts on its own: two
+    // more devices on the hub, one on the leaf.
+    try {
+      await acrossLeafSplit(hubOp, async () => {
+        for (const n of ['hc1', 'hc2']) {
+          const { client } = await createSaslBouncerClient(
+            account.account, account.password, { nick: uniqueNick(n) },
+          );
+          clients.push(client);
+        }
+        const { client } = await createSaslBouncerClient(
+          account.account, account.password,
+          { host: LEAF.host, port: LEAF.port, nick: uniqueNick('hc3') },
+        );
+        clients.push(client);
+        const hubSide = await infoAt(primary, 4, 'the hub side, during the split');
+        expect(hubSide.connects, 'setup: the hub counted its two devices').toBe(4);
+        const leafSide = await infoAt(device, 3, 'the leaf side, during the split');
+        expect(leafSide.connects, 'setup: the leaf counted its one device').toBe(3);
+      });
+    } finally {
+      await assertBedLinks();
+    }
+
+    // One session again: every connection, on either server, reads the
+    // larger count and the hold earned from it.
+    hub = await infoAt(primary, 4, 'the hub, after the merge');
+    leaf = await infoAt(device, 4, 'the leaf, after the merge');
+    } finally {
+      await hub2Back(hub2Stopped);
+    }
+    expect(hub.connects, `the hub keeps its count (${hub.raw})`).toBe(4);
+    expect(leaf.sessionId, 'the leaf: the same session').toBe(hub.sessionId);
+    expect(leaf.connects, `the leaf took the hub's larger count (${leaf.raw})`).toBe(4);
+    expect(leaf.holdTime, `the leaf shows the hub's hold (${leaf.raw})`).toBe(hub.holdTime);
+  }, 600_000);
 
   it('a connected client that joins the session by turning hold on counts as a device does', async () => {
     const account = await getTestAccount();

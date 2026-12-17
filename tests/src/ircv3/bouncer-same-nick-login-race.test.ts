@@ -320,8 +320,12 @@ describe('bouncer: a same-nick login race on the hub and the leaf makes one sess
 
     const mH = h.allParsedLines.length;
     const mJ = j.allParsedLines.length;
-    const r = await reply(j, 'PERSISTENCE SET OFF', x => / PERSISTENCE SET /.test(x) || / FAIL PERSISTENCE /.test(x));
-    expect(r, 'the leaf took the PERSISTENCE SET OFF').toMatch(/PERSISTENCE SET OFF/);
+    // A SET is answered with the STATUS. The fork's `PERSISTENCE SET OFF`
+    // line before it goes only to a connection with
+    // evilnet.github.io/persistence (since 2026-11-17), which the race's
+    // logins do not ask for.
+    const r = await reply(j, 'PERSISTENCE SET OFF', x => / PERSISTENCE STATUS /.test(x) || / FAIL PERSISTENCE /.test(x));
+    expect(r, 'the leaf took the PERSISTENCE SET OFF').toMatch(/ PERSISTENCE STATUS OFF OFF/);
 
     expect(await errorLine(j, mJ, 8000), "J, the leaf's device, ended with the session").toMatch(/Bouncer session ended/);
     bouncers.splice(bouncers.indexOf(j), 1);

@@ -420,7 +420,7 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
    *
    * Now A1 follows P2 too, and the hub announces it (BX C): the leaf files
    * it as P2's alias, its PRIVMSG reaches the slot under P2's face, and,
-   * when P2 quits, A1 -- the session's most recently active device -- is
+   * when P2 quits, A1 -- the device with the latest clock the leaf was told -- is
    * promoted with no QUIT on the slot.
    *
    * W3 12c-2a: the slot renumbers P1's face to P2 in the channel P1 was
@@ -494,7 +494,12 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       p1num = (await check(hubOper, X)).primary?.numeric ?? '';
       expect(p1num, "P1 is the hub session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
 
-      // A1, a second login on the hub: P1's device.
+      // A1, a second login on the hub: P1's device. More than a second
+      // after P1: the leaf ranks the two by the clocks the hub states for
+      // them at the merge (their logins: A1's message below, inside the
+      // quiet period after its attach, is not told), and a tie goes to the
+      // older connection, P1.
+      await sleep(1100);
       const ra = await createSaslBouncerClient(account, password, { nick: uniqueNick('se'), extraCaps: ['chghost'] });
       a1 = ra.client;
       bouncers.push(a1);
@@ -601,8 +606,9 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(naming(quiet.slice(swapAt + 1), p1num), "nothing names P1's numeric on the slot after the swap").toEqual([]);
     expect.soft(naming(quiet.slice(swapAt + 1), a1num), "nothing names A1's numeric on the slot after the swap").toEqual([]);
 
-    // P2 quits: the leaf promotes the session's most recently active
-    // device, A1 (it just spoke), and the slot renumbers X to it -- no QUIT.
+    // P2 quits: the leaf promotes the device with the latest clock it
+    // was told, A1 (the later login), and the slot renumbers X to it -- no
+    // QUIT.
     const obs2 = slotObs.allParsedLines.length;
     const mA2 = a1.allParsedLines.length;
     const m12 = p1.allParsedLines.length;
@@ -714,6 +720,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect(await bouncerEnableHold(p1)).toBe(true);
       p1num = (await check(leafOper, X)).primary?.numeric ?? '';
       expect(p1num, "P1 is the leaf session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
+      // A1 attaches in a later second than P1 registered: its clock is then
+      // the later of the two the hub is told at the merge (a tie goes to
+      // the older connection, P1).
+      await sleep(1100);
       const ra = await createSaslBouncerClient(account, password,
         { host: leafHost, port: leafPort, nick: uniqueNick('ss'), extraCaps: ['chghost'] });
       a1 = ra.client;
@@ -791,8 +801,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
 
-    // A1 speaks (the most active device), then P2 quits: A1 is promoted,
-    // and is a real member of the channel, with the op, everywhere.
+    // A1 speaks, then P2 quits: A1 -- the device with the latest clock the
+    // hub was told (its attach; a first message inside the quiet period
+    // after an attach is not told again) -- is promoted, and is a real
+    // member of the channel, with the op, everywhere.
     a1.send(`PRIVMSG ${chan} :w3sr-${Date.now()}`);
     await sleep(1000);
     const mA2 = a1.allParsedLines.length;

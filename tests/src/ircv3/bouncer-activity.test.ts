@@ -77,8 +77,15 @@ describe('bouncer per-connection activity', () => {
   const clients: (X3Client | RawSocketClient)[] = [];
   const poolAccounts: string[] = [];
   const track = <T extends X3Client | RawSocketClient>(c: T): T => { clients.push(c); return c; };
+  /** The client whose account carries this file's webpush idle override. */
+  let idleOverrideOwner: X3Client | RawSocketClient | null = null;
 
   afterEach(async () => {
+    if (idleOverrideOwner) {
+      try { idleOverrideOwner.send('METADATA * SET draft/webpush/idle'); } catch { /* gone */ }
+      await new Promise(r => setTimeout(r, 300));
+      idleOverrideOwner = null;
+    }
     for (const c of clients) {
       try { await bouncerDisableHold(c as X3Client); } catch { /* */ }
       try { c.send('QUIT'); } catch { /* */ }
@@ -94,11 +101,24 @@ describe('bouncer per-connection activity', () => {
     if (acc.fromPool) poolAccounts.push(acc.account);
     const chan = uniqueChannel('act');
 
-    const p = await createBouncerClient(acc.account, acc.password, { nick: uniqueNick('actp') });
+    const p = await createBouncerClient(acc.account, acc.password, {
+      nick: uniqueNick('actp'), extraCaps: ['batch', 'draft/metadata-2'],
+    });
     track(p.client);
     const nick = p.nick;
     p.client.send(`JOIN ${chan}`);
     await new Promise(r => setTimeout(r, 1000));
+    // A device's attach states its clock and counts as told (since
+    // 2026-12-05), so its message inside the quiet period sends nothing.
+    // The quiet period is 300 s or half the account's webpush idle window:
+    // a window of 10 s (account metadata, so the same on both servers)
+    // makes it 5 s, and the 8 s of quiet below is past it.
+    idleOverrideOwner = p.client;   // cleared in afterEach
+    p.client.send('METADATA * SET draft/webpush/idle :10');
+    // An unchanged value (a pool account that kept it) is not echoed.
+    await p.client.waitForParsedLine(
+      m => (m.command === 'METADATA' && m.params[1] === 'draft/webpush/idle') || m.command === 'FAIL', 2000)
+      .catch(() => undefined);
 
     // Alias on the SECOND server.
     const a = await createSaslBouncerClient(acc.account, acc.password, {
@@ -116,7 +136,8 @@ describe('bouncer per-connection activity', () => {
     const remoteBefore = before.find(c => c.role === 'Alias' && !c.server.startsWith('testnet'));
     expect(remoteBefore, 'remote alias missing from CHECK').toBeTruthy();
 
-    // The remote alias speaks: its first message after quiet puts la= on the wire.
+    // The remote alias speaks: its first message after the quiet period
+    // (5 s here, counted from its attach) puts la= on the wire.
     a.client.send(`PRIVMSG ${chan} :active on the leaf`);
     await new Promise(r => setTimeout(r, 2500));
 
