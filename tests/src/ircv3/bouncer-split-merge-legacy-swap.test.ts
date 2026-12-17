@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import * as tls from 'node:tls';
 import {
   RawSocketClient,
@@ -43,6 +43,7 @@ import {
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 import { CH_CAPS, tagOf } from '../helpers/chathistory-bed.js';
+import { hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -83,9 +84,14 @@ const introNumeric = (line: string): string => {
  * The prod graph has exactly two fork servers. The bed's multi profile
  * also links hub2 (the crdt-mesh tree's hub, IRCv3-aware) to the hub; it
  * hears the leaf user's N like any aware link, is not part of the merge,
- * and collides the nick the classic way, so the case takes hub2 off the
- * hub while it runs (hub2 retries its autoconnect only every 5 minutes)
- * and links it back afterwards.
+ * and collides the nick the classic way (two fresh logins carry two
+ * session ids, which the same-link successor rule does not cover), so
+ * hub2's container is stopped while this file runs and started again at
+ * the end, as the sibling bouncer files do.  A SQUIT alone does not keep
+ * it away: the bed relinks it within 30 to 60 seconds (the server class's
+ * connectfreq, CONNECTFREQUENCY 60), and a relink between a case's last
+ * check and its counter read added a server and failed the counters.
+ * dropHub2() stays for a run on a bed whose hub2 could not be stopped.
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 
@@ -253,6 +259,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
   const bouncers: RawSocketClient[] = [];
   const pool: string[] = [];
   let hub2WasLinked = false;
+  let hub2Stopped = false;
+
+  beforeAll(() => { hub2Stopped = hub2Away(); }, 60_000);
+  afterAll(async () => { await hub2Back(hub2Stopped); }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {
@@ -495,10 +505,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
       expect(p1num, "P1 is the hub session's primary").toMatch(/^[A-Za-z0-9[\]]{5}$/);
 
       // A1, a second login on the hub: P1's device. More than a second
-      // after P1: the leaf ranks the two by the clocks the hub states for
-      // them at the merge (their logins: A1's message below, inside the
-      // quiet period after its attach, is not told), and a tie goes to the
-      // older connection, P1.
+      // after P1, so A1's clock is the later one by every way the leaf
+      // learns it: the hub states both logins at the merge, and A1's
+      // message below (a device's first message after its attach) is told
+      // at once. A tie would go to the older connection, P1.
       await sleep(1100);
       const ra = await createSaslBouncerClient(account, password, { nick: uniqueNick('se'), extraCaps: ['chghost'] });
       a1 = ra.client;
@@ -607,8 +617,8 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(naming(quiet.slice(swapAt + 1), a1num), "nothing names A1's numeric on the slot after the swap").toEqual([]);
 
     // P2 quits: the leaf promotes the device with the latest clock it
-    // was told, A1 (the later login), and the slot renumbers X to it -- no
-    // QUIT.
+    // was told, A1 (the later login, and the one that spoke last), and the
+    // slot renumbers X to it -- no QUIT.
     const obs2 = slotObs.allParsedLines.length;
     const mA2 = a1.allParsedLines.length;
     const m12 = p1.allParsedLines.length;
@@ -801,10 +811,10 @@ describe('bouncer: a lost same-nick merge swaps the legacy face', () => {
     expect.soft(await recountDrift(hubOper), "the hub's recount after the merge").toEqual(NO_DRIFT);
     expect.soft(await recountDrift(leafOper), "the leaf's recount after the merge").toEqual(NO_DRIFT);
 
-    // A1 speaks, then P2 quits: A1 -- the device with the latest clock the
-    // hub was told (its attach; a first message inside the quiet period
-    // after an attach is not told again) -- is promoted, and is a real
-    // member of the channel, with the op, everywhere.
+    // A1 speaks, then P2 quits: A1 -- the device with the latest clock
+    // told (the later attach, and a device's first message after its
+    // attach is told at once) -- is promoted, and is a real member of the
+    // channel, with the op, everywhere.
     a1.send(`PRIVMSG ${chan} :w3sr-${Date.now()}`);
     await sleep(1000);
     const mA2 = a1.allParsedLines.length;

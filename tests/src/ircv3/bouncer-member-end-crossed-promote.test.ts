@@ -690,11 +690,11 @@ describe("bouncer: a member's end that crosses a promote is returned once to the
     const hubZ0 = await stableCounters(hubOp);
     const leafZ0 = await stableCounters(leafOp);
     const X = uniqueNick('xpc');
-    // E attaches last, more than a second after A: its clock is the
-    // latest the hub knows, so the hub promotes E. A device's attach
-    // states its clock (BX U la=) and counts as told (since 2026-12-05),
-    // so its message below, inside the quiet period, tells the hub
-    // nothing: the attach order alone ranks the two.
+    // E attaches last, more than a second after A, and then speaks: its
+    // clock is the latest the hub knows, so the hub promotes E. A
+    // device's attach states its clock (BX U la=), and its first message
+    // after the attach (below) is told at once, so E is the latest by
+    // attach order and by who spoke last alike.
     const { p, devices: [a, e], sess } = await liveWithLeafDevices(account, password, X, 2);
     e.send('PRIVMSG w3t12c4-nobody :activity');
     await sleep(1500);

@@ -12,7 +12,7 @@ import {
   type BouncerInfo,
 } from '../helpers/index.js';
 import { HUB, LEAF, acrossLeafSplit, operOn, sleep } from '../helpers/chathistory-bed.js';
-import { assertBedLinks, hub2Away, hub2Back } from '../helpers/bed-control.js';
+import { assertBedLinks } from '../helpers/bed-control.js';
 
 /**
  * Bouncer accounting: connects counter increments on each new attach.
@@ -259,15 +259,11 @@ describe('Bouncer connects counter via BOUNCER INFO', () => {
   it('after a split in which each side kept a primary, every server ends on the larger count', async () => {
     const account = await getTestAccount();
     poolAccounts.push(account.account);
-    // Two fork servers, as the sibling split files have it: with hub2
-    // linked, it meets both primaries under one nick at the relink and
-    // KILLs them by the classic collision rules, which ends the session
-    // before any count is compared (the three-fork audit's 0.1, open).
-    // hub2 is away for this case alone and back before the next.
-    const hub2Stopped = hub2Away();
-    let hub: BouncerInfo;
-    let leaf: BouncerInfo;
-    try {
+    // hub2, a third fork server, stays linked: at the relink it hears the
+    // leaf primary's N while it holds the hub's under the same nick, and
+    // follows the hub's merge of the two (the same-link successor rule).
+    // It used to collide them by the classic rules and KILL, which ended
+    // the session on every server before any count was compared.
     const hubOp = await operOn(HUB);
     opers.push(hubOp);
     const nick = uniqueNick('hcs');
@@ -312,11 +308,8 @@ describe('Bouncer connects counter via BOUNCER INFO', () => {
 
     // One session again: every connection, on either server, reads the
     // larger count and the hold earned from it.
-    hub = await infoAt(primary, 4, 'the hub, after the merge');
-    leaf = await infoAt(device, 4, 'the leaf, after the merge');
-    } finally {
-      await hub2Back(hub2Stopped);
-    }
+    const hub = await infoAt(primary, 4, 'the hub, after the merge');
+    const leaf = await infoAt(device, 4, 'the leaf, after the merge');
     expect(hub.connects, `the hub keeps its count (${hub.raw})`).toBe(4);
     expect(leaf.sessionId, 'the leaf: the same session').toBe(hub.sessionId);
     expect(leaf.connects, `the leaf took the hub's larger count (${leaf.raw})`).toBe(4);
