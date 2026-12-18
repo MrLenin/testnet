@@ -384,6 +384,8 @@ The settings the 2026-12-16 fork landing (tip 19eadfde) added or changed, and th
 
 **P10 Message Tags**: When enabled, Nefarious includes IRCv3 message tags (msgid, time, etc.) in P10 server-to-server messages. This allows services like X3 to receive and process message metadata. Disabled by default for compatibility with older P10 implementations.
 
+**SERVER flags tied to it (fork `e3b85a34`)**: a fork server announces the SERVER flag letters `H` (bouncer hold marks) and `K` (the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither) only while `P10_MESSAGE_TAGS` is on; a runtime change takes effect when the link is made again. While any fork server a server knows of announces no `K` (this setting off there, or an older build), that server declines no N between two such clients and the classic collision rules decide (at one nick timestamp both clients end). Keep the setting on, and the same, on every fork server.
+
 ### GitSync Configuration
 
 Native git-based configuration distribution using libgit2, replacing the shell-based `gitsync.sh` script. Now standard in `ircv3.2-upgrade`.

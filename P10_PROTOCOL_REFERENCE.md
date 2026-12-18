@@ -2547,6 +2547,17 @@ Emitted by the server that held a session's ghost when another server's `N` intr
 
 Full detail: `nefarious/.claude/skills/p10-protocol/SKILL.md`, "Bouncer rebind told: `BX B`".
 
+**SERVER flag `K` — relay rules** (fork `e3b85a34`, December 2026; `FLAG_RELAY_RULES`). No line changes with it; it is one more letter in the SERVER flags word (`+[h]6[o]vF[H]NS[K]`).
+
+- **Meaning:** the server follows the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither: it follows the N a yielding server relays with no hold mark at one nick timestamp, where a server without the rules answers with a KILL.
+- **Announced** in a server's own SERVER line only while `P10_MESSAGE_TAGS` is on, as `H` is: a relayed N is followed by the session id on it (`,S`), and a server with the tags off sends none (it still reads a region it is sent). One writer for a server's own letters, `server_own_flags()`.
+- **Relayed** with another server's SERVER line by a server that knows the letter. An older fork server never repeats it, so every server behind such a hop is seen with `F` and without `K`. A legacy server repeats no fork letter, so a fork server behind one is seen as a legacy server and is not counted; X3 only tests that the flags word starts with `+`.
+- **Read in one place:** a server between two copies declines an N only while every server it knows of that announces `F` announces `K` too (the server tree as it is at that N; a server whose SERVER line has not been read yet is not in it). Otherwise the classic collision rules decide, as before the letter existed (at one nick timestamp both clients end).
+- **Runtime change** of `P10_MESSAGE_TAGS`: the link must be made again for the letter to follow, as for `H`.
+- **Sunset:** when no fork build before it is left, the check goes first and the letter one release later.
+
+Full detail: `nefarious/.claude/skills/p10-protocol/SKILL.md` (SERVER flag `K`) and `nefarious/.claude/skills/bouncer-architecture/SKILL.md` ("A server between two copies declines the N its client keeps against").
+
 **Nick Sync (N)** — alias nick change:
 ```
 [SERVER] BX N [PRIMARY_NUMERIC] [NEW_NICK] [TS]
