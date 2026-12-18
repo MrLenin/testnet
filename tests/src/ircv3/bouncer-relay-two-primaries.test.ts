@@ -1,0 +1,916 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import {
+  RawSocketClient,
+  getTestAccount,
+  releaseTestAccount,
+  uniqueNick,
+  uniqueChannel,
+  createSaslBouncerClient,
+  bouncerEnableHold,
+  bouncerDisableHold,
+  runCheck,
+  type CheckBouncerState,
+} from '../helpers/index.js';
+import { HUB, operOn, plain, sleep } from '../helpers/chathistory-bed.js';
+import { assertBedLinks, HUB2_CONTAINER, run } from '../helpers/bed-control.js';
+import { SERVERS, SERVER_NAMES } from '../helpers/multiserver.js';
+import { acrossASplit, waitLink } from '../helpers/topology.js';
+
+/**
+ * Two copies of one session meet at a fork server that stands BETWEEN their
+ * servers (the relay case).
+ *
+ * Bed shape: hub -- hub2 -- { leaf2, leaf3 }, all fork servers.  One
+ * session, one nick X, one session id: its primary P on one leaf and a
+ * device D on the other.  One leaf splits away from hub2; the device's
+ * server, having lost the primary, makes D the session's primary on its
+ * side -- same nick, same nick time, same session id.  At the relink hub2
+ * holds one side's client under X (a remote client behind that leaf's link)
+ * and hears the other leaf's N for X over the other link.
+ *
+ * hub2 hosts neither client and the two came over different links, so the
+ * same-link successor rule does not apply.  One user must come out of it:
+ * nobody is killed, the session keeps one primary on every server, the
+ * other connection (if it is live) is its device, and nobody in a channel
+ * sees the user leave, join or change.
+ *
+ * Two halves, by what the pure verdict says about the client hub2 holds:
+ *
+ *  - it KEEPS (it is live against a held ghost, or of two live primaries
+ *    the one with the lower numeric: leaf2's): hub2 declines the N and the
+ *    arriving client's own server yields.  The relay rule; these cases
+ *    pass.
+ *  - it does NOT keep: hub2 would have to hold both clients until the
+ *    server of the one it has yields.  Not built (ship 2b); the classic
+ *    rules still end the session.  Those cases are `it.fails`: they turn
+ *    red the day the session survives, and the `.fails` comes off then.
+ *
+ * A decline trusts the other server to answer with lines that name the
+ * client hub2 kept, one for each client of its copy.  The last two cases
+ * take that client away before the answer arrives (the link to leaf3 is
+ * delayed for them): its server splits away, or it hands over to a device
+ * of its own while leaf3's copy has two clients.  hub2 must then end what
+ * it can no longer file, or leaf3 keeps a user hub2 never heard of.
+ *
+ * Every case keeps hub2 and the hub linked throughout.
+ *
+ * hub2 declines only while every fork server it knows of announces the
+ * SERVER flag letter `K` (the relay rules; a server announces it only with
+ * P10_MESSAGE_TAGS on).  With one fork server of the bed on an older build,
+ * or with that setting off, hub2 declines nothing: the first two cases then
+ * end the session as the classic rules do and the last two stop at their
+ * setup check.  That is the rule, not a fault of the test.
+ */
+
+type Server = typeof HUB;
+interface Leaf { key: string; server: Server; name: string }
+const LEAF2: Leaf = { key: 'leaf2', server: SERVERS.leaf2, name: SERVER_NAMES.leaf2 };
+const LEAF3: Leaf = { key: 'leaf3', server: SERVERS.leaf3, name: SERVER_NAMES.leaf3 };
+
+/** Every fork server on the bed, by the name its reading is reported under. */
+const FORK_SERVERS: Record<string, Server> = {
+  hub: HUB,
+  leaf1: SERVERS.leaf1,
+  hub2: SERVERS.hub2,
+  leaf2: SERVERS.leaf2,
+  leaf3: SERVERS.leaf3,
+  leaf4: SERVERS.leaf4,
+  leaf5: SERVERS.leaf5,
+};
+
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** runCheck() on a clean wait buffer; a server that no longer has the nick is a reading too. */
+async function check(op: RawSocketClient, nick: string): Promise<CheckBouncerState> {
+  op.clearRawBuffer();
+  try {
+    return await runCheck(op, nick, 15_000);
+  } catch (err) {
+    return { aliases: [], faces: [], rawLines: [(err as Error).message] };
+  } finally {
+    op.clearRawBuffer();
+  }
+}
+
+/** The lines that end a connection or say it was killed: ERROR, or a KILL of `nick`. */
+function ended(lines: string[], nick: string): string[] {
+  return lines.filter(l => /^ERROR /.test(l)
+    || new RegExp(`^(?:@\\S+ )?:\\S+ KILL ${reEscape(nick)} `, 'i').test(l));
+}
+
+/**
+ * What a channel-mate was shown of `nick`: every JOIN, PART, QUIT, NICK,
+ * KICK, KILL or MODE line that `nick` sent or that names it.
+ */
+function shownOf(lines: string[], nick: string): string[] {
+  const want = nick.toLowerCase();
+  return lines.filter((raw) => {
+    const line = raw.replace(/^@\S+ /, '');
+    if (!line.startsWith(':')) return false;
+    const head = line.split(' :')[0].split(' ');
+    const source = head[0].slice(1).split('!')[0].toLowerCase();
+    const command = (head[1] ?? '').toUpperCase();
+    if (!['JOIN', 'PART', 'QUIT', 'NICK', 'KICK', 'KILL', 'MODE'].includes(command)) return false;
+    return source === want || head.slice(2).some(p => p.toLowerCase() === want);
+  });
+}
+
+/** Whether `c` answers a PING within 8 s. */
+async function answers(c: RawSocketClient, token: string): Promise<boolean> {
+  c.send(`PING :${token}`);
+  try {
+    await c.waitForParsedLine(
+      m => m.command === 'PONG' && (m.params[m.params.length - 1] ?? '') === token, 8000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** JOIN `chan` and wait for the server's own JOIN line. */
+async function join(c: RawSocketClient, chan: string): Promise<void> {
+  c.send(`JOIN ${chan}`);
+  await c.waitForParsedLine(m => m.command === 'JOIN'
+    && (m.params[0] ?? '').toLowerCase() === chan.toLowerCase(), 10_000);
+}
+
+/** The server lines hub2 parsed since `sinceIso` that name one of `numerics`, for a failure's message. */
+function hub2Heard(sinceIso: string, numerics: string[]): string[] {
+  const r = spawnSync('docker', ['logs', '--since', sinceIso, HUB2_CONTAINER],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const marker = 'Server Parsing: ';
+  const wanted = numerics.filter(Boolean);
+  const out: string[] = [];
+  for (const chunk of [r.stdout ?? '', r.stderr ?? '']) {
+    for (const line of chunk.split('\n')) {
+      const i = line.indexOf(marker);
+      if (i < 0) continue;
+      const text = line.slice(i + marker.length);
+      if (wanted.some(n => text.includes(n))) out.push(text.slice(0, 170));
+    }
+  }
+  return out.slice(0, 40);
+}
+
+/** One server's reading of the session: "primary <numeric> + devices <numerics>", or what CHECK said instead. */
+function reading(st: CheckBouncerState): string {
+  if (!st.primary) return `no primary (${st.rawLines.slice(0, 2).join(' | ').slice(0, 120)})`;
+  return `primary ${st.primary.numeric} + devices ${st.aliases.map(a => a.numeric).sort().join(',') || 'none'}`;
+}
+
+/** Whether CHECK shows the session held. */
+const holding = (st: CheckBouncerState): boolean =>
+  st.rawLines.some(l => /BouncerSession::\s+\S+\s+HOLDING\b/.test(l));
+
+/** A session's two connections after a split and relink, and what was watching. */
+interface Scene {
+  X: string;
+  ops: Record<string, RawSocketClient>;
+  p: RawSocketClient;
+  d: RawSocketClient;
+  /** The primary's numeric before the split. */
+  pNum: string;
+  /** The device's numeric, the primary on its own side of the split. */
+  dNum: string;
+  /** Line counts taken on the split network, once both sides had settled. */
+  mark: { p: number; d: number; onHub2: number; onHub: number };
+  onHub2: RawSocketClient;
+  onHub: RawSocketClient;
+  sinceIso: string;
+}
+
+describe('bouncer: two copies of one session meet at a fork server between their servers', () => {
+  const clients: RawSocketClient[] = [];
+  const bouncers: RawSocketClient[] = [];
+  const pool: string[] = [];
+  const used: { account: string; password: string }[] = [];
+
+  afterEach(async () => {
+    for (const c of bouncers) {
+      try { await bouncerDisableHold(c); } catch { /* gone */ }
+    }
+    for (const c of [...bouncers, ...clients]) {
+      try { c.send('QUIT'); } catch { /* gone */ }
+      try { c.close(); } catch { /* closed */ }
+    }
+    await sleep(500);
+    bouncers.length = 0;
+    clients.length = 0;
+    // A killed connection could not turn hold off: a fresh login does, so
+    // the account is not handed back with a held session.
+    for (const a of used) {
+      try {
+        const { client } = await createSaslBouncerClient(a.account, a.password, { nick: uniqueNick('rc') });
+        try { await bouncerDisableHold(client); } catch { /* no session */ }
+        client.send('QUIT');
+        client.close();
+      } catch { /* best effort */ }
+    }
+    used.length = 0;
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+    // A split must never leave a leaf (or anything else) off the bed.
+    await assertBedLinks();
+  });
+
+  /** A pool account, released after the case. */
+  async function account(): Promise<{ account: string; password: string }> {
+    const a = await getTestAccount();
+    if (a.fromPool) pool.push(a.account);
+    used.push({ account: a.account, password: a.password });
+    return a;
+  }
+
+  /**
+   * One session with its primary P on `primaryOn` (hold on, in a channel)
+   * and its device D on `deviceOn`, an oper on every fork server, and a
+   * channel-mate on hub2 and on the hub.  Nothing is split yet.
+   */
+  async function oneSession(tag: string, primaryOn: Leaf, deviceOn: Leaf): Promise<Scene> {
+    const X = uniqueNick(tag);
+    const chan = uniqueChannel(tag);
+    const ops: Record<string, RawSocketClient> = {};
+    for (const [name, server] of Object.entries(FORK_SERVERS)) {
+      ops[name] = await operOn(server);
+      clients.push(ops[name]);
+    }
+    const acc = await account();
+    const { client: p } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: primaryOn.server.host, port: primaryOn.server.port, nick: X });
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'setup: P turns hold on').toBe(true);
+    await join(p, chan);
+    // D logs in only once its server knows P's session: two logins inside
+    // one propagation delay start two sessions, which is another problem.
+    const known = Date.now() + 15_000;
+    let seen = await check(ops[deviceOn.key], X);
+    while (seen.primary?.locality !== 'remote' && Date.now() < known) {
+      await sleep(500);
+      seen = await check(ops[deviceOn.key], X);
+    }
+    expect(seen.primary?.locality, `setup: ${deviceOn.key} knows P's session (${reading(seen)})`).toBe('remote');
+    const { client: d } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: deviceOn.server.host, port: deviceOn.server.port, nick: uniqueNick('rd') });
+    bouncers.push(d);
+    await sleep(1500);
+    const before = await check(ops.hub2, X);
+    expect(before.primary?.locality, `setup: hub2 has P, a remote user, as the primary (${reading(before)})`)
+      .toBe('remote');
+    expect(before.aliases, `setup: hub2 knows one device, ${deviceOn.key}'s`).toHaveLength(1);
+    const pNum = before.primary?.numeric ?? '';
+
+    const onHub2 = await plain(SERVERS.hub2, 'r2', ['multi-prefix']);
+    const onHub = await plain(HUB, 'r1', ['multi-prefix']);
+    clients.push(onHub2, onHub);
+    await join(onHub2, chan);
+    await join(onHub, chan);
+
+    return { X, ops, p, d, pNum, dNum: '', mark: { p: 0, d: 0, onHub2: 0, onHub: 0 }, onHub2, onHub, sinceIso: '' };
+  }
+
+  /**
+   * While one leaf is away from hub2: wait until D's server has made D the
+   * session's primary on its side; with `primaryDrops`, P's socket closes
+   * meanwhile, so its server holds a ghost.  Then the marks are taken.
+   */
+  async function onceSplit(s: Scene, primaryOn: Leaf, deviceOn: Leaf, primaryDrops: boolean): Promise<void> {
+    const end = Date.now() + 20_000;
+    for (;;) {
+      const st = await check(s.ops[deviceOn.key], s.X);
+      if (st.primary?.locality === 'local') { s.dNum = st.primary.numeric; break; }
+      if (Date.now() >= end) break;
+      await sleep(1000);
+    }
+    expect(s.dNum, `setup: ${deviceOn.key} made its device the primary of ${s.X}`)
+      .toMatch(/^[A-Za-z0-9[\]]{5}$/);
+    let own = await check(s.ops[primaryOn.key], s.X);
+    expect(own.primary?.locality, `setup: ${primaryOn.key} still has P as its own primary (${reading(own)})`)
+      .toBe('local');
+    if (primaryDrops) {
+      // P's socket drops while the leaf is away: P's server holds the session.
+      s.p.close();
+      const held = Date.now() + 15_000;
+      own = await check(s.ops[primaryOn.key], s.X);
+      while (!holding(own) && Date.now() < held) {
+        await sleep(1000);
+        own = await check(s.ops[primaryOn.key], s.X);
+      }
+      expect(holding(own),
+        `setup: ${primaryOn.key} holds the session (${own.rawLines.filter(l => /BouncerSession/.test(l)).join(' | ')})`)
+        .toBe(true);
+      expect(own.primary?.numeric, `setup: ${primaryOn.key} keeps P's client as the held ghost (${reading(own)})`)
+        .toBe(s.pNum);
+    }
+    // Whatever the split itself showed of X is not the relink's doing.
+    await sleep(1000);
+    s.mark.p = s.p.allLines.length;
+    s.mark.d = s.d.allLines.length;
+    s.mark.onHub2 = s.onHub2.allLines.length;
+    s.mark.onHub = s.onHub.allLines.length;
+    s.sinceIso = new Date().toISOString();
+  }
+
+  /**
+   * oneSession(), then `split` leaves hub2 until D's server has made D the
+   * primary on its side (onceSplit()).  Then the relink.
+   */
+  async function meetAtHub2(tag: string, primaryOn: Leaf, deviceOn: Leaf, split: Leaf,
+                            primaryDrops: boolean): Promise<Scene> {
+    const s = await oneSession(tag, primaryOn, deviceOn);
+    try {
+      await acrossASplit(s.ops.hub2, split.name, () => onceSplit(s, primaryOn, deviceOn, primaryDrops));
+    } finally {
+      await assertBedLinks();
+    }
+    return s;
+  }
+
+  /** Poll (<= `ms`) until `op`'s server has one of `numerics` as primary and the rest as devices. */
+  async function settles(op: RawSocketClient, nick: string, numerics: string[], ms: number):
+    Promise<CheckBouncerState> {
+    const want = [...numerics].sort().join(',');
+    const end = Date.now() + ms;
+    for (;;) {
+      const st = await check(op, nick);
+      const have = [st.primary?.numeric ?? '', ...st.aliases.map(a => a.numeric)].sort().join(',');
+      if ((st.primary && have === want) || Date.now() >= end) return st;
+      await sleep(1000);
+    }
+  }
+
+  /** Every fork server's reading of the session, hub2's first (it gets the long wait). */
+  async function readings(s: Scene, numerics: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    out.hub2 = reading(await settles(s.ops.hub2, s.X, numerics, 25_000));
+    for (const name of Object.keys(FORK_SERVERS)) {
+      if (name !== 'hub2') out[name] = reading(await settles(s.ops[name], s.X, numerics, 10_000));
+    }
+    return out;
+  }
+
+  /** `want` on every fork server. */
+  const everywhere = (want: string): Record<string, string> =>
+    Object.fromEntries(Object.keys(FORK_SERVERS).map(name => [name, want]));
+
+  /**
+   * Both connections were live when the servers met: nobody is killed,
+   * every server has one of the two as the primary and the other as its
+   * device, and the channel saw nothing of it.
+   */
+  async function bothLiveMergeIntoOne(s: Scene): Promise<void> {
+    const both = [s.pNum, s.dNum];
+    const got = await readings(s, both);
+    const heard = (): string => `; hub2 heard: ${JSON.stringify(hub2Heard(s.sinceIso, both))}`;
+
+    expect.soft(ended(s.p.allLines.slice(s.mark.p), s.X), `P was not killed${heard()}`).toEqual([]);
+    expect.soft(ended(s.d.allLines.slice(s.mark.d), s.X), 'D was not killed').toEqual([]);
+    expect.soft(await answers(s.p, 'p-alive'), 'P still answers').toBe(true);
+    expect.soft(await answers(s.d, 'd-alive'), 'D still answers').toBe(true);
+
+    expect.soft(shownOf(s.onHub2.allLines.slice(s.mark.onHub2), s.X),
+      'a channel-mate on hub2 was shown nothing of the user').toEqual([]);
+    expect.soft(shownOf(s.onHub.allLines.slice(s.mark.onHub), s.X),
+      'a channel-mate on the hub was shown nothing of the user').toEqual([]);
+
+    expect([`primary ${s.pNum} + devices ${s.dNum}`, `primary ${s.dNum} + devices ${s.pNum}`],
+      `hub2 has one of the two as the primary and the other as its device${heard()}`).toContain(got.hub2);
+    expect(got, 'every fork server has the same primary and the same device').toEqual(everywhere(got.hub2));
+  }
+
+  /**
+   * P's server held a ghost and D was live when the servers met: D is not
+   * killed, every server has D's client as the only one of the session,
+   * and the channel saw nothing of it.
+   */
+  async function theLiveOneStays(s: Scene): Promise<void> {
+    const got = await readings(s, [s.dNum]);
+    const heard = (): string => `; hub2 heard: ${JSON.stringify(hub2Heard(s.sinceIso, [s.pNum, s.dNum]))}`;
+
+    expect.soft(ended(s.d.allLines.slice(s.mark.d), s.X), `D was not killed${heard()}`).toEqual([]);
+    expect.soft(await answers(s.d, 'd-alive'), 'D still answers').toBe(true);
+
+    expect.soft(shownOf(s.onHub2.allLines.slice(s.mark.onHub2), s.X),
+      'a channel-mate on hub2 was shown nothing of the user').toEqual([]);
+    expect.soft(shownOf(s.onHub.allLines.slice(s.mark.onHub), s.X),
+      'a channel-mate on the hub was shown nothing of the user').toEqual([]);
+
+    // The ghost is gone: no server keeps the old numeric as the user.
+    expect(got, `every fork server has the live client as the only one of the session${heard()}`)
+      .toEqual(everywhere(`primary ${s.dNum} + devices none`));
+  }
+
+  /**
+   * A case the fork fails until hub2 can hold both clients (ship 2b).  Its
+   * setup must work and its verdict must fail: a broken setup is reported
+   * as a failure of the case, not taken for the failure it expects.
+   */
+  function failsUntilTheRelayHoldsBoth(name: string, setup: () => Promise<Scene>,
+                                       verdict: (s: Scene) => Promise<void>): void {
+    it.fails(name, async () => {
+      let scene: Scene;
+      try {
+        scene = await setup();
+      } catch (err) {
+        console.error(`SETUP FAILED, which is not the failure this case expects: ${(err as Error).message}`);
+        return;
+      }
+      await verdict(scene);
+    }, 300_000);
+  }
+
+  // ---- hub2's client keeps: the relay rule -------------------------------
+
+  it('two live primaries, hub2 has the one that keeps: nobody is killed and every server ends with one primary', async () => {
+    // leaf3 splits: hub2 keeps leaf2's P and hears leaf3's N for D.  Of two
+    // live primaries with one nick time the lower numeric keeps: leaf2's.
+    await bothLiveMergeIntoOne(await meetAtHub2('rl', LEAF2, LEAF3, LEAF3, false));
+  }, 300_000);
+
+  it('a live primary at hub2 and a held ghost arriving: the live one stays and no server keeps the ghost', async () => {
+    // P on leaf3, D on leaf2.  leaf3 splits and P's socket drops there, so
+    // leaf3 holds a ghost; leaf2 has made D the live primary.  hub2 has D
+    // and hears leaf3's N for the ghost: live keeps against held.
+    await theLiveOneStays(await meetAtHub2('rh', LEAF3, LEAF2, LEAF3, true));
+  }, 300_000);
+
+  // ---- hub2's client does not keep: waits for ship 2b --------------------
+
+  failsUntilTheRelayHoldsBoth(
+    'two live primaries, hub2 has the one that yields: nobody is killed and every server ends with one primary',
+    // leaf2 splits instead: hub2 keeps leaf3's D and hears leaf2's N for P,
+    // the lower numeric.
+    () => meetAtHub2('rm', LEAF2, LEAF3, LEAF2, false),
+    bothLiveMergeIntoOne);
+
+  failsUntilTheRelayHoldsBoth(
+    'a held ghost at hub2 and a live primary arriving: the live one stays and no server keeps the ghost',
+    // P on leaf2, D on leaf3.  leaf3 splits and makes D the primary; P's
+    // socket drops, so leaf2 holds a ghost that hub2 knows.  hub2 hears
+    // leaf3's N for the live D.
+    () => meetAtHub2('rg', LEAF2, LEAF3, LEAF3, true),
+    theLiveOneStays);
+
+  // ---- the two nick times differ: every server must end with one answer ---
+
+  /** One server's answer to "who is `nick`": the session's primary and devices, or nobody. */
+  const who = (st: CheckBouncerState): string => (st.primary ? reading(st) : 'nobody');
+
+  it('a held ghost behind hub2 and a later login on the leaf that links: every server ends with the same user', async () => {
+    // P on leaf2, no device.  leaf3 splits; P's socket drops, so leaf2
+    // holds a ghost under X with P's nick time.  On leaf3, which no longer
+    // has P, the user logs in again under X: a live client with a NEWER
+    // nick time.  At the relink hub2 has the ghost behind leaf2's link and
+    // hears leaf3's N for the login.
+    //
+    // Which of the two survives is not this case's business.  What it
+    // pins: every fork server ends with the SAME answer, and leaf3 never
+    // ends not knowing a nick that hub2 still has (a leaf in that state
+    // lets a later login under the nick be introduced, and hub2 kills it).
+    //
+    // As run on 2026-12-17, on the build before the relay rule and on the
+    // builds with it: the login on leaf3 starts a session of its own
+    // (leaf3 no longer has P's), so at the relink leaf2 ends its held
+    // session for the login's live one, while hub2 ends the login by the
+    // older nick.  Every server answers "nobody": the user loses both.
+    // This case guards that the servers agree; it does not say that
+    // outcome is right.
+    const X = uniqueNick('rn');
+    const chan = uniqueChannel('rn');
+    const ops: Record<string, RawSocketClient> = {};
+    for (const [name, server] of Object.entries(FORK_SERVERS)) {
+      ops[name] = await operOn(server);
+      clients.push(ops[name]);
+    }
+    const acc = await account();
+    const { client: p } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: LEAF2.server.host, port: LEAF2.server.port, nick: X });
+    bouncers.push(p);
+    expect(await bouncerEnableHold(p), 'setup: P turns hold on').toBe(true);
+    await join(p, chan);
+    const known = Date.now() + 15_000;
+    let seen = await check(ops.leaf3, X);
+    while (seen.primary?.locality !== 'remote' && Date.now() < known) {
+      await sleep(500);
+      seen = await check(ops.leaf3, X);
+    }
+    expect(seen.primary?.locality, `setup: leaf3 knows P's session (${reading(seen)})`).toBe('remote');
+    const pNum = seen.primary?.numeric ?? '';
+
+    let l1: RawSocketClient | undefined;
+    let lNum = '';
+    let sinceIso = '';
+    try {
+      await acrossASplit(ops.hub2, LEAF3.name, async () => {
+        p.close();                           // no QUIT: a dead socket
+        const held = Date.now() + 15_000;
+        let own = await check(ops.leaf2, X);
+        while (!holding(own) && Date.now() < held) {
+          await sleep(1000);
+          own = await check(ops.leaf2, X);
+        }
+        expect(holding(own), `setup: leaf2 holds the session (${reading(own)})`).toBe(true);
+        expect(own.primary?.numeric, 'setup: leaf2 keeps P as the held ghost').toBe(pNum);
+        expect(holding(await check(ops.hub2, X)), 'setup: hub2 knows the session is held').toBe(true);
+        // A nick time is whole seconds: the login's must be later than P's.
+        await sleep(2500);
+        expect(who(await check(ops.leaf3, X)), 'setup: leaf3, split away, no longer has P').toBe('nobody');
+        ({ client: l1 } = await createSaslBouncerClient(acc.account, acc.password,
+          { host: LEAF3.server.host, port: LEAF3.server.port, nick: X }));
+        bouncers.push(l1);
+        const there = await check(ops.leaf3, X);
+        expect(there.primary?.locality, `setup: the login is leaf3's own user under ${X} (${reading(there)})`)
+          .toBe('local');
+        lNum = there.primary?.numeric ?? '';
+        await sleep(1000);
+        sinceIso = new Date().toISOString();
+      });
+    } finally {
+      await assertBedLinks();
+    }
+    const heard = (): string => `; hub2 heard: ${JSON.stringify(hub2Heard(sinceIso, [pNum, lNum]))}`;
+
+    // Let the bursts and whatever each side sends after them settle.
+    await sleep(8000);
+    const after: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) after[name] = who(await check(ops[name], X));
+    // Which outcome it was goes in the run's log: the assertions below
+    // only ask that the servers agree.
+    console.log(`differing nick times, after the relink (ghost ${pNum}, login ${lNum}): ${JSON.stringify(after)}`);
+    expect.soft(after, `after the relink every fork server gives the same answer for ${X}${heard()}`)
+      .toEqual(everywhere(after.hub2));
+    expect.soft(after.leaf3 === 'nobody' && after.hub2 !== 'nobody',
+      `leaf3 does not know a nick that hub2 has (leaf3: ${after.leaf3}; hub2: ${after.hub2})`).toBe(false);
+
+    // The user comes back on leaf3 under the same nick.  It must stay: a
+    // leaf that knows who holds the nick attaches the login to that
+    // session or refuses the nick; one that does not introduces a second
+    // X and hub2 kills it.
+    let l2: RawSocketClient | undefined;
+    try {
+      ({ client: l2 } = await createSaslBouncerClient(acc.account, acc.password,
+        { host: LEAF3.server.host, port: LEAF3.server.port, nick: X }));
+      bouncers.push(l2);
+    } catch (err) {
+      // Refused at registration: nothing was introduced, nothing to kill.
+      console.log(`the next login on leaf3 did not register under ${X}: ${(err as Error).message}`);
+    }
+    if (l2) {
+      await sleep(6000);
+      expect.soft(ended(l2.allLines, X), `the user's next login on leaf3 is not killed${heard()}`).toEqual([]);
+      expect.soft(await answers(l2, 'l2-alive'), "the user's next login on leaf3 still answers").toBe(true);
+    }
+    const later: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) later[name] = who(await check(ops[name], X));
+    expect(later, `with that login every fork server gives the same answer for ${X}${heard()}`)
+      .toEqual(everywhere(later.hub2));
+  }, 300_000);
+
+  // ---- the kept client leaves before the other server has answered -------
+
+  /** An image with tc(8), run in hub2's network namespace to delay one link. */
+  const NET_TOOLS_IMAGE = 'nicolaka/netshoot:latest';
+  const LEAF3_CONTAINER = 'nefarious5';
+  /** How long each packet from hub2 to leaf3 is held back. */
+  const DELAY_MS = 4000;
+
+  /** Run `script` with NET_ADMIN in `container`'s network namespace. */
+  function inNetworkOf(container: string, script: string): { ok: boolean; out: string } {
+    const r = spawnSync('docker', ['run', '--rm', '--cap-add', 'NET_ADMIN', '--net', `container:${container}`,
+      NET_TOOLS_IMAGE, 'sh', '-c', script], { encoding: 'utf8', timeout: 60_000 });
+    return { ok: r.status === 0, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().slice(0, 400) };
+  }
+
+  /** hub2's log lines since `sinceIso` that match `re`. */
+  function hub2Logged(sinceIso: string, re: RegExp): string[] {
+    const r = spawnSync('docker', ['logs', '--since', sinceIso, HUB2_CONTAINER],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return `${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').filter(l => re.test(l)).map(l => l.slice(0, 220));
+  }
+
+  /** Poll hub2's log (<= `ms`) until it has `count` lines matching `re` since `sinceIso`. */
+  async function hub2LoggedAtLeast(sinceIso: string, re: RegExp, count: number, ms: number): Promise<string[]> {
+    const end = Date.now() + ms;
+    for (;;) {
+      const got = hub2Logged(sinceIso, re);
+      if (got.length >= count || Date.now() >= end) return got;
+      await sleep(1000);
+    }
+  }
+
+  /** The nick `c` registered under, from its 001. */
+  function nickOf(c: RawSocketClient): string {
+    for (const l of c.allLines) {
+      const m = /^(?:@\S+ )?:\S+ 001 (\S+) /.exec(l);
+      if (m) return m[1];
+    }
+    return '';
+  }
+
+  /**
+   * Wait (<= `ms`) until `to`'s server has read everything `from`'s server
+   * had queued for it when this was called: a line from one oper to the
+   * other travels the same link, behind all of it.
+   */
+  async function readUpTo(from: RawSocketClient, to: RawSocketClient, ms: number): Promise<boolean> {
+    const nick = nickOf(to);
+    if (!nick) return false;
+    const token = `read-up-to-${Date.now().toString(36)}`;
+    const start = to.allLines.length;
+    from.send(`PRIVMSG ${nick} :${token}`);
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (to.allLines.slice(start).some(l => l.includes(token))) return true;
+      await sleep(200);
+    }
+    return false;
+  }
+
+  /**
+   * Each named server's answer for the session's nick, read again (<= `ms`)
+   * until all of them give hub2's: what one server did on a line takes a
+   * moment to reach the others.  `names` includes hub2.
+   */
+  async function onceAgreed(s: Scene, names: string[], ms: number): Promise<Record<string, string>> {
+    const end = Date.now() + ms;
+    for (;;) {
+      const got: Record<string, string> = {};
+      for (const name of names) got[name] = who(await check(s.ops[name], s.X));
+      if (names.every(name => got[name] === got.hub2) || Date.now() >= end) return got;
+      await sleep(1000);
+    }
+  }
+
+  /**
+   * Leave `leaf` linked to hub2 (CONNECT it if hub2's LINKS lacks it); never
+   * throws.  With `liftJupe`, hub2's local jupe of it is lifted first
+   * (harmless when there is none).
+   */
+  async function backOnHub2(leaf: Leaf, liftJupe = false): Promise<void> {
+    let op: RawSocketClient | undefined;
+    try {
+      op = await operOn(SERVERS.hub2);
+      if (liftJupe) {
+        op.send(`JUPE -${leaf.name} 1 :relay race test over`);
+        await sleep(500);
+      }
+      if (!(await waitLink(op, leaf.name, true, 4000))) {
+        op.send(`CONNECT ${leaf.name}`);
+        if (!(await waitLink(op, leaf.name, true, 90_000))) {
+          console.warn(`backOnHub2: ${leaf.name} is still not linked to hub2`);
+        }
+      }
+    } catch (err) {
+      console.warn(`backOnHub2: could not relink ${leaf.name}: ${(err as Error).message}`);
+    } finally {
+      if (op) {
+        try { op.send('QUIT'); op.close(); } catch { /* gone */ }
+      }
+    }
+  }
+
+  it("the kept client's server splits away before the other server answered: no server keeps a user the others never heard of", async (ctx) => {
+    // P on leaf2 (the lower numeric: it keeps), D on leaf3.  leaf3 splits,
+    // makes D the primary on its side and links again: hub2 declines
+    // leaf3's N for D, and leaf3, reading hub2's N for P, makes D P's
+    // device and says so (BX C).  Here that answer is still on its way --
+    // every packet from hub2 to leaf3 is held back, so leaf3 reads hub2's
+    // burst late -- when leaf2 leaves hub2 and takes P with it.
+    //
+    // The BX C then names a primary hub2 no longer has, and leaf3, losing
+    // the primary too, makes D the primary again: a live user that hub2
+    // and every server behind it were never told of, whose lines are
+    // dropped there with no error.  That must not be: hub2 ends the client
+    // it declined toward its own server, so the user sees the loss and
+    // reconnects, as when the two were KILLed at the N.
+    //
+    // hub2 must be the one that connects: when leaf3 connects by itself
+    // its N and its answer leave together and there is no window.  The
+    // case fails in its setup then, saying so.
+    if (spawnSync('docker', ['image', 'inspect', NET_TOOLS_IMAGE], { encoding: 'utf8' }).status !== 0) {
+      console.warn(`skipped: needs the ${NET_TOOLS_IMAGE} image to delay a link (docker pull ${NET_TOOLS_IMAGE})`);
+      ctx.skip();
+      return;
+    }
+    const s = await oneSession('rk', LEAF2, LEAF3);
+    const racer = await operOn(SERVERS.hub2);   // reads hub2's notices, cuts leaf2 off
+    clients.push(racer);
+    const leaf3Addr = run('docker', ['inspect', '-f',
+      '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', LEAF3_CONTAINER]).trim();
+    expect(leaf3Addr, 'setup: the address hub2 reaches leaf3 at').toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+
+    const linked = ['hub', 'leaf1', 'hub2', 'leaf3', 'leaf5'];
+    let got: Record<string, string> = {};
+    let away = '';
+    let pAnswers = false;
+    let leaf2StayedAway = false;
+    let answerMissedP: string[] = [];
+    let leaf3ReadAll = false;
+    let delayed = false;
+    const heard = (): string =>
+      `; hub2 heard: ${JSON.stringify(hub2Heard(s.sinceIso, [s.pNum, s.dNum]))}`;
+    try {
+      s.ops.hub2.send(`SQUIT ${LEAF3.name} :relay race test`);
+      expect(await waitLink(s.ops.hub2, LEAF3.name, false, 20_000), 'setup: leaf3 left hub2').toBe(true);
+      // No settle sleep: leaf3 connects back by itself some tens of
+      // seconds after a SQUIT, and hub2 must be first (onceSplit() polls).
+      await onceSplit(s, LEAF2, LEAF3, false);
+
+      // A fourth band that only the filter feeds, so nothing else of
+      // hub2's is delayed.
+      const set = inNetworkOf(HUB2_CONTAINER, [
+        'tc qdisc add dev eth0 root handle 1: prio bands 4',
+        `tc qdisc add dev eth0 parent 1:4 handle 40: netem delay ${DELAY_MS}ms limit 10000`,
+        `tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dst ${leaf3Addr}/32 flowid 1:4`,
+      ].join(' && '));
+      delayed = true;
+      expect(set.ok, `setup: hub2's packets to leaf3 are delayed (${set.out})`).toBe(true);
+
+      const from = racer.allLines.length;
+      const declined = new RegExp(
+        `Bouncer same-nick: ${reEscape(s.pNum)} .* keeps against ${reEscape(s.dNum)} .*declined here`);
+      const seenDecline = (): boolean => racer.allLines.slice(from).some(l => declined.test(l));
+      s.ops.hub2.send(`CONNECT ${LEAF3.name}`);
+      const by = Date.now() + 90_000;
+      while (!seenDecline() && Date.now() < by) await sleep(40);
+      expect(seenDecline(), `setup: hub2 declined leaf3's N for D${heard()}`).toBe(true);
+      // The kept client's server leaves hub2, the answer still on its way,
+      // and stays away until the servers were read: a local jupe on hub2.
+      // (After a plain SQUIT leaf2 connects again by itself in about 30 s,
+      // which is inside the time the readings can take.)
+      racer.send(`JUPE +${LEAF2.name} 300 :relay race test`);
+      expect(await waitLink(s.ops.hub2, LEAF2.name, false, 20_000), 'setup: leaf2 left hub2').toBe(true);
+      // leaf3 reads hub2's burst DELAY_MS after it was sent, and its
+      // answer comes back at once.  No fixed wait covers what follows: the
+      // delayed link carries a burst at the pace of the delay.  So wait for
+      // the answer in hub2's log, then for leaf3 to have read all hub2 sent
+      // it, and only then lift the delay (lifting it drops the packets it
+      // holds, and each of those costs a retransmission timeout).
+      answerMissedP = await hub2LoggedAtLeast(s.sinceIso,
+        new RegExp(`BX C: primary ${reEscape(s.pNum)} not found`), 1, DELAY_MS + 45_000);
+      leaf3ReadAll = await readUpTo(racer, s.ops.leaf3, 120_000);
+      inNetworkOf(HUB2_CONTAINER, 'tc qdisc del dev eth0 root');
+      delayed = false;
+
+      got = await onceAgreed(s, linked, 20_000);
+      away = who(await check(s.ops.leaf2, s.X));
+      pAnswers = await answers(s.p, 'p-alive');
+      leaf2StayedAway = await waitLink(s.ops.hub2, LEAF2.name, false, 4000);
+    } finally {
+      if (delayed) inNetworkOf(HUB2_CONTAINER, 'tc qdisc del dev eth0 root');
+      await backOnHub2(LEAF3);
+      await backOnHub2(LEAF2, true);
+      await sleep(3000);
+      await assertBedLinks();
+    }
+
+    expect(answerMissedP,
+      `setup: leaf3's answer reached hub2 after P had left it (hub2 must connect to leaf3, and the delay must hold)${heard()}`)
+      .not.toEqual([]);
+    expect(leaf3ReadAll, 'setup: leaf3 read all hub2 had sent it before the servers were read').toBe(true);
+    expect(leaf2StayedAway, 'setup: leaf2 stayed away from hub2 while the servers were read').toBe(true);
+
+    expect.soft(away, 'leaf2, split away, still has P as its own live primary')
+      .toBe(`primary ${s.pNum} + devices none`);
+    expect.soft(pAnswers, 'P still answers').toBe(true);
+    expect.soft(got.hub2, `hub2 has nobody under the nick: P left with its server${heard()}`).toBe('nobody');
+    // The case's point: leaf3 does not keep a user hub2 was never told of.
+    expect(got, `every server still linked to hub2 gives the same answer for ${s.X}; answers: ${JSON.stringify(got)}${heard()}`)
+      .toEqual(Object.fromEntries(linked.map(name => [name, got.hub2])));
+    expect(ended(s.d.allLines.slice(s.mark.d), s.X), 'D was told it was ended').not.toEqual([]);
+
+    // leaf2 is back: P is the session's only client, on every server.
+    const after = await readings(s, [s.pNum]);
+    expect(after, `after leaf2 links again every fork server has P alone${heard()}`)
+      .toEqual(everywhere(`primary ${s.pNum} + devices none`));
+  }, 420_000);
+
+  it("the kept client hands over to its own device before the other server answered: no device of the other copy is left that hub2 never heard of", async (ctx) => {
+    // P and its device P2 on leaf2 (the lower numeric: P keeps), D and D2
+    // on leaf3.  leaf3 splits, makes one of its two the primary on its
+    // side and links again: hub2 declines leaf3's N, and leaf3, reading
+    // hub2's N for P, makes both of its clients P's devices and says so
+    // (one BX C each).  That answer is still on its way -- hub2's packets
+    // to leaf3 are held back -- when P's socket closes and leaf2 makes P2
+    // the primary (BX P): hub2 has P2 in P's place.
+    //
+    // Both BX C then name a primary hub2 no longer has and file nothing.
+    // hub2 ends the client it declined; the other one must not stay on
+    // leaf3 as P2's device, live there and unknown to hub2 and every
+    // server behind it, its lines dropped with no error.  It is ended
+    // toward leaf3 as well, so the user sees it and reconnects.
+    if (spawnSync('docker', ['image', 'inspect', NET_TOOLS_IMAGE], { encoding: 'utf8' }).status !== 0) {
+      console.warn(`skipped: needs the ${NET_TOOLS_IMAGE} image to delay a link (docker pull ${NET_TOOLS_IMAGE})`);
+      ctx.skip();
+      return;
+    }
+    /** Longer than the other case's: P's handover must reach hub2 inside it. */
+    const HANDOVER_DELAY_MS = 7000;
+    const s = await oneSession('rs', LEAF2, LEAF3);
+    const acc = used[used.length - 1];
+    const { client: p2 } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: LEAF2.server.host, port: LEAF2.server.port, nick: uniqueNick('rq') });
+    bouncers.push(p2);
+    const { client: d2 } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: LEAF3.server.host, port: LEAF3.server.port, nick: uniqueNick('re') });
+    bouncers.push(d2);
+    const three = Date.now() + 15_000;
+    let whole = await check(s.ops.hub2, s.X);
+    while (whole.aliases.length !== 3 && Date.now() < three) {
+      await sleep(500);
+      whole = await check(s.ops.hub2, s.X);
+    }
+    expect(whole.aliases, `setup: hub2 knows three devices of P (${reading(whole)})`).toHaveLength(3);
+
+    const racer = await operOn(SERVERS.hub2);   // reads hub2's notices
+    clients.push(racer);
+    const leaf3Addr = run('docker', ['inspect', '-f',
+      '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', LEAF3_CONTAINER]).trim();
+    expect(leaf3Addr, 'setup: the address hub2 reaches leaf3 at').toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+
+    let got: Record<string, string> = {};
+    let p2Num = '';
+    let siblingNum = '';
+    let handedOver = '';
+    let answerMissedP: string[] = [];
+    let leaf3ReadAll = false;
+    let p2Answers = false;
+    let marks = { d: 0, d2: 0, p2: 0 };
+    let delayed = false;
+    const heard = (): string =>
+      `; hub2 heard: ${JSON.stringify(hub2Heard(s.sinceIso, [s.pNum, s.dNum, siblingNum].filter(Boolean)))}`;
+    try {
+      s.ops.hub2.send(`SQUIT ${LEAF3.name} :relay race test`);
+      expect(await waitLink(s.ops.hub2, LEAF3.name, false, 20_000), 'setup: leaf3 left hub2').toBe(true);
+      await onceSplit(s, LEAF2, LEAF3, false);
+      const far = await check(s.ops.leaf3, s.X);
+      expect(far.aliases, `setup: leaf3 has its other client as the new primary's device (${reading(far)})`)
+        .toHaveLength(1);
+      siblingNum = far.aliases[0]?.numeric ?? '';
+      const near = await check(s.ops.leaf2, s.X);
+      expect(near.aliases, `setup: leaf2 has P2 as P's only device now (${reading(near)})`).toHaveLength(1);
+      p2Num = near.aliases[0]?.numeric ?? '';
+      marks = { d: s.d.allLines.length, d2: d2.allLines.length, p2: p2.allLines.length };
+
+      const set = inNetworkOf(HUB2_CONTAINER, [
+        'tc qdisc add dev eth0 root handle 1: prio bands 4',
+        `tc qdisc add dev eth0 parent 1:4 handle 40: netem delay ${HANDOVER_DELAY_MS}ms limit 10000`,
+        `tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dst ${leaf3Addr}/32 flowid 1:4`,
+      ].join(' && '));
+      delayed = true;
+      expect(set.ok, `setup: hub2's packets to leaf3 are delayed (${set.out})`).toBe(true);
+
+      const from = racer.allLines.length;
+      const declined = new RegExp(
+        `Bouncer same-nick: ${reEscape(s.pNum)} .* keeps against ${reEscape(s.dNum)} .*declined here`);
+      const seenDecline = (): boolean => racer.allLines.slice(from).some(l => declined.test(l));
+      s.ops.hub2.send(`CONNECT ${LEAF3.name}`);
+      const by = Date.now() + 90_000;
+      while (!seenDecline() && Date.now() < by) await sleep(40);
+      expect(seenDecline(), `setup: hub2 declined leaf3's N for its primary${heard()}`).toBe(true);
+      // P's socket closes, the answer still on its way: leaf2 hands the
+      // session to P2, and hub2 hears of it at once.
+      s.p.close();
+      const over = Date.now() + 4000;
+      let now = await check(s.ops.hub2, s.X);
+      while (now.primary?.numeric !== p2Num && Date.now() < over) {
+        await sleep(100);
+        now = await check(s.ops.hub2, s.X);
+      }
+      handedOver = reading(now);
+      // One answer for each of leaf3's two clients; then leaf3 must have
+      // read all hub2 sent on them, and only then is the delay lifted (see
+      // the case above).
+      answerMissedP = await hub2LoggedAtLeast(s.sinceIso,
+        new RegExp(`BX C: primary ${reEscape(s.pNum)} not found`), 2, HANDOVER_DELAY_MS + 45_000);
+      leaf3ReadAll = await readUpTo(racer, s.ops.leaf3, 120_000);
+      inNetworkOf(HUB2_CONTAINER, 'tc qdisc del dev eth0 root');
+      delayed = false;
+
+      got = await onceAgreed(s, Object.keys(FORK_SERVERS), 20_000);
+      p2Answers = await answers(p2, 'p2-alive');
+    } finally {
+      if (delayed) inNetworkOf(HUB2_CONTAINER, 'tc qdisc del dev eth0 root');
+      await backOnHub2(LEAF3);
+      await sleep(3000);
+      await assertBedLinks();
+    }
+
+    expect(handedOver, `setup: hub2 had P2 in P's place before leaf3's answer${heard()}`)
+      .toMatch(new RegExp(`^primary ${reEscape(p2Num)} `));
+    expect(answerMissedP.length,
+      `setup: both of leaf3's answers reached hub2 after P had left it (hub2 must connect to leaf3, and the delay must hold)${heard()}`)
+      .toBeGreaterThanOrEqual(2);
+    expect(leaf3ReadAll, 'setup: leaf3 read all hub2 had sent it before the servers were read').toBe(true);
+
+    expect.soft(ended(p2.allLines.slice(marks.p2), s.X), `P2 was not killed${heard()}`).toEqual([]);
+    expect.soft(p2Answers, 'P2 still answers').toBe(true);
+    // The case's point: leaf3 keeps no client hub2 was never told of.
+    expect(got, `every fork server gives hub2's answer for ${s.X}; answers: ${JSON.stringify(got)}${heard()}`)
+      .toEqual(everywhere(got.hub2));
+    expect.soft(got.hub2, `hub2 has P2 alone: neither of leaf3's two was filed${heard()}`)
+      .toBe(`primary ${p2Num} + devices none`);
+    expect.soft(ended(s.d.allLines.slice(marks.d), s.X), "leaf3's first client was told it was ended").not.toEqual([]);
+    expect.soft(ended(d2.allLines.slice(marks.d2), s.X), "leaf3's second client was told it was ended").not.toEqual([]);
+  }, 420_000);
+});
