@@ -2626,6 +2626,8 @@ During link burst, alias state is reconstructed by re-emitting `BX C` for each a
 
 A subtle race: an alias's `BX C` and a subsequent `BX U`/`BX K`/`BX V` for the same alias may arrive on a receiver before the receiver has finished processing the BX C (during burst). The receiver maintains a pending-BX queue keyed on `(alias_numeric, subcmd)`; if the alias isn't in `clientTable` yet, the subcommand is deferred and replayed after the BX C lands. This is the `bx_drain_in_progress` machinery in the handlers (`is_replay` checks).
 
+A second race is between a `BX C` and a handover. A device's server announces its devices under the primary it knows, so a line it sent before it read the `BX P` that renumbered the session's primary names the old numeric. Since fork `95b341d3` a receiver that has already applied the handover, and has no client under that numeric, reads such a line as naming the primary the session has now -- for exactly that account, session id and numeric (`bxc_renumbered_primary()`; each record remembers the one numeric its primary had before the last handover, in memory only) -- files the device under it and passes the line on naming it. A receiver on an older build files nothing and passes the line on as it came. Every other line that names the old numeric (a channel `MODE` for it, a `BX U`) is still dropped.
+
 #### Legacy Interop
 
 Peers without BX awareness silently drop alias `C`/`X` because they don't recognise the token — *this is intentional*, and is why aliases are introduced via **BX C, not N**. If we used N for aliases:
