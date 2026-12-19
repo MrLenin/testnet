@@ -1385,4 +1385,188 @@ describe('bouncer: two copies of one session meet at a fork server between their
       .filter(l => /^(?:@\S+ )?:\S+ MODE /.test(l) && l.toLowerCase().includes(chan)),
       "P's own socket was shown no change of status in that channel").toEqual([]);
   }, 300_000);
+
+  // ---- the other side's older channel shuts the primary out ----------------
+
+  /** A ride scene: the session, the channel made on both sides, and hub2's oper who made the older one. */
+  interface RideScene { s: Scene; made: string; racer: RawSocketClient; racerMark: number }
+
+  /**
+   * While leaf3 is away from hub2, hub2's oper makes a channel and sets
+   * `lock` on it ('+k <key>', '+i', or '' for none); P is never in it.  On
+   * leaf3, D makes a younger channel of the same name and is its operator.
+   * When the servers meet leaf3's copy yields: D becomes P's device and
+   * leaf3 hands P the channel D made, which on P's side is the older,
+   * locked one.  `heldBack`: leaf3 holds its burst to hub2 back meanwhile.
+   */
+  async function rideScene(tag: string, lock: string, heldBack: boolean): Promise<RideScene> {
+    const s = await oneSession(tag, LEAF2, LEAF3);
+    const made = uniqueChannel(tag);
+    const racer = await operOn(SERVERS.hub2);   // makes the older channel (and keeps leaf3 away when held back)
+    clients.push(racer);
+    const r: RideScene = { s, made, racer, racerMark: 0 };
+
+    const whileAway = async (): Promise<void> => {
+      await onceSplit(s, LEAF2, LEAF3, false);
+      await join(racer, made);
+      if (lock) {
+        racer.send(`MODE ${made} ${lock}`);
+        const letter = lock.trim().split(/\s+/)[0];
+        await racer.waitForParsedLine(m => m.command === 'MODE'
+          && (m.params[0] ?? '').toLowerCase() === made.toLowerCase()
+          && (m.params[1] ?? '') === letter, 10_000);
+      }
+      expect(await statusIn(s.ops.leaf2, made, s.X, 'absent', 5_000),
+        'setup: P is not in the channel hub2\'s oper made').toBe('absent');
+      await sleep(2500);   // a channel's timestamp is in whole seconds
+      await join(s.d, made);
+      expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+        'setup: on leaf3 D is the operator of the younger channel it made').toBe('@');
+      s.mark.p = s.p.allLines.length;
+      s.mark.d = s.d.allLines.length;
+      r.racerMark = racer.allLines.length;
+    };
+
+    if (heldBack) {
+      await healBehindAHeldBackBurst(s, racer, whileAway);
+    } else {
+      try {
+        await acrossASplit(s.ops.hub2, LEAF3.name, whileAway);
+      } finally {
+        await assertBedLinks();
+      }
+    }
+    return r;
+  }
+
+  /**
+   * The older channel's lock shuts P out: the session merges as usual, P
+   * is in that channel on no server, P's own socket was never told it
+   * joined, D (on the side that yielded) was told it was kicked, and the
+   * channel's members on P's side saw nothing of the user.
+   */
+  async function theRiderIsKeptOut(r: RideScene): Promise<void> {
+    const { s, made, racer } = r;
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], made, s.X, 'absent', 15_000);
+    }
+    expect(got, `no fork server shows ${s.X} in the older, locked channel; the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('absent'));
+    const chan = made.toLowerCase();
+    expect.soft(s.p.allLines.slice(s.mark.p)
+      .filter(l => /^(?:@\S+ )?:\S+ JOIN /.test(l) && l.toLowerCase().includes(chan)),
+      "P's own socket was never told it joined that channel").toEqual([]);
+    const kicked = new RegExp(`^(?:@\\S+ )?:\\S+ KICK ${reEscape(made)} ${reEscape(s.X)} `, 'i');
+    expect.soft(s.d.allLines.slice(s.mark.d).filter(l => kicked.test(l)),
+      'D was told the user was kicked from that channel').toHaveLength(1);
+    expect.soft(shownOf(racer.allLines.slice(r.racerMark), s.X).filter(l => l.toLowerCase().includes(chan)),
+      "the older channel's operator on hub2 was shown nothing of the user").toEqual([]);
+  }
+
+  /**
+   * The control: the older channel lets anyone in, so P ends as a plain
+   * member of it on every server and its own socket is told it joined.
+   */
+  async function theRiderGetsIn(r: RideScene): Promise<void> {
+    const { s, made } = r;
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], made, s.X, 'member', 15_000);
+    }
+    expect(got, `every fork server shows ${s.X} as a plain member of the older, open channel; `
+      + `the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('member'));
+    const chan = made.toLowerCase();
+    expect.soft(s.p.allLines.slice(s.mark.p)
+      .some(l => /^(?:@\S+ )?:\S+ JOIN /.test(l) && l.toLowerCase().includes(chan)),
+      "P's own socket was told it joined that channel").toBe(true);
+  }
+
+  it('the other side has an older keyed channel of that name that P is not in: P is in it nowhere', async () => {
+    await theRiderIsKeptOut(await rideScene('ka', '+k sesame', false));
+  }, 300_000);
+
+  it('the same behind a held-back burst: P is in the keyed channel nowhere', async (ctx) => {
+    if (!canDelayALink()) {
+      ctx.skip();
+      return;
+    }
+    await theRiderIsKeptOut(await rideScene('kb', '+k sesame', true));
+  }, 480_000);
+
+  it('the other side has an older invite-only channel of that name that P is not in: P is in it nowhere', async () => {
+    await theRiderIsKeptOut(await rideScene('ia', '+i', false));
+  }, 300_000);
+
+  it('the same behind a held-back burst: P is in the invite-only channel nowhere', async (ctx) => {
+    if (!canDelayALink()) {
+      ctx.skip();
+      return;
+    }
+    await theRiderIsKeptOut(await rideScene('ib', '+i', true));
+  }, 480_000);
+
+  it('the control: the other side has an older open channel of that name that P is not in: P is a plain member of it everywhere', async () => {
+    await theRiderGetsIn(await rideScene('oa', '', false));
+  }, 300_000);
+
+  it('the control behind a held-back burst: P is a plain member of the older open channel everywhere', async (ctx) => {
+    if (!canDelayALink()) {
+      ctx.skip();
+      return;
+    }
+    await theRiderGetsIn(await rideScene('ob', '', true));
+  }, 480_000);
+
+  it('the yielding side has the older keyed channel its copy is in, and P made a younger one: every server agrees P is not in it', async () => {
+    // The reverse of the ride: leaf3's copy D is in the OLDER channel, keyed;
+    // P made a younger, open one on its side.  P's own server kicks P as a
+    // Net Rider when leaf3's older BURST reaches it, and that KICK reaches
+    // leaf3, where P had taken D's seat.  leaf3 must then say nothing that
+    // puts P back in on P's side alone (a device's JOIN would: it is applied
+    // as P's, with no key asked).
+    const s = await oneSession('kc', LEAF2, LEAF3);
+    const made = uniqueChannel('kc');
+    const keeper = await operOn(SERVERS.leaf3);   // makes the older channel on leaf3's side
+    clients.push(keeper);
+    try {
+      await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
+        await onceSplit(s, LEAF2, LEAF3, false);
+        await join(keeper, made);
+        keeper.send(`MODE ${made} +k sesame`);
+        await keeper.waitForParsedLine(m => m.command === 'MODE'
+          && (m.params[0] ?? '').toLowerCase() === made.toLowerCase()
+          && (m.params[1] ?? '') === '+k', 10_000);
+        s.d.send(`JOIN ${made} sesame`);
+        await s.d.waitForParsedLine(m => m.command === 'JOIN'
+          && (m.params[0] ?? '').toLowerCase() === made.toLowerCase(), 10_000);
+        expect(await statusIn(s.ops.leaf3, made, s.X, 'member', 10_000),
+          'setup: on leaf3 D is a plain member of the older, keyed channel').toBe('member');
+        await sleep(2500);   // a channel's timestamp is in whole seconds
+        await join(s.p, made);
+        expect(await statusIn(s.ops.leaf2, made, s.X, '@', 10_000),
+          'setup: on leaf2 P is the operator of the younger channel it made').toBe('@');
+        s.mark.p = s.p.allLines.length;
+        s.mark.d = s.d.allLines.length;
+      });
+    } finally {
+      await assertBedLinks();
+    }
+
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], made, s.X, 'absent', 15_000);
+    }
+    expect(new Set(Object.values(got)).size,
+      `every fork server agrees whether ${s.X} is in the older, keyed channel; the servers show: ${JSON.stringify(got)}`)
+      .toBe(1);
+    expect.soft(got, 'P was kicked as a Net Rider by its own server: in it nowhere').toEqual(everywhere('absent'));
+  }, 300_000);
 });
