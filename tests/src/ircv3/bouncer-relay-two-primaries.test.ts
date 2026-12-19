@@ -1077,4 +1077,312 @@ describe('bouncer: two copies of one session meet at a fork server between their
     expect.soft(ended(s.d.allLines.slice(marks.d), s.X), "leaf3's first client was told it was ended").not.toEqual([]);
     expect.soft(ended(d2.allLines.slice(marks.d2), s.X), "leaf3's second client was told it was ended").not.toEqual([]);
   }, 420_000);
+
+  // ---- the yielding side's channels: told to every server, held-back burst or not ----
+
+  const LEAF5_CONTAINER = 'nefarious7';
+  /**
+   * How long each packet from leaf5 to leaf3 is held back.  leaf3 has
+   * leaf5 "in burst" from leaf5's SERVER line until its burst's end, which
+   * arrives one delay later; hub2 must link to leaf3 inside that time.
+   */
+  const GATE_DELAY_MS = 8000;
+
+  /** `container`'s log lines since `sinceIso` that match `re`. */
+  function containerLogged(container: string, sinceIso: string, re: RegExp): string[] {
+    const r = spawnSync('docker', ['logs', '--since', sinceIso, container],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return `${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').filter(l => re.test(l)).map(l => l.slice(0, 220));
+  }
+
+  /** Poll `container`'s log (<= `ms`) until it has a line matching `re` since `sinceIso`. */
+  async function containerLoggedWithin(container: string, sinceIso: string, re: RegExp, ms: number):
+    Promise<string[]> {
+    const end = Date.now() + ms;
+    for (;;) {
+      const got = containerLogged(container, sinceIso, re);
+      if (got.length > 0 || Date.now() >= end) return got;
+      await sleep(1000);
+    }
+  }
+
+  /** Leave leaf5 linked to leaf3 (CONNECT from leaf5 if leaf3's LINKS lacks it); never throws. */
+  async function leaf5BackOnLeaf3(): Promise<void> {
+    let op3: RawSocketClient | undefined;
+    let op5: RawSocketClient | undefined;
+    try {
+      op3 = await operOn(SERVERS.leaf3);
+      if (!(await waitLink(op3, LEAF5.name, true, 4000))) {
+        op5 = await operOn(SERVERS.leaf5);
+        op5.send(`CONNECT ${LEAF3.name}`);
+        if (!(await waitLink(op3, LEAF5.name, true, 120_000))) {
+          console.warn('leaf5BackOnLeaf3: leaf5 is still not linked to leaf3');
+        }
+      }
+    } catch (err) {
+      console.warn(`leaf5BackOnLeaf3: could not relink leaf5: ${(err as Error).message}`);
+    } finally {
+      for (const op of [op3, op5]) {
+        if (op) {
+          try { op.send('QUIT'); op.close(); } catch { /* gone */ }
+        }
+      }
+    }
+  }
+
+  /**
+   * Both connections were live when the servers met (bothLiveMergeIntoOne),
+   * and the channel the yielding one made while its server was away went to
+   * the session's primary with its status: every server shows the user as
+   * an operator of it, and the primary's own socket was told it joined.
+   */
+  async function theChannelMadeWhileSplitFollows(s: SceneWithChannel): Promise<void> {
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], s.made, s.X, '@', 15_000);
+    }
+    expect(got, `every fork server shows ${s.X} as an operator of the channel its connection on leaf3 made while split; `
+      + `the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('@'));
+    const made = s.made.toLowerCase();
+    expect.soft(s.p.allLines.slice(s.mark.p)
+      .some(l => /^(?:@\S+ )?:\S+ JOIN /.test(l) && l.toLowerCase().includes(made)),
+      "P's own socket was told it joined that channel").toBe(true);
+    expect.soft(shownOf(s.d.allLines.slice(s.mark.d), s.X).filter(l => l.toLowerCase().includes(made)),
+      'D was shown nothing of itself in that channel').toEqual([]);
+  }
+
+  it('two live primaries, the one that yields made a channel while split: every server shows the user in it', async () => {
+    // As the first case; while leaf3 is away D makes a channel there.  At
+    // the relink leaf3 makes D P's device and hands P the channel, with
+    // D's status: it says so to hub2 (a JOIN, the channel's modes, the
+    // status), and hub2 passes it on.
+    const s = await oneSession('rm', LEAF2, LEAF3);
+    const made = uniqueChannel('rm');
+    try {
+      await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
+        await onceSplit(s, LEAF2, LEAF3, false);
+        await join(s.d, made);
+        expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+          'setup: on leaf3 D is the operator of the channel it made').toBe('@');
+        s.mark.p = s.p.allLines.length;
+        s.mark.d = s.d.allLines.length;
+      });
+    } finally {
+      await assertBedLinks();
+    }
+    await theChannelMadeWhileSplitFollows({ ...s, made });
+  }, 300_000);
+
+  /** Whether a link can be delayed here; says why not when it cannot. */
+  function canDelayALink(): boolean {
+    if (spawnSync('docker', ['image', 'inspect', NET_TOOLS_IMAGE], { encoding: 'utf8' }).status === 0) return true;
+    console.warn(`skipped: needs the ${NET_TOOLS_IMAGE} image to delay a link (docker pull ${NET_TOOLS_IMAGE})`);
+    return false;
+  }
+
+  /**
+   * leaf3 leaves hub2 and is kept away, `whileAway` runs, and hub2 links to
+   * leaf3 again while leaf3 holds its burst to hub2 back.
+   *
+   * A server that has sessions of its own holds its burst to a new link
+   * back while another of its links is still in its burst.  Here leaf5 is
+   * linking to leaf3 at that moment (leaf5's packets to leaf3 are delayed,
+   * so its burst is slow to end).  hub2's burst is read at once, under the
+   * held-back burst.
+   *
+   * Returns once the held-back burst has gone out and both ends have read
+   * all of it, and fails when the setup did not hold.  The bed's links are
+   * put back whatever happened.
+   */
+  async function healBehindAHeldBackBurst(s: Scene, racer: RawSocketClient,
+                                          whileAway: () => Promise<void>): Promise<void> {
+    const leaf3Addr = run('docker', ['inspect', '-f',
+      '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', LEAF3_CONTAINER]).trim();
+    expect(leaf3Addr, 'setup: the address leaf5 reaches leaf3 at').toMatch(/^\d+\.\d+\.\d+\.\d+$/);
+
+    const hub2Name = reEscape(SERVER_NAMES.hub2);
+    let heldBack: string[] = [];
+    let released: string[] = [];
+    let leaf5Linked = false;
+    let hub2Linked = false;
+    let leaf3ReadLeaf5 = false;
+    let hub2ReadLeaf3 = false;
+    let delayed = false;
+    try {
+      // leaf3 leaves hub2 and stays away (it connects again by itself
+      // otherwise): a jupe on hub2, lifted when leaf3 is to link.
+      racer.send(`JUPE +${LEAF3.name} 600 :held-back burst test`);
+      expect(await waitLink(s.ops.hub2, LEAF3.name, false, 20_000), 'setup: leaf3 left hub2').toBe(true);
+      await whileAway();
+      s.mark.p = s.p.allLines.length;
+      s.mark.d = s.d.allLines.length;
+      s.sinceIso = new Date().toISOString();
+
+      // leaf5 leaves leaf3 and links again, every packet it sends leaf3
+      // held back: leaf3 has it "in burst" for one delay.
+      const set = inNetworkOf(LEAF5_CONTAINER, [
+        'tc qdisc add dev eth0 root handle 1: prio bands 4',
+        `tc qdisc add dev eth0 parent 1:4 handle 40: netem delay ${GATE_DELAY_MS}ms limit 10000`,
+        `tc filter add dev eth0 protocol ip parent 1:0 prio 1 u32 match ip dst ${leaf3Addr}/32 flowid 1:4`,
+      ].join(' && '));
+      delayed = true;
+      expect(set.ok, `setup: leaf5's packets to leaf3 are delayed (${set.out})`).toBe(true);
+      s.ops.leaf3.send(`SQUIT ${LEAF5.name} :held-back burst test`);
+      expect(await waitLink(s.ops.leaf3, LEAF5.name, false, 20_000), 'setup: leaf5 left leaf3').toBe(true);
+      s.ops.leaf5.send(`CONNECT ${LEAF3.name}`);
+      // The link's handshake crosses the delay several times.
+      leaf5Linked = await waitLink(s.ops.leaf3, LEAF5.name, true, 6 * GATE_DELAY_MS + 60_000);
+      expect(leaf5Linked, 'setup: leaf5 linked to leaf3 again').toBe(true);
+
+      // Now, inside one delay: hub2 links to leaf3.
+      racer.send(`JUPE -${LEAF3.name} 1 :held-back burst test over`);
+      await sleep(200);
+      racer.send(`CONNECT ${LEAF3.name}`);
+      hub2Linked = await waitLink(s.ops.hub2, LEAF3.name, true, 60_000);
+      heldBack = containerLogged(LEAF3_CONTAINER, s.sinceIso,
+        new RegExp(`Bouncer: gating peer ${hub2Name} burst until`));
+      // The burst goes out when leaf5's ends.  Then everything on its way
+      // is read before the delay is lifted (lifting it drops the packets
+      // it holds, and each of those costs a retransmission timeout).
+      released = await containerLoggedWithin(LEAF3_CONTAINER, s.sinceIso,
+        new RegExp(`releasing gate on ${hub2Name}|burst gate expired for ${hub2Name}`), GATE_DELAY_MS + 60_000);
+      leaf3ReadLeaf5 = await readUpTo(s.ops.leaf5, s.ops.leaf3, 120_000);
+      inNetworkOf(LEAF5_CONTAINER, 'tc qdisc del dev eth0 root');
+      delayed = false;
+      hub2ReadLeaf3 = await readUpTo(s.ops.leaf3, racer, 60_000);
+    } finally {
+      if (delayed) inNetworkOf(LEAF5_CONTAINER, 'tc qdisc del dev eth0 root');
+      await backOnHub2(LEAF3, true);
+      await leaf5BackOnLeaf3();
+      await sleep(3000);
+      await assertBedLinks();
+    }
+
+    expect(hub2Linked, 'setup: hub2 linked to leaf3').toBe(true);
+    expect(heldBack, 'setup: leaf3 held its burst to hub2 back (hub2 must link while leaf5 is still in its burst)')
+      .not.toEqual([]);
+    expect(released, 'setup: leaf3 let its burst to hub2 go').not.toEqual([]);
+    expect(leaf3ReadLeaf5, 'setup: leaf3 read all leaf5 had sent it').toBe(true);
+    expect(hub2ReadLeaf3, 'setup: hub2 read all leaf3 had sent it').toBe(true);
+  }
+
+  it('the same while the yielding server holds its burst to hub2 back: every server still shows the user in the channel', async (ctx) => {
+    // hub2's burst is read at once: leaf3 makes D P's device under the
+    // held-back burst and hands P the channel D made.  What it then says
+    // of the channel must reach hub2 too, when the burst goes out or
+    // before; a link that is skipped while it is held back and never told
+    // afterwards leaves hub2 and every server behind it without the user
+    // in that channel.
+    if (!canDelayALink()) {
+      ctx.skip();
+      return;
+    }
+    const s = await oneSession('rg', LEAF2, LEAF3);
+    const made = uniqueChannel('rg');
+    const racer = await operOn(SERVERS.hub2);   // keeps leaf3 away, then lets it back
+    clients.push(racer);
+
+    await healBehindAHeldBackBurst(s, racer, async () => {
+      await onceSplit(s, LEAF2, LEAF3, false);
+      await join(s.d, made);
+      expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+        'setup: on leaf3 D is the operator of the channel it made').toBe('@');
+    });
+
+    await theChannelMadeWhileSplitFollows({ ...s, made });
+  }, 480_000);
+
+  it('the same held-back heal where the other side has an older channel of that name: the user is a plain member of it everywhere', async (ctx) => {
+    // The channel was made twice while the servers were apart.  On P's
+    // side it is the older one, and P is a plain member of it; on leaf3 D
+    // made a younger one and is its operator.  When the servers meet the
+    // older channel stands and everything the younger one gave is void.
+    // leaf3 hands P the channel with D's status under its held-back burst,
+    // then reads hub2's BURST of the older channel, which names P as a
+    // plain member.  An op from the channel that lost must not stay with P
+    // on leaf3, and must not travel with what leaf3's burst says of the
+    // channel when it goes out.
+    if (!canDelayALink()) {
+      ctx.skip();
+      return;
+    }
+    const s = await oneSession('rv', LEAF2, LEAF3);
+    const made = uniqueChannel('rv');
+    const racer = await operOn(SERVERS.hub2);   // keeps leaf3 away, and makes the older channel
+    clients.push(racer);
+
+    await healBehindAHeldBackBurst(s, racer, async () => {
+      await onceSplit(s, LEAF2, LEAF3, false);
+      await join(racer, made);
+      await join(s.p, made);
+      expect(await statusIn(s.ops.leaf2, made, s.X, 'member', 10_000),
+        'setup: on leaf2 P is a plain member of the channel hub2\'s oper made').toBe('member');
+      await sleep(2500);   // a channel's timestamp is in whole seconds
+      await join(s.d, made);
+      expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+        'setup: on leaf3 D is the operator of the younger channel it made').toBe('@');
+    });
+
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], made, s.X, 'member', 15_000);
+    }
+    expect(got, `every fork server shows ${s.X} as a plain member of the older channel; `
+      + `the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('member'));
+    const chan = made.toLowerCase();
+    expect.soft(s.p.allLines.slice(s.mark.p)
+      .filter(l => /^(?:@\S+ )?:\S+ MODE /.test(l) && l.toLowerCase().includes(chan)),
+      "P's own socket was shown no change of status in that channel").toEqual([]);
+  }, 480_000);
+
+  it('two live primaries where the other side has an older channel of that name, no burst held back: the user is a plain member of it everywhere', async () => {
+    // As the case before, with nothing held back: leaf3 says the channel
+    // it handed P at once, with D's status, and has sent its burst's end
+    // by then.  hub2 has the older channel with P as a plain member in
+    // it: it refuses the status and says so to leaf3.  leaf3 reads hub2's
+    // BURST of the older channel, which names P, and passes it to leaf5.
+    // Every server must end with a plain member -- leaf5 too, which only
+    // ever hears of this through leaf3, whatever build leaf3 or leaf5 runs.
+    const s = await oneSession('ru', LEAF2, LEAF3);
+    const made = uniqueChannel('ru');
+    const racer = await operOn(SERVERS.hub2);   // makes the older channel
+    clients.push(racer);
+    try {
+      await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
+        await onceSplit(s, LEAF2, LEAF3, false);
+        await join(racer, made);
+        await join(s.p, made);
+        expect(await statusIn(s.ops.leaf2, made, s.X, 'member', 10_000),
+          'setup: on leaf2 P is a plain member of the channel hub2\'s oper made').toBe('member');
+        await sleep(2500);   // a channel's timestamp is in whole seconds
+        await join(s.d, made);
+        expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+          'setup: on leaf3 D is the operator of the younger channel it made').toBe('@');
+        s.mark.p = s.p.allLines.length;
+        s.mark.d = s.d.allLines.length;
+      });
+    } finally {
+      await assertBedLinks();
+    }
+
+    await bothLiveMergeIntoOne(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], made, s.X, 'member', 15_000);
+    }
+    expect(got, `every fork server shows ${s.X} as a plain member of the older channel; `
+      + `the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('member'));
+    const chan = made.toLowerCase();
+    expect.soft(s.p.allLines.slice(s.mark.p)
+      .filter(l => /^(?:@\S+ )?:\S+ MODE /.test(l) && l.toLowerCase().includes(chan)),
+      "P's own socket was shown no change of status in that channel").toEqual([]);
+  }, 300_000);
 });
