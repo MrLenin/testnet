@@ -67,6 +67,7 @@ type Server = typeof HUB;
 interface Leaf { key: string; server: Server; name: string }
 const LEAF2: Leaf = { key: 'leaf2', server: SERVERS.leaf2, name: SERVER_NAMES.leaf2 };
 const LEAF3: Leaf = { key: 'leaf3', server: SERVERS.leaf3, name: SERVER_NAMES.leaf3 };
+const LEAF5: Leaf = { key: 'leaf5', server: SERVERS.leaf5, name: SERVER_NAMES.leaf5 };
 
 /** Every fork server on the bed, by the name its reading is reported under. */
 const FORK_SERVERS: Record<string, Server> = {
@@ -405,10 +406,10 @@ describe('bouncer: two copies of one session meet at a fork server between their
    * setup must work and its verdict must fail: a broken setup is reported
    * as a failure of the case, not taken for the failure it expects.
    */
-  function failsUntilTheRelayHoldsBoth(name: string, setup: () => Promise<Scene>,
-                                       verdict: (s: Scene) => Promise<void>): void {
+  function failsUntilTheRelayHoldsBoth<T = Scene>(name: string, setup: () => Promise<T>,
+                                                  verdict: (s: T) => Promise<void>): void {
     it.fails(name, async () => {
-      let scene: Scene;
+      let scene: T;
       try {
         scene = await setup();
       } catch (err) {
@@ -450,6 +451,169 @@ describe('bouncer: two copies of one session meet at a fork server between their
     // leaf3's N for the live D.
     () => meetAtHub2('rg', LEAF2, LEAF3, LEAF3, true),
     theLiveOneStays);
+
+  // What the ghost case above must also keep once it is built.  With only
+  // the server between changed (run 2026-12-18) the case above passed and
+  // these two did not: the arriving client goes under the ghost and is
+  // handed the session back one round trip later, and what its server
+  // says in between still names the ghost, which the ghost's own server
+  // has retired by then.
+
+  /** A scene whose linking side has one more connection (`other`, on `d2`). */
+  interface SceneOfTwo extends Scene { other: string; d2: RawSocketClient; mark2: number }
+
+  /**
+   * As the ghost case, with a second connection in the copy that links:
+   * P on leaf2 (held at the relink), D on leaf3 and one more device on
+   * `otherOn`, which splits away with leaf3.  D speaks last before the
+   * split, so both servers of that side make D the primary.
+   */
+  async function ghostMeetsACopyOfTwo(tag: string, otherOn: Leaf): Promise<SceneOfTwo> {
+    const s = await oneSession(tag, LEAF2, LEAF3);
+    const acc = used[used.length - 1];
+    const { client: d2 } = await createSaslBouncerClient(acc.account, acc.password,
+      { host: otherOn.server.host, port: otherOn.server.port, nick: uniqueNick('re') });
+    bouncers.push(d2);
+    const known = Date.now() + 15_000;
+    let seen = await check(s.ops.hub2, s.X);
+    while (seen.aliases.length !== 2 && Date.now() < known) {
+      await sleep(500);
+      seen = await check(s.ops.hub2, s.X);
+    }
+    expect(seen.aliases, `setup: hub2 knows both devices (${reading(seen)})`).toHaveLength(2);
+    // D is the connection that spoke last: the one a promotion picks.
+    await sleep(1500);
+    s.d.send(`PRIVMSG ${s.X} :last to speak`);
+    await sleep(1500);
+
+    let other = '';
+    let mark2 = 0;
+    try {
+      await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
+        await onceSplit(s, LEAF2, LEAF3, true);
+        const own = await check(s.ops.leaf3, s.X);
+        other = own.aliases.map(a => a.numeric).join(',');
+        mark2 = d2.allLines.length;
+      });
+    } finally {
+      await assertBedLinks();
+    }
+    expect(other, `setup: leaf3 has the other connection as D's device (D is ${s.dNum})`)
+      .toMatch(/^[A-Za-z0-9[\]]{5}$/);
+    return { ...s, other, d2, mark2 };
+  }
+
+  /**
+   * Neither connection is killed, and every server ends with D as the
+   * primary and the other connection as its device: the handover on the
+   * ghost's server renumbers the primary that the other device's line
+   * names.
+   */
+  async function bothConnectionsStay(s: SceneOfTwo): Promise<void> {
+    const both = [s.dNum, s.other];
+    const got = await readings(s, both);
+    const heard = (): string => `; hub2 heard: ${JSON.stringify(hub2Heard(s.sinceIso, [s.pNum, ...both]))}`;
+
+    expect.soft(ended(s.d.allLines.slice(s.mark.d), s.X), `D was not killed${heard()}`).toEqual([]);
+    expect.soft(ended(s.d2.allLines.slice(s.mark2), s.X), 'the other connection was not killed').toEqual([]);
+    expect.soft(await answers(s.d, 'd-alive'), 'D still answers').toBe(true);
+    expect.soft(await answers(s.d2, 'd2-alive'), 'the other connection still answers').toBe(true);
+    expect.soft(shownOf(s.onHub2.allLines.slice(s.mark.onHub2), s.X),
+      'a channel-mate on hub2 was shown nothing of the user').toEqual([]);
+    expect.soft(shownOf(s.onHub.allLines.slice(s.mark.onHub), s.X),
+      'a channel-mate on the hub was shown nothing of the user').toEqual([]);
+
+    expect(got, `every fork server has D as the primary and the other connection as its device; `
+      + `the servers have: ${JSON.stringify(got)}${heard()}`)
+      .toEqual(everywhere(`primary ${s.dNum} + devices ${s.other}`));
+  }
+
+  failsUntilTheRelayHoldsBoth(
+    'a held ghost at hub2 and a live primary with a second device on its server arriving: every server ends with both connections',
+    () => ghostMeetsACopyOfTwo('rv', LEAF3),
+    bothConnectionsStay);
+
+  failsUntilTheRelayHoldsBoth(
+    'a held ghost at hub2 and a live primary with a device on a server behind its own arriving: every server ends with both connections',
+    () => ghostMeetsACopyOfTwo('rw', LEAF5),
+    bothConnectionsStay);
+
+  /**
+   * What `op`'s server shows of `nick` in `chan`: '@' for a channel
+   * operator, '+' for a voice, 'member' for neither, 'absent' when its WHO
+   * lists no such member.  Polled (<= `ms`) until it reads `want`.
+   */
+  async function statusIn(op: RawSocketClient, chan: string, nick: string, want: string, ms: number):
+    Promise<string> {
+    const end = Date.now() + ms;
+    for (;;) {
+      const from = op.allLines.length;
+      op.send(`WHO ${chan} %nf`);
+      try {
+        await op.waitForParsedLine(m => m.command === '315', 8000);
+      } catch { /* read what came */ }
+      let got = 'absent';
+      for (const raw of op.allLines.slice(from)) {
+        const m = /^(?:@\S+ )?:\S+ 354 \S+ (\S+) (\S+)/.exec(raw);
+        if (!m || m[1].toLowerCase() !== nick.toLowerCase()) continue;
+        got = m[2].includes('@') ? '@' : m[2].includes('+') ? '+' : 'member';
+      }
+      op.clearRawBuffer();
+      if (got === want || Date.now() >= end) return got;
+      await sleep(1000);
+    }
+  }
+
+  /** A scene in which D made the channel `made` while its leaf was away. */
+  interface SceneWithChannel extends Scene { made: string }
+
+  /**
+   * As the ghost case; while leaf3 is away D makes a channel there, so D
+   * is its operator and the ghost on leaf2 was never in it.
+   */
+  async function ghostMeetsAnOperator(): Promise<SceneWithChannel> {
+    const s = await oneSession('ro', LEAF2, LEAF3);
+    const made = uniqueChannel('ro');
+    try {
+      await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
+        await onceSplit(s, LEAF2, LEAF3, true);
+        await join(s.d, made);
+        expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
+          'setup: on leaf3 D is the operator of the channel it made').toBe('@');
+        s.mark.d = s.d.allLines.length;
+      });
+    } finally {
+      await assertBedLinks();
+    }
+    return { ...s, made };
+  }
+
+  /**
+   * The live one stays, and every server shows it as an operator of the
+   * channel it made: its server gives the channel to the ghost with D's
+   * status when it makes D the ghost's device, and the ghost's server has
+   * handed the session back to D by the time that reaches it.
+   */
+  async function theLiveOneKeepsItsStatus(s: SceneWithChannel): Promise<void> {
+    await theLiveOneStays(s);
+
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(FORK_SERVERS)) {
+      got[name] = await statusIn(s.ops[name], s.made, s.X, '@', 15_000);
+    }
+    expect(got, `every fork server shows ${s.X} as an operator of the channel it made while split; `
+      + `the servers show: ${JSON.stringify(got)}`)
+      .toEqual(everywhere('@'));
+    // And D's own socket was never told it left or lost it.
+    expect(shownOf(s.d.allLines.slice(s.mark.d), s.X)
+      .filter(l => l.toLowerCase().includes(s.made.toLowerCase())),
+      'D was shown nothing of itself in that channel').toEqual([]);
+  }
+
+  failsUntilTheRelayHoldsBoth(
+    'a held ghost at hub2 and a live primary that is an operator of a channel it made while split: every server shows it as that',
+    ghostMeetsAnOperator,
+    theLiveOneKeepsItsStatus);
 
   // ---- the two nick times differ: every server must end with one answer ---
 
