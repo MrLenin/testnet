@@ -78,6 +78,8 @@ export async function createSaslBouncerClient(
     user?: string;
     /** Realname (default: "Test User"). */
     realname?: string;
+    /** Connect over TLS (`port` must then be a TLS port; the server's certificate is not checked). */
+    tls?: boolean;
   } = {}
 ): Promise<BouncerClientResult> {
   const {
@@ -87,9 +89,10 @@ export async function createSaslBouncerClient(
     port = PRIMARY_SERVER.port,
     user,
     realname,
+    tls = false,
   } = options;
 
-  const client = await createRawSocketClient(host, port);
+  const client = await createRawSocketClient(host, port, { tls });
 
   await client.capLs();
   await client.capReq(['sasl', 'away-notify', ...extraCaps]);

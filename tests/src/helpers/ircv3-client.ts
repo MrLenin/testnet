@@ -1,5 +1,6 @@
 import { Client } from 'irc-framework';
 import { Socket } from 'net';
+import * as tls from 'node:tls';
 
 export interface IRCv3Config {
   host: string;
@@ -754,16 +755,21 @@ export class RawSocketClient {
     }
   }
 
-  async connect(host: string, port: number): Promise<void> {
+  /**
+   * `opts.tls` connects over TLS without checking the server's certificate:
+   * the bed serves its own self-signed chain, as for cert-client.ts and
+   * tls-accept.test.ts.  Never copy this into anything that talks to prod.
+   */
+  async connect(host: string, port: number, opts: { tls?: boolean } = {}): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.socket = new Socket();
-      this.log(`Connecting to ${host}:${port}`);
+      this.socket = opts.tls ? tls.connect({ host, port, rejectUnauthorized: false }) : new Socket();
+      this.log(`Connecting to ${host}:${port}${opts.tls ? ' (TLS)' : ''}`);
 
       const timeout = setTimeout(() => {
         reject(new Error('Connection timeout'));
       }, 10000);
 
-      this.socket.on('connect', () => {
+      this.socket.on(opts.tls ? 'secureConnect' : 'connect', () => {
         clearTimeout(timeout);
         this.log(`Connected`);
         resolve();
@@ -833,7 +839,7 @@ export class RawSocketClient {
         }
       });
 
-      this.socket.connect(port, host);
+      if (!opts.tls) this.socket.connect(port, host);
     });
   }
 
@@ -1505,9 +1511,10 @@ export const SECONDARY_SERVER: ServerConfig = {
   name: 'secondary',
 };
 
-export async function createRawSocketClient(host = PRIMARY_SERVER.host, port = PRIMARY_SERVER.port): Promise<RawSocketClient> {
+export async function createRawSocketClient(host = PRIMARY_SERVER.host, port = PRIMARY_SERVER.port,
+                                            opts: { tls?: boolean } = {}): Promise<RawSocketClient> {
   const client = new RawSocketClient();
-  await client.connect(host, port);
+  await client.connect(host, port, opts);
   return client;
 }
 

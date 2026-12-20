@@ -41,10 +41,18 @@ import { acrossASplit, waitLink } from '../helpers/topology.js';
  *    the one with the lower numeric: leaf2's): hub2 declines the N and the
  *    arriving client's own server yields.  The relay rule; these cases
  *    pass.
- *  - it does NOT keep: hub2 would have to hold both clients until the
- *    server of the one it has yields.  Not built (ship 2b); the classic
- *    rules still end the session.  Those cases are `it.fails`: they turn
- *    red the day the session survives, and the `.fails` comes off then.
+ *  - it does NOT keep (two live primaries where hub2 has the higher
+ *    numeric, a held ghost at hub2 against a live client arriving, a held
+ *    ghost arriving against hub2's live client with the higher numeric):
+ *    over a link where both ends announce the SERVER flag letter `Y`,
+ *    hub2 declines the N all the same, and the linking server yields its
+ *    live primary (it becomes the other's device) or rebinds its ghost.
+ *    Where the other is a held ghost, its server hands the session back to
+ *    the live client; the linking server asks that server (a PING behind
+ *    its lines) and states the channel status and its devices only once
+ *    the answer names the new primary.  An operator who goes under a ghost
+ *    that is no operator comes back without it (accepted, 2026-12-20): no
+ *    case here asserts oper status.
  *
  * A decline trusts the other server to answer with lines that name the
  * client hub2 kept, one for each client of its copy.  The last two cases
@@ -57,17 +65,22 @@ import { acrossASplit, waitLink } from '../helpers/topology.js';
  *
  * hub2 declines only while every fork server it knows of announces the
  * SERVER flag letter `K` (the relay rules; a server announces it only with
- * P10_MESSAGE_TAGS on).  With one fork server of the bed on an older build,
- * or with that setting off, hub2 declines nothing: the first two cases then
- * end the session as the classic rules do and the last two stop at their
- * setup check.  That is the rule, not a fault of the test.
+ * P10_MESSAGE_TAGS on), and the cases where hub2's client does not keep
+ * need `Y` at both ends of the link the N comes over.  With one fork
+ * server of the bed on an older build, or with that setting off, hub2
+ * declines nothing: the relay cases then end the session as the classic
+ * rules do and the cases that delay a link stop at their setup check.
+ * With only the link's two ends older than `Y`, the 2a cases still pass
+ * and the others end the session.  That is the rule, not a fault of the
+ * test.
  */
 
 type Server = typeof HUB;
-interface Leaf { key: string; server: Server; name: string }
-const LEAF2: Leaf = { key: 'leaf2', server: SERVERS.leaf2, name: SERVER_NAMES.leaf2 };
-const LEAF3: Leaf = { key: 'leaf3', server: SERVERS.leaf3, name: SERVER_NAMES.leaf3 };
-const LEAF5: Leaf = { key: 'leaf5', server: SERVERS.leaf5, name: SERVER_NAMES.leaf5 };
+/** A leaf of the bed; `tlsPort` is the host port its TLS client listener is published on. */
+interface Leaf { key: string; server: Server; name: string; tlsPort: number }
+const LEAF2: Leaf = { key: 'leaf2', server: SERVERS.leaf2, name: SERVER_NAMES.leaf2, tlsPort: 6700 };
+const LEAF3: Leaf = { key: 'leaf3', server: SERVERS.leaf3, name: SERVER_NAMES.leaf3, tlsPort: 6702 };
+const LEAF5: Leaf = { key: 'leaf5', server: SERVERS.leaf5, name: SERVER_NAMES.leaf5, tlsPort: 6704 };
 
 /** Every fork server on the bed, by the name its reading is reported under. */
 const FORK_SERVERS: Record<string, Server> = {
@@ -226,9 +239,11 @@ describe('bouncer: two copies of one session meet at a fork server between their
   /**
    * One session with its primary P on `primaryOn` (hold on, in a channel)
    * and its device D on `deviceOn`, an oper on every fork server, and a
-   * channel-mate on hub2 and on the hub.  Nothing is split yet.
+   * channel-mate on hub2 and on the hub.  Nothing is split yet.  P always
+   * connects in plain text; D over TLS with `deviceTls`.
    */
-  async function oneSession(tag: string, primaryOn: Leaf, deviceOn: Leaf): Promise<Scene> {
+  async function oneSession(tag: string, primaryOn: Leaf, deviceOn: Leaf,
+                            opts: { deviceTls?: boolean } = {}): Promise<Scene> {
     const X = uniqueNick(tag);
     const chan = uniqueChannel(tag);
     const ops: Record<string, RawSocketClient> = {};
@@ -251,8 +266,12 @@ describe('bouncer: two copies of one session meet at a fork server between their
       seen = await check(ops[deviceOn.key], X);
     }
     expect(seen.primary?.locality, `setup: ${deviceOn.key} knows P's session (${reading(seen)})`).toBe('remote');
-    const { client: d } = await createSaslBouncerClient(acc.account, acc.password,
-      { host: deviceOn.server.host, port: deviceOn.server.port, nick: uniqueNick('rd') });
+    const { client: d } = await createSaslBouncerClient(acc.account, acc.password, {
+      host: deviceOn.server.host,
+      port: opts.deviceTls ? deviceOn.tlsPort : deviceOn.server.port,
+      tls: opts.deviceTls ?? false,
+      nick: uniqueNick('rd'),
+    });
     bouncers.push(d);
     await sleep(1500);
     const before = await check(ops.hub2, X);
@@ -401,25 +420,6 @@ describe('bouncer: two copies of one session meet at a fork server between their
       .toEqual(everywhere(`primary ${s.dNum} + devices none`));
   }
 
-  /**
-   * A case the fork fails until hub2 can hold both clients (ship 2b).  Its
-   * setup must work and its verdict must fail: a broken setup is reported
-   * as a failure of the case, not taken for the failure it expects.
-   */
-  function failsUntilTheRelayHoldsBoth<T = Scene>(name: string, setup: () => Promise<T>,
-                                                  verdict: (s: T) => Promise<void>): void {
-    it.fails(name, async () => {
-      let scene: T;
-      try {
-        scene = await setup();
-      } catch (err) {
-        console.error(`SETUP FAILED, which is not the failure this case expects: ${(err as Error).message}`);
-        return;
-      }
-      await verdict(scene);
-    }, 300_000);
-  }
-
   // ---- hub2's client keeps: the relay rule -------------------------------
 
   it('two live primaries, hub2 has the one that keeps: nobody is killed and every server ends with one primary', async () => {
@@ -435,29 +435,36 @@ describe('bouncer: two copies of one session meet at a fork server between their
     await theLiveOneStays(await meetAtHub2('rh', LEAF3, LEAF2, LEAF3, true));
   }, 300_000);
 
-  // ---- hub2's client does not keep: waits for ship 2b --------------------
+  // ---- hub2's client does not keep: the linking server yields (`Y`) ------
 
-  failsUntilTheRelayHoldsBoth(
-    'two live primaries, hub2 has the one that yields: nobody is killed and every server ends with one primary',
+  it('two live primaries, hub2 has the one with the higher numeric: nobody is killed and every server ends with one primary', async () => {
     // leaf2 splits instead: hub2 keeps leaf3's D and hears leaf2's N for P,
-    // the lower numeric.
-    () => meetAtHub2('rm', LEAF2, LEAF3, LEAF2, false),
-    bothLiveMergeIntoOne);
+    // the lower numeric.  leaf2 yields all the same.
+    await bothLiveMergeIntoOne(await meetAtHub2('rm', LEAF2, LEAF3, LEAF2, false));
+  }, 300_000);
 
-  failsUntilTheRelayHoldsBoth(
-    'a held ghost at hub2 and a live primary arriving: the live one stays and no server keeps the ghost',
+  it('a held ghost at hub2 and a live primary arriving: the live one stays and no server keeps the ghost', async () => {
     // P on leaf2, D on leaf3.  leaf3 splits and makes D the primary; P's
     // socket drops, so leaf2 holds a ghost that hub2 knows.  hub2 hears
-    // leaf3's N for the live D.
-    () => meetAtHub2('rg', LEAF2, LEAF3, LEAF3, true),
-    theLiveOneStays);
+    // leaf3's N for the live D: leaf3 makes D the ghost's device, and
+    // leaf2 hands the session back to D.
+    await theLiveOneStays(await meetAtHub2('rg', LEAF2, LEAF3, LEAF3, true));
+  }, 300_000);
 
-  // What the ghost case above must also keep once it is built.  With only
-  // the server between changed (run 2026-12-18) the case above passed and
-  // these two did not: the arriving client goes under the ghost and is
-  // handed the session back one round trip later, and what its server
-  // says in between still names the ghost, which the ghost's own server
-  // has retired by then.
+  it('a live primary at hub2 with the higher numeric and a held ghost arriving: the live one stays and no server keeps the ghost', async () => {
+    // P on leaf2, D on leaf3.  leaf2 splits; leaf3 makes D the primary and
+    // P's socket drops, so leaf2 holds a ghost.  hub2 has D and hears
+    // leaf2's N for the ghost: leaf2 rebinds its ghost to D.
+    await theLiveOneStays(await meetAtHub2('r3', LEAF2, LEAF3, LEAF2, true));
+  }, 300_000);
+
+  // What the ghost case above must also keep.  With only the server
+  // between changed (run 2026-12-18) the case above passed and these did
+  // not: the arriving client goes under the ghost and is handed the
+  // session back one round trip later, and what its server said in
+  // between still named the ghost, which the ghost's own server had
+  // retired by then.  The linking server now states its devices and the
+  // channel status only once the ghost's server has answered.
 
   /** A scene whose linking side has one more connection (`other`, on `d2`). */
   interface SceneOfTwo extends Scene { other: string; d2: RawSocketClient; mark2: number }
@@ -528,15 +535,13 @@ describe('bouncer: two copies of one session meet at a fork server between their
       .toEqual(everywhere(`primary ${s.dNum} + devices ${s.other}`));
   }
 
-  failsUntilTheRelayHoldsBoth(
-    'a held ghost at hub2 and a live primary with a second device on its server arriving: every server ends with both connections',
-    () => ghostMeetsACopyOfTwo('rv', LEAF3),
-    bothConnectionsStay);
+  it('a held ghost at hub2 and a live primary with a second device on its server arriving: every server ends with both connections', async () => {
+    await bothConnectionsStay(await ghostMeetsACopyOfTwo('rv', LEAF3));
+  }, 300_000);
 
-  failsUntilTheRelayHoldsBoth(
-    'a held ghost at hub2 and a live primary with a device on a server behind its own arriving: every server ends with both connections',
-    () => ghostMeetsACopyOfTwo('rw', LEAF5),
-    bothConnectionsStay);
+  it('a held ghost at hub2 and a live primary with a device on a server behind its own arriving: every server ends with both connections', async () => {
+    await bothConnectionsStay(await ghostMeetsACopyOfTwo('rw', LEAF5));
+  }, 300_000);
 
   /**
    * What `op`'s server shows of `nick` in `chan`: '@' for a channel
@@ -564,35 +569,60 @@ describe('bouncer: two copies of one session meet at a fork server between their
     }
   }
 
-  /** A scene in which D made the channel `made` while its leaf was away. */
-  interface SceneWithChannel extends Scene { made: string }
+  /** A scene in which D made the channel `made` while its leaf was away (TLS-only with `tlsOnly`). */
+  interface SceneWithChannel extends Scene { made: string; tlsOnly?: boolean }
 
   /**
    * As the ghost case; while leaf3 is away D makes a channel there, so D
    * is its operator and the ghost on leaf2 was never in it.
    */
-  async function ghostMeetsAnOperator(): Promise<SceneWithChannel> {
-    const s = await oneSession('ro', LEAF2, LEAF3);
-    const made = uniqueChannel('ro');
+  async function ghostMeetsAnOperator(tag: string, opts: { tlsOnly?: boolean } = {}): Promise<SceneWithChannel> {
+    const s = await oneSession(tag, LEAF2, LEAF3, { deviceTls: opts.tlsOnly });
+    const made = uniqueChannel(tag);
     try {
       await acrossASplit(s.ops.hub2, LEAF3.name, async () => {
         await onceSplit(s, LEAF2, LEAF3, true);
         await join(s.d, made);
         expect(await statusIn(s.ops.leaf3, made, s.X, '@', 10_000),
           'setup: on leaf3 D is the operator of the channel it made').toBe('@');
+        if (opts.tlsOnly) {
+          s.d.send(`MODE ${made} +Z`);
+          expect(await modesOf(s.ops.leaf3, made, 'Z', 10_000),
+            'setup: on leaf3 the channel D made is TLS-only').toContain('Z');
+        }
         s.mark.d = s.d.allLines.length;
       });
     } finally {
       await assertBedLinks();
     }
-    return { ...s, made };
+    return { ...s, made, tlsOnly: opts.tlsOnly ?? false };
+  }
+
+  /** The mode letters `op`'s server shows for `chan`, polled (<= `ms`) until they include `want`. */
+  async function modesOf(op: RawSocketClient, chan: string, want: string, ms: number): Promise<string> {
+    const end = Date.now() + ms;
+    for (;;) {
+      op.clearRawBuffer();
+      op.send(`MODE ${chan}`);
+      let got = '';
+      try {
+        const m = await op.waitForParsedLine(l => l.command === '324'
+          && (l.params[1] ?? '').toLowerCase() === chan.toLowerCase(), 8000);
+        got = (m.params[2] ?? '').replace(/^\+/, '');
+      } catch { /* none came */ }
+      op.clearRawBuffer();
+      if (got.includes(want) || Date.now() >= end) return got;
+      await sleep(1000);
+    }
   }
 
   /**
    * The live one stays, and every server shows it as an operator of the
-   * channel it made: its server gives the channel to the ghost with D's
-   * status when it makes D the ghost's device, and the ghost's server has
-   * handed the session back to D by the time that reaches it.
+   * channel it made: its server gives the channel to the ghost when it
+   * makes D the ghost's device, and states D's status only once the
+   * ghost's server has answered, naming the client that answer made the
+   * primary (D).  In a TLS-only channel the ghost's plain-text connection
+   * does not count against D: the judgment waits for the same answer.
    */
   async function theLiveOneKeepsItsStatus(s: SceneWithChannel): Promise<void> {
     await theLiveOneStays(s);
@@ -608,12 +638,25 @@ describe('bouncer: two copies of one session meet at a fork server between their
     expect(shownOf(s.d.allLines.slice(s.mark.d), s.X)
       .filter(l => l.toLowerCase().includes(s.made.toLowerCase())),
       'D was shown nothing of itself in that channel').toEqual([]);
+    if (s.tlsOnly) {
+      // The case means something only while the channel stays TLS-only.
+      const modes: Record<string, string> = {};
+      for (const name of Object.keys(FORK_SERVERS)) {
+        modes[name] = (await modesOf(s.ops[name], s.made, 'Z', 10_000)).includes('Z') ? 'Z' : 'no Z';
+      }
+      expect(modes, 'every fork server keeps the channel TLS-only').toEqual(everywhere('Z'));
+    }
   }
 
-  failsUntilTheRelayHoldsBoth(
-    'a held ghost at hub2 and a live primary that is an operator of a channel it made while split: every server shows it as that',
-    ghostMeetsAnOperator,
-    theLiveOneKeepsItsStatus);
+  it('a held ghost at hub2 and a live primary that is an operator of a channel it made while split: every server shows it as that', async () => {
+    await theLiveOneKeepsItsStatus(await ghostMeetsAnOperator('ro'));
+  }, 300_000);
+
+  it('the same where the channel is TLS-only, D connects over TLS and the ghost did not: every server shows D as its operator', async () => {
+    // Judged against the ghost, a plain-text connection, D would be kicked
+    // "Net Rider" from its own channel when the ghost's server answers.
+    await theLiveOneKeepsItsStatus(await ghostMeetsAnOperator('rz', { tlsOnly: true }));
+  }, 300_000);
 
   // ---- the two nick times differ: every server must end with one answer ---
 
