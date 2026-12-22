@@ -394,6 +394,7 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 |---------|---------|-------------|
 | `FEAT_GITSYNC_ENABLE` | FALSE | Enable native GitSync functionality |
 | `FEAT_GITSYNC_INTERVAL` | 300 | Sync interval in seconds (`ircd_features.c:F_I(GITSYNC_INTERVAL, 0, 300, 0)`) |
+| `FEAT_GITSYNC_DEADLINE` | 120 | Seconds a whole sync (it runs in a second ircd process, `ircd --gitsync-sync`) may run before it is killed and reported as `Timeout`; used clamped to 30..3600 |
 | `FEAT_GITSYNC_REPOSITORY` | "" | Git repository URL (SSH format) |
 | `FEAT_GITSYNC_BRANCH` | "master" | Git branch to track |
 | `FEAT_GITSYNC_SSH_KEY` | "" | Path to SSH private key for authentication |
@@ -405,7 +406,7 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 | `FEAT_GITSYNC_HOST_FINGERPRINT` | "" | Known host key fingerprint (TOFU) |
 
 **GitSync Architecture**:
-- Uses libgit2 for native git operations without spawning processes
+- Uses libgit2 for the git operations, in a second ircd process (`ircd --gitsync-sync`; natively on Linux the server's own running image, under valgrind or without `/proc` the ircd file on disk) that the server kills at `FEAT_GITSYNC_DEADLINE`; the server itself never calls libgit2
 - Supports SSH key authentication (from ircd.pem or separate key file)
 - TOFU (Trust On First Use) for host key verification
 - Cert tags allow distributing SSL certificates via git

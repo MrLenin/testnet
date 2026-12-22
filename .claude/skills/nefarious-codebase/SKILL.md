@@ -53,6 +53,24 @@ Channel, nick and account names are case-insensitive under the casemapping, but 
 - Left unfolded on purpose: `bouncer_sessions` (opaque ids), webpush (canonical accounts only), multiline content (msgid keys).
 - `by_time` / `by_owner` (the chathistory trim engine's time and owner indexes, 2026-11) fold the target name they embed too — `htc_bt_key`/`htc_owner_key` (`history_trim_codec.c`) call `db_casefold_bytes()` themselves — but **neither is in `history_init`'s `cfs[]` migration list**: both keys start with binary (a big-endian ms timestamp, an owner key), not a plain name prefix, so there is no unfolded legacy spelling to rewrite — every row in them has been folded from birth.
 
+## GitSync: the sync runs in a second process
+
+Every sync runs in `ircd --gitsync-sync` (started like the REHASH check's `ircd -k`: same binary, new image, own process group); the server kills it at `GITSYNC_DEADLINE` and applies the result itself. Modules:
+
+- `ircd/gitsync_git.c` (`include/gitsync_git.h`): the git work, request in, result out, no server header. **Only the child calls libgit2; the parent never does.**
+- `ircd/gitsync_proto.c`: the request and the line records on stdout; `GITSYNC_PROTO` (1) is bumped when they change.
+- `ircd/gitsync_child.c`: the child mode, dispatched by the first statement of `main()`. It reads no config and writes no log. Exit codes: 0 ran, 64 run by hand, 65 another protocol, 66 malformed request, 127 exec failed.
+- `ircd/gitsync_spawn.c`: spawn and kill. `ircd/child_exec.c`: the between-fork-and-exec setup shared with `conf_precheck.c`.
+- `ircd/gitsync_sched.c`: the pure scheduler (IDLE, RUNNING, APPLYING; the queue-one force, the changed-settings check).
+- `ircd/gitsync.c` keeps everything that changes the running server: reading, validating and writing the include file, the rehash, the certificate install, TOFU, notices, statistics.
+- Each module has a CMocka suite that links it alone (`ircd/test/gitsync_*_cmocka`).
+
+Reaper rule: the child is reaped by the event loop. Register it with `register_child()`, and call no other `waitpid()` on it (one would steal or lose the exit status other reapers expect), with one exception: `gitsync_try_reap()` (`ircd/gitsync.c`), at the end of the record pipe and while polling after it, runs a `WNOHANG` `waitpid()` of its own child's pid (a SIGCHLD can be lost while the REHASH check waits inline) and, once that reaps it or finds it gone, calls `unregister_child()` at once, so the loop never reports it again. Keep it the only one.
+
+The kqueue engine (BSDs, macOS) sets SIGCHLD to `SIG_IGN`, so the kernel reaps every child: `register_child()` never reports the sync process, every end takes the lost-status path (`ECHILD` in `gitsync_try_reap()`), and the exit-status diagnoses (127, 66, a signal, any other status) read as "the sync process ended without a result". A complete result still applies: the child writes `end` only after the whole result. Never turn a lost status into a child error.
+
+Repair rule (`gss.repair_next`, decided in `gitsync_sched.c` when a sync is over): the next sync repairs unless the last one's records held a complete result (`end` arrived) with status OK and the server did not kill it; the exit status is no input. `gitsync_git_repair()` removes by descriptor only (`openat()` with `O_NOFOLLOW`, the device and inode checked against the `fstatat()` that chose the entry, `unlinkat()`), follows no link at any depth, and takes only `<checkout>.clone-*` directories the server's effective user owns and `*.lock` regular files or links under `.git`. Only the lock half decides: a `*.lock` it cannot remove, one whose `fstatat()` fails other than with `ENOENT`, or a directory under `.git` it cannot read fails the sync before the fetch (told to the operators), so the next one repairs again. The clone-directory half never fails it: one that stays, or a checkout parent it cannot open or list, is a log-only WARNING with the path and the error (`mkdtemp()` picks a fresh name, and the note can repeat at every repair). Its notes say what was found and done ("the repair removed the lock file <path>"), never a cause: the repair also runs at a process's first sync and after a failed one.
+
 ## Config File Parsing
 
 ### Block ordering (CRITICAL)

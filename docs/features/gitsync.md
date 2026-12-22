@@ -32,6 +32,7 @@ GitSync replaces the shell-based `gitsync.sh` script with a native C implementat
 |------|---------|-------------|
 | `FEAT_GITSYNC_ENABLE` | FALSE | Enable native GitSync |
 | `FEAT_GITSYNC_INTERVAL` | 3600 | Sync interval (seconds) |
+| `FEAT_GITSYNC_DEADLINE` | 120 | Seconds a whole sync may run before its process is killed (used clamped to 30..3600); status `Timeout` |
 | `FEAT_GITSYNC_REPOSITORY` | "" | Git repo URL (SSH format) |
 | `FEAT_GITSYNC_BRANCH` | "master" | Branch to track |
 | `FEAT_GITSYNC_SSH_KEY` | "" | SSH private key path |
@@ -40,6 +41,23 @@ GitSync replaces the shell-based `gitsync.sh` script with a native C implementat
 | `FEAT_GITSYNC_CERT_TAG` | "" | Git tag for SSL cert |
 | `FEAT_GITSYNC_CERT_FILE` | "" | Cert output path (defaults to SSL_CERTFILE) |
 | `FEAT_GITSYNC_HOST_FINGERPRINT` | "" | Known host key (TOFU) |
+
+### The sync process
+
+Every sync runs in a second ircd process, `ircd --gitsync-sync`, started the way the REHASH configuration check starts `ircd -k` (same binary, new image, own process group). The server keeps serving, kills the process at `GITSYNC_DEADLINE`, and applies the result itself.
+
+- **What it does:** only the git work (libgit2). It reads no configuration file and writes no log: the request comes on its stdin, line records go back on its stdout. It has default signals, its own process group and no core dumps, dies with the server on Linux (`PR_SET_PDEATHSIG`), has its own alarm at the deadline plus 10 s, and holds no descriptor of the server's. Run by hand it says what it is for and exits 64. Other exit codes: 65 another protocol, 66 malformed request, 127 exec failed.
+- **What the server keeps:** reading, validating and writing the include file, the rehash, the certificate install, the TOFU bookkeeping, notices and statistics.
+- **Statuses:** `Timeout` (killed at the deadline, with where it was, for example "timed out after 120 s connecting to host:22 (the connection or the SSH handshake)"; the phase named varies: "authenticating to host:22", "fetching from host:22", "updating the checkout", ...) and `Sync process error` (could not start, crashed or died by a signal, malformed result, or another protocol).
+- **Which binary runs:** natively on Linux the sync process is the server's own running image (`/proc/self/exe`), so it is always the server's build, whatever happened to the file on disk. Only a server run under valgrind, or on a system without `/proc`, starts it from the ircd file on disk (the path it was started as, else `SPATH`), which after an upgrade without RESTART can be another build. If that build speaks another GitSync protocol nothing syncs, and the status says "the ircd binary on disk speaks GitSync protocol N; RESTART to sync". A build from before the sync process answers `--gitsync-sync` with its usage text and exit status 1, and the status says "the sync process exited with status 1". RESTART fixes either.
+- **kqueue engine (BSDs, macOS):** SIGCHLD is ignored there, so the kernel reaps every sync process and the server never learns its exit status. A sync that ends with a result works as anywhere (an OK result applies and the next sync does not repair), and another protocol's answer is still told, but the diagnoses read from the exit status (could not be started 127, refused its request 66, died of a signal, exited with status N) all read as "the sync process ended without a result".
+- **Force while a sync runs:** `/GITSYNC force` (local or routed) queues ONE forced sync for when the current one ends; every oper who forced meanwhile is told that sync's result. A periodic tick while a sync runs is skipped. An oper who forces is answered "Triggering GitSync..." at once and hears the result when it is applied; one who has left, or whom the applied configuration exited, is told nothing.
+- **Status:** `GITSYNC status` and `STATS` show `Running: <n> s, <phase>` while a sync runs.
+- **Repair:** at the first sync of every server process (a RESTART or a crash kills a running sync too), and after every sync that did not end with a complete OK result (one the server killed, one that crashed or that something else killed -- the OOM killer, its own alarm, an operator -- and one that failed), the sync first removes every `*.lock` file under `<checkout>/.git` (a regular file or a symbolic link, the link itself) and every `<checkout>.clone-*` directory the server's user owns, then fetches and resets as usual. It removes nothing else: it follows no symbolic link at any depth, and leaves alone a `<checkout>.clone-*` entry that is not a directory or that another user owns. The log says what it removed ("GitSync: the repair removed the lock file <path>", "GitSync: the repair removed the clone directory <path>"), never why: the cause is one of the above. A lock file it cannot remove or look at, or a directory under `.git` it cannot read, fails that sync before the fetch ("cannot repair <checkout>: a lock file under its .git may stay"; the log says which, and the operators are told), and the next sync repairs again; the fetch would fail on such a lock anyway. A clone directory it cannot remove, or a checkout parent it cannot open or list (one the server's user can only search, such as a root-owned 0711 directory), never fails the sync: it is a WARNING in the log only, naming the path and the error, and the sync goes on (a first clone picks a fresh name).
+- **Changed settings:** the result is dropped unapplied ("the configuration changed during the sync; not applied") when `GITSYNC_REPOSITORY`, `GITSYNC_BRANCH`, the host fingerprint, `GITSYNC_CA_FILE` or `GITSYNC_CERT_TAG` changed while the sync ran. Turning `GITSYNC_ENABLE` off kills a running sync.
+- **SSH key:** when `GITSYNC_SSH_KEY` names a missing key, the server generates it before the sync, for an SSH remote only. `/GITSYNC pubkey` is unchanged.
+- **Cost:** the fork before the exec costs the main loop time in proportion to the server's memory, as the REHASH check does: about 6 ms at 256 MB RSS and 22 ms at 1 GB, measured on a native run (not under valgrind).
+- **Code:** `ircd/gitsync_git.c` (git work), `gitsync_proto.c` (request and records, `GITSYNC_PROTO` 1), `gitsync_child.c`, `gitsync_spawn.c`, `child_exec.c`, `gitsync_sched.c` (pure scheduler: IDLE, RUNNING, APPLYING); each has a CMocka suite.
 
 ## GITSYNC Oper Command
 
