@@ -37,3 +37,6 @@ backups/
 .superpowers/
 tests/tests/leak-soak-results/
 data/.x3_admin_created_*
+
+# The deferred-items register and its derivatives are kept locally only.
+.claude/para/areas/deferred-*
