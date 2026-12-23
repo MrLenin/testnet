@@ -5,8 +5,8 @@ X3 task, keep the JOIN fix".** What is built now is the ircd fix under "Design: 
 Keeping registered channels moved to "Long term". Line numbers are the checkouts of 2026-12-23
 (ircd `815d6197`, X3 `423fadc`, stock `nefarious-upstream`).
 
-**Built 2026-12-23, nothing pushed:** the JOIN fix, on `fix/destruct-join-ts` (`65fd74a2`, on the
-fork tip `815d6197`) and by hand on `fix/destruct-join-ts-master` (`af146f33`, off `master`
+**Built 2026-12-23, nothing pushed:** the JOIN fix, on `fix/destruct-join-ts` (`28ecf67f`, on the
+fork tip `815d6197`) and by hand on `fix/destruct-join-ts-master` (`bc8bbaa0`, off `master`
 `aa169044`). Fork: five unit cases in `s2s_handlers_cmocka` (three red before the fix), and the bed
 file `tests/src/ircv3/destruct-resync-join-ts.test.ts` (testnet `0a5e6ac5`; a, b, c red on the
 bed's build, all four green on the fix). `master`: a unit case for the receiving side in
@@ -15,8 +15,15 @@ bed's build, all four green on the fix). `master`: a unit case for the receiving
 
 **After the independent review (same day):** the two edits stand. Three texts were untrue of the
 code and are corrected on both branches (the "Known limit" below, a third sender of a JOIN with no
-timestamp, what the DESTRUCT answer's MODE carries). Open for the user: whether the KICK bounce's
-JOIN should name the timestamp too, and whether "the server's own time" stays the value.
+timestamp, what the DESTRUCT answer's MODE carries). The user then agreed (05:39, "yeah I guess") to a third edit: the KICK bounce's JOIN names the
+timestamp too. Built on both branches: a unit case on the fork (`reveal_handlers_cmocka`, red then
+green), a bed case (case f, red on the bed's unfixed build; its green run waits for the bed
+re-test at ship), compiled only on `master`. Still open for the user: whether "the server's own
+time" stays the value.
+
+The user also said, of this whole document's plan: "This wasn't really what I had been looking to
+plan though". What was wanted is the design under "Long term" and beyond it (services the ircd
+manages itself, no single point of failure); that design is not written.
 
 ## Intent
 
@@ -120,10 +127,10 @@ Own change branch off the fork tip; the same fix as a PR to evilnet `master`.
   and a CREATE (`m_destruct.c`'s second case), or at a KICK bounce, it can be seconds old, and a
   clock one second behind is enough. The servers still end on one timestamp, which a channel at 0
   did not.
-- A third sender of a JOIN with no timestamp, found by the review and left as it is: a KICK
-  bounce (`m_kick.c`: the kicked member is sent back with `J <chan>`), on every build. The
-  receiving side covers it on a fixed server; an unfixed server whose copy is gone still makes
-  the channel at 0.
+- A third sender of a JOIN with no timestamp, found by the review: a KICK bounce (`m_kick.c`: the
+  kicked member is sent back with a JOIN). It now names the channel's timestamp too. What that
+  changes on a server that still has the channel: the JOIN is judged like any other, so an older
+  timestamp wins there with a wipe, where the JOIN without one changed only the membership.
 - Not covered: a BURST or CREATE that carries 0 still puts the receiving server's channel at 0, so
   a relink of a server holding a 0 moves the 0 across (its restart removes it).
 - Test first: unit cases and a bed case that show the 0, then the fix.
