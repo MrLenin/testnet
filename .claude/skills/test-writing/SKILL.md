@@ -595,6 +595,45 @@ my_new_cmocka: my_new_cmocka.c test_stub.o
   size: the `chathistory.pm` opt-out tests were rewritten that way on 2026-09-02. When triaging a
   PM-history failure, check the returned timestamps for staleness before suspecting the diff.
 
+### Bed-run traps on the multi profile (learned 2026-12-16)
+
+Seven cases failed on a build that was fine; every one was the test or the bed. Fingerprints:
+
+- **A file that stops a server waits for the bed to be whole again.** `docker start nefarious3`
+  returns at once; hub2 and the four servers behind it take about two minutes to link back. The
+  next file meanwhile meets a hub that knows history stores are away (chathistory pages marked
+  `evilnet.github.io/chathistory-partial`, no end tag), LUSERS counters that still move, and a
+  relink burst that delays answers past a helper's bound. Every file that stops hub2 now ends its
+  `afterAll` with `await bedWhole()` (`helpers/bed-control.ts`: the hub's LINKS lists as many
+  servers as server containers run) and a 300 s hook timeout. A new file that stops, pauses or
+  squits a server does the same.
+- **hub2 links back by itself 30 s after a SQUIT** (`connectfreq`, `autoconnect = yes`). A case
+  that reads a counters baseline with hub2 dropped and compares more than 30 s later sees five
+  more servers on the map: drop it again before the comparison (`bouncer-hold-on-join`'s
+  `countersMatch`).
+- **Three fork servers kill a session at a relink.** A fork server that sees two remote copies of
+  one session under one nick with equal nick times settles them by the classic collision and KILLs
+  both (three-fork audit 0.1, open). Tests written for the two-fork-server prod graph stop hub2
+  for the file; a test of that fix must keep it linked.
+- **AuthServ REGISTER makes no account.** X3 keeps its accounts in Keycloak and answers REGISTER
+  with the web address. A fresh account is `kcAdmin.createUser()` (`helpers/x3-keycloak.ts`),
+  deleted in `afterAll`.
+- **`collectLines(…, timeoutMs)` gives up after one second with no line**, whatever the bound. An
+  answer that waits for other servers (a federated SEARCH, a page with storage peers) can come
+  later: loop until the closing line or a deadline, as `labeled-response.test.ts`'s `exchange()`
+  does.
+- **A user mode set on a pool account is an account row** (`+i` is `umode.invisible`) and comes
+  back at every later login. A held ghost that is `+i` drops from a non-member's NAMES in whatever
+  file takes the account next. Take the mode off again in `finally`.
+- **An overlong line no longer drops the client.** Over 512 bytes it is cut and answered 417; only
+  a line that does not end within 65536 bytes is an "Excess Flood" exit. A test that needs a
+  connection fault sends the long one.
+- **A PART with no message carries the channel as the trailing parameter** (`PART :#chan`): match
+  `PART :?#chan`.
+- **The readable reporter prints only the first line of an assertion message.** For a failure
+  that dumps the lines it got, rerun the one case with `--reporter=verbose`, or read the hub's
+  debug log (`docker logs nefarious --since … --until …`), which has every line parsed and sent.
+
 ## Part 3: irctest Conformance Harness
 
 [`irctest`](https://github.com/progval/irctest) is a Python protocol conformance suite for IRCds — spins up our server in temp dirs and verifies responses match Modern / RFC / IRCv3 specs. Complements the Vitest integration tests on the protocol-correctness axis.

@@ -191,6 +191,40 @@ export async function healLeaf(opHub: RawSocketClient): Promise<void> {
 }
 
 /**
+ * Split the leaf and KEEP it split: a local JUPE of its name on the hub.
+ * A plain SQUIT (splitLeaf) lasts at most the leaf's connect frequency
+ * (30 s on the bed: it autoconnects); a jupe drops the link and refuses
+ * every attempt until it is lifted (releaseLeaf) or `seconds` have passed.
+ * The leaf keeps running with no server linked.
+ */
+export async function holdLeafSplit(opHub: RawSocketClient, seconds: number): Promise<void> {
+  opHub.send(`JUPE +${LEAF_NAME} ${seconds} :held split (test)`);
+  const gone = await waitLink(opHub, LEAF_NAME, false, 20000);
+  if (!gone) throw new Error(`${LEAF_NAME} did not leave LINKS within 20s of the JUPE`);
+}
+
+/** Lift the jupe of holdLeafSplit (harmless when there is none) and relink. */
+export async function releaseLeaf(opHub: RawSocketClient): Promise<void> {
+  opHub.send(`JUPE -${LEAF_NAME} 1 :held split over (test)`);
+  await sleep(500);
+  await healLeaf(opHub);
+}
+
+/** releaseLeaf from a fresh oper, for afterAll: never throws. */
+export async function releaseLeafQuietly(): Promise<void> {
+  let op: RawSocketClient | null = null;
+  try {
+    op = await operOn(HUB);
+    op.send(`JUPE -${LEAF_NAME} 1 :held split over (test)`);
+    await sleep(500);
+  } catch (err) {
+    console.warn(`could not lift the leaf's jupe on the hub: ${(err as Error).message}`);
+  } finally {
+    if (op) { try { op.send('QUIT'); op.close(); } catch { /* gone */ } }
+  }
+}
+
+/**
  * Send `cmd` (PRIVMSG by default) with optional client-only `clientTags`
  * (e.g. `+reply=<msgid>`) to `target` on `c`, and return the msgid from its
  * own echo.

@@ -40,10 +40,11 @@ import {
   type CountedMember,
   type Counters,
 } from '../helpers/index.js';
-import { authenticateSaslPlain, authenticateSaslOAuthBearer } from '../helpers/sasl';
+import { authenticateSaslPlain } from '../helpers/sasl';
 import { ensureWebhookListener, withoutWebhookListener } from '../helpers/keycloak-listener';
 import { createRawSocketClient } from '../helpers/ircv3-client';
-import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
+import { createLeafOperClient, leafAddress, whoisAccount } from '../helpers/webhook-post';
+import { linkFakeServer } from '../helpers/fake-server.js';
 import { netemOn, netemOffAll } from '../helpers/netem.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
@@ -75,7 +76,10 @@ const CONFLICT_TEXT = 'The session and this connection belong to different ident
  *  - when the session's primary is our own held ghost, the client takes
  *    the slot (BX P ghost -> client on L).
  * A join the session refuses (another Keycloak user's, full, TLS) gives
- * FAIL and leaves the hold off, with nothing on the wire (U2).
+ * FAIL and sets nothing, with nothing on the wire (U2). The client's own
+ * +b is not the test of that: the hold preference is account-wide
+ * (nefarious 16b4ec17), so the session's primary turning hold on has
+ * already made every connection of the account on its server +b.
  *
  * The bed's multi profile also links hub2 (an older third fork server) to
  * the hub; the prod graph has two fork servers, so the cases take hub2 off.
@@ -200,6 +204,16 @@ async function invites(c: RawSocketClient): Promise<string[]> {
   await c.waitForParsedLine(m => m.command === '337', 8000);
   return c.allParsedLines.slice(mark).filter(m => m.command === '336')
     .map(m => (m.params[m.params.length - 1] ?? '').toLowerCase());
+}
+
+/** The lines of the hub's user log (ircd-user.log) that contain `text`. */
+function hubUserLog(text: string): string[] {
+  let out = '';
+  try {
+    out = execFileSync('docker', ['exec', 'nefarious', 'cat', '/home/nefarious/ircd/ircd-user.log'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  } catch { /* no log */ }
+  return out.split('\n').filter(l => l.includes(text));
 }
 
 /** The hub is still up after `since`: its container runs, `op` (on it) gets
@@ -331,7 +345,7 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
 
   /** An IRC operator on the hub that may send METADATA (the cap gates it). */
   async function metadataOper(): Promise<RawSocketClient> {
-    const op = await connectClient(PRIMARY_SERVER, 'hmdop', ['draft/metadata-2']);
+    const op = await connectClient(PRIMARY_SERVER, 'hmdop', ['batch', 'draft/metadata-2']);
     clients.push(op);
     op.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
     await op.waitForNumeric('381', 8000);
@@ -386,6 +400,48 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     return /Keycloak id::\s*(\S+)/.exec((await check(op, nick))?.rawLines.find(l => /Keycloak id::/.test(l)) ?? '')?.[1] ?? '';
   }
 
+  /**
+   * An account change of the hub's client `nick` to `account` made by a
+   * server, as services make one (X3's rename of a logged-in user): a fake
+   * P10 leaf (helpers/fake-server.ts, the hub's fuzz Connect block) links
+   * in, sends `AC <numeric> M <account> 0 <id>` -- the form a fork server
+   * itself sends for a Keycloak account: timestamp 0, the compact Keycloak
+   * id -- and leaves again. ms_account only requires a server source.
+   *
+   * Since #223 a SASL re-authentication can no longer change a logged-in
+   * client's account (sasl_reauth_refused()), so this is the one way left
+   * to put a session's connection under another account; the bed's X3
+   * cannot RENAME a Keycloak account. Returns once both fork servers show
+   * `nick` under `account` and the fake server is gone from LINKS.
+   */
+  async function servicesAccountChange(hubOp: RawSocketClient, leafOp: RawSocketClient, nick: string,
+    account: string, kcUuid: string): Promise<void> {
+    const num = await numericOf(hubOp, nick);
+    expect(num, `setup: ${nick}'s numeric on the hub`).toMatch(NUMERIC);
+    const id = Buffer.from(kcUuid.replace(/-/g, ''), 'hex').toString('base64url');
+    expect(id, `setup: ${account}'s compact Keycloak id`).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    const fake = await linkFakeServer();
+    try {
+      fake.send(`${fake.numeric} AC ${num} M ${account} 0 ${id}`);
+      await fake.roundTrip();
+      // The hub applied it once the round trip is back; the leaf has it
+      // when the hub's relay arrives (no ordering with our sockets: poll).
+      for (const [op, where] of [[hubOp, 'hub'], [leafOp, 'leaf']] as const) {
+        let now = '';
+        for (let i = 0; i < 20 && now.toLowerCase() !== account.toLowerCase(); i++) {
+          now = await whoisAccount(op, nick);
+          if (now.toLowerCase() !== account.toLowerCase()) await sleep(500);
+        }
+        expect(now, `setup: the ${where} shows ${nick} logged in as ${account} after the services AC M`).toBe(account);
+      }
+      expect(await kcIdOf(hubOp, nick), `setup: the hub took ${account}'s Keycloak id from the AC M`).toBe(id);
+    } finally {
+      await fake.squit('hold-on-join: services account change done');
+    }
+    expect(await waitLink(hubOp, fake.name, false, 15_000), 'setup: the fake server left the hub').toBe(true);
+    expect(await waitLink(leafOp, fake.name, false, 15_000), 'setup: the fake server left the leaf').toBe(true);
+  }
+
   /** A SASL PLAIN login of `user` on the hub as `nick` (no other cap). */
   async function plainSasl(user: string, pw: string, nick: string): Promise<RawSocketClient> {
     const c = await createRawSocketClient(PRIMARY_SERVER.host, PRIMARY_SERVER.port);
@@ -400,9 +456,24 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     return c;
   }
 
+  /** `op`'s session rows of `account`, polled until there are `want` (or 10 s). */
+  async function rowsSettle(op: RawSocketClient, account: string, want: number): Promise<string[]> {
+    let rows: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      rows = await accountRows(op, account);
+      if (rows.length === want) break;
+      await sleep(500);
+    }
+    return rows;
+  }
+
   /** Both fork servers' counters against the roles of the account's connections. */
   async function countersMatch(hubOp: RawSocketClient, leafOp: RawSocketClient, hubZ0: Counters,
     leafZ0: Counters, members: CountedMember[], when: string): Promise<void> {
+    // The baselines were read with hub2 dropped (opers()), and hub2 connects
+    // back by itself every 30 s: a case that takes longer than that would be
+    // compared with five more servers on the map than its baseline had.
+    if (hub2WasLinked) await dropHub2(hubOp);
     const hubWant = expectedCounters(hubZ0, HUB_NAME, members);
     expect.soft(await settledCounters(hubOp, hubWant), `the hub's counters ${when}`).toEqual(hubWant);
     const leafWant = expectedCounters(leafZ0, LEAF_NAME, members);
@@ -619,7 +690,8 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     const pNum = await numericOf(hubOp, X);
     const jNum = await numericOf(leafOp, J0);
     expect(jNum, "J's numeric").toMatch(NUMERIC);
-    await sleep(1000);
+    // The leaf must have read P's BS C before J acts (see test 6).
+    expect(await rowsSettle(leafOp, account, 1), "setup: the leaf knows P's session").toHaveLength(1);
 
     const mJ = j.allParsedLines.length;
     const mS = slotOp.allParsedLines.length;
@@ -783,19 +855,33 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
   }, 240_000);
 
   /**
-   * Test 5 (U2): a join the session refuses gives FAIL, leaves the hold
-   * off, and puts nothing on the wire. The bed can build two of the three
+   * Test 5 (U2): a join the session refuses gives FAIL, changes nothing
+   * and puts nothing on the wire. The bed can build two of the three
    * refusals with a feature: the session full (BOUNCER_MAX_ALIASES) and
    * TLS required (BOUNCER_REQUIRE_TLS); another Keycloak user's session is
    * its own case below.
+   *
+   * J's +b: the hold preference is account-wide and mode-synced (nefarious
+   * 16b4ec17, user decision 2026-11-01): P's BOUNCER SET HOLD on writes the
+   * account's row, and the row sets +b on every connection of the account
+   * on P's server, J included -- told as its own MODE (umode_sync_apply).
+   * That path joins no session (only a client's own hold-on command does),
+   * so J is +b and in no session when it asks. The refusal sets nothing:
+   * J's modes are exactly what they were before each refused attempt, and
+   * no MODE line reaches it.
+   *
+   * The TLS row's J is refused the join and nothing else: a plaintext
+   * login beside its account's session keeps the account's other bouncer
+   * commands (PERSISTENCE STATUS answers it).  P, a plaintext primary from
+   * before the setting was turned on, is in its session.
    */
   for (const refusal of [
     { name: 'full', feature: 'BOUNCER_MAX_ALIASES', on: '1', off: '4', code: 'SESSION_FULL',
       text: 'Account already has an active session on this network' },
     { name: 'TLS', feature: 'BOUNCER_REQUIRE_TLS', on: 'TRUE', off: 'FALSE', code: 'TLS_REQUIRED',
-      text: "The account's session requires a TLS connection; reconnect with TLS to join it" },
+      text: 'Bouncer sessions require a TLS connection; reconnect with TLS' },
   ]) {
-    it(`a +b the session refuses (${refusal.name}) gives FAIL: the hold stays off, J stays as it was, nothing goes on the wire`, async (ctx) => {
+    it(`a +b the session refuses (${refusal.name}) gives FAIL: J stays as it was (in no session, its modes unchanged), nothing goes on the wire`, async (ctx) => {
       const { account, password } = await prodGraph(ctx);
       const { hubOp, leafOp } = await opers();
       const X = uniqueNick('fx');
@@ -805,8 +891,16 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
 
       await holdOff(account, password);
       const j = await plainLogin(account, password, 'hub', J0);
+      expect(await umodes(j, J0), "setup: J logged in under the account's hold preference off: not +b").not.toMatch(/b/);
       const p = await plainLogin(account, password, 'hub', X);
+      const mJb = j.allParsedLines.length;
       expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
+      // The account-wide preference reaches J as its own mode change, and
+      // leaves it in no session.
+      expect(await seen(j, mJb, raw => new RegExp(` MODE ${reEscape(J0)} :?\\+b`, 'i').test(raw)),
+        "P's hold on is account-wide: J is told MODE +b").toBe(true);
+      expect(await umodes(j, J0), 'J is +b from the account preference').toMatch(/b/);
+      expect(await inSession(hubOp, J0), 'the preference alone puts J in no session').toBe(false);
       const members: CountedMember[] = [{ role: 'live', home: HUB_NAME }, { role: 'live', home: HUB_NAME }];
       if (refusal.name === 'full') {
         // A device of P's on the hub fills the session at one alias.
@@ -821,13 +915,17 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       await sleep(500);
       const jNum = await numericOf(hubOp, J0);
       const jSid = await clientSessionId(hubOp, J0);
+      const modesBefore = await umodes(j, J0);
+      expect(modesBefore, 'setup: J is +b before it asks').toMatch(/b/);
 
       const mJ = j.allParsedLines.length;
       const since = new Date().toISOString();
       const fail = await reply(j, `MODE ${J0} +b`, raw => / FAIL /.test(raw) || / MODE /.test(raw));
       expect(fail, 'J is refused').toMatch(new RegExp(`FAIL MODE ${refusal.code} \\S+ :${reEscape(refusal.text)}`));
       await sleep(2000);
-      expect(await umodes(j, J0), 'J is not +b').not.toMatch(/b/);
+      expect(j.allParsedLines.slice(mJ).filter(m => m.command === 'MODE').map(m => m.raw),
+        'the refused +b sends J no MODE line').toEqual([]);
+      expect(await umodes(j, J0), "the refusal leaves J's modes as they were").toBe(modesBefore);
       expect(lastNick(j), 'J keeps its nick').toBe(J0);
       expect(await inSession(hubOp, J0), 'J is in no session').toBe(false);
       expect(await clientSessionId(hubOp, J0), 'J keeps its id').toBe(jSid);
@@ -846,11 +944,13 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       const mJ2 = j.allParsedLines.length;
       expect(await reply(j, 'BOUNCER SET HOLD on', raw => / (FAIL|NOTE) BOUNCER /.test(raw)),
         'BOUNCER SET HOLD on is refused').toMatch(new RegExp(`FAIL BOUNCER ${refusal.code} SET :${reEscape(refusal.text)}`));
-      const statusBefore = await reply(j, 'PERSISTENCE STATUS', raw => / PERSISTENCE STATUS /.test(raw));
+      const statusBefore = await reply(j, 'PERSISTENCE STATUS', raw => / PERSISTENCE STATUS | FAIL PERSISTENCE /.test(raw));
+      expect(statusBefore, 'STATUS answers').toMatch(/ PERSISTENCE STATUS /);
       j.clearRawBuffer();
       const mP = j.allParsedLines.length;
       j.send('PERSISTENCE SET ON');
-      await seen(j, mP, raw => / PERSISTENCE STATUS /.test(raw));
+      // The WARN is the last line, after the STATUS.
+      expect(await seen(j, mP, raw => / WARN PERSISTENCE /.test(raw)), 'PERSISTENCE SET ON is answered').toBe(true);
       await sleep(500);
       const pLines = j.allParsedLines.slice(mP).map(m => m.raw);
       expect(pLines.filter(l => / FAIL /.test(l)), 'PERSISTENCE SET ON sends no FAIL').toEqual([]);
@@ -862,7 +962,10 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       await sleep(1000);
       expect(lastNick(j), 'J keeps its nick').toBe(J0);
       expect(await inSession(hubOp, J0), 'J is in no session').toBe(false);
-      expect(await umodes(j, J0), 'J is not +b').not.toMatch(/b/);
+      expect(j.allParsedLines.slice(mJ2).filter(m => m.command === 'MODE').map(m => m.raw),
+        'neither refused command sends J a MODE line').toEqual([]);
+      expect(await umodes(j, J0), "the refusals leave J's modes as they were").toBe(modesBefore);
+      expect(await clientSessionId(hubOp, J0), 'J keeps its id').toBe(jSid);
       expect(closedOrKilled(j, mJ2), 'J stays connected').toEqual([]);
       expect(naming(parsedServerLines('nefarious2', since), jNum), 'the leaf heard nothing of J').toEqual([]);
       expect(naming(parsedServerLines(SLOT.container, since), jNum), 'the slot heard nothing of J').toEqual([]);
@@ -1016,6 +1119,11 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       const sess = (await bouncerInfo(p))?.sessionId ?? '';
       const pNum = await numericOf(hubOp, X);
       const jNum = await numericOf(leafOp, J0);
+      // The leaf joins J to the session it knows of.  P's BS C can sit behind
+      // the account's metadata rows on the link (a few hundred lines for a
+      // pool account), and a leaf that has not read it yet makes J a session
+      // of its own instead -- so the leaf's copy is waited for, not assumed.
+      expect(await rowsSettle(leafOp, account, 1), "setup: the leaf knows P's session").toHaveLength(1);
       const since = new Date().toISOString();
       const mJ = j.allParsedLines.length;
       const r = await reply(j, cmd.send, raw => cmd.done.test(raw));
@@ -1057,6 +1165,10 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     const p = await plainLogin(account, password, 'hub', X);
     expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
     const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    // A attaches to the session the leaf knows of: P's BS C can sit behind
+    // the account's metadata rows on the link, so the leaf's copy is waited
+    // for (as in the leaf joins above), not assumed.
+    expect(await rowsSettle(leafOp, account, 1), "setup: the leaf knows P's session").toHaveLength(1);
     const ra = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: uniqueNick('sa') });
     const a = ra.client;
     bouncers.push(a);
@@ -1154,6 +1266,8 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     const p = await plainLogin(account, password, 'hub', X);
     expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
     const sess = (await bouncerInfo(p))?.sessionId ?? '';
+    // As above: the leaf's copy of P's session is waited for before A's login.
+    expect(await rowsSettle(leafOp, account, 1), "setup: the leaf knows P's session").toHaveLength(1);
     const ra = await createSaslBouncerClient(account, password, { host: leafHost, port: leafPort, nick: uniqueNick('da') });
     const a = ra.client;
     bouncers.push(a);
@@ -1380,14 +1494,18 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
   }, 300_000);
 
   /**
-   * Fix round 1, I1 (ruling W3-T12c-2b-f1b): P, the primary of the
-   * account's session, re-authenticates by OAUTHBEARER to another account:
-   * the session stays listed under the first account with a primary of
-   * another identity. A +b of the first account is refused (never a join
-   * into another identity), and a login of it registers in no session
-   * (never an alias of another identity).
+   * A services rename under the session (AC M from a server; a SASL
+   * re-authentication to another account is refused since #223, so the
+   * fake P10 server stands in for services).  The session was filed under
+   * the first account and its primary is now another account's: the
+   * session ends with the rename (nefarious2#323).  It is not re-filed
+   * under the new name and it does not stay behind under the old one with
+   * a primary of another identity, which is what this case pinned before
+   * (ruling W3-T12c-2b-f1b: such a session refused every join).  The
+   * renamed primary carries on in no session, and the first account is
+   * free again: a +b of it makes a new session, and a login joins that.
    */
-  it('an account change under the session: a +b of its account is refused and a login registers in no session -- never into another identity', async (ctx) => {
+  it('a services rename under the session ends it: the renamed primary is in no session, and its old account makes a new one that a login joins', async (ctx) => {
     if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
       console.warn('SKIPPED: needs the prod graph');
       ctx.skip();
@@ -1408,7 +1526,7 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     const leafZ0 = await stableCounters(leafOp);
     try {
       await kc.make(ua, pw);
-      await kc.make(ub, pw);
+      const idB = await kc.make(ub, pw);
       accounts.push({ account: ua, password: pw });
       const X = uniqueNick('ox');
       const J0 = uniqueNick('oj');
@@ -1416,47 +1534,68 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       await holdOff(ua, pw);
       const j = await plainLogin(ua, pw, 'hub', J0);
       const p = await plainLogin(ua, pw, 'hub', X);
+      const idA = await kcIdOf(hubOp, X);
+      expect(idA, "setup: P's Keycloak id (A's)").not.toBe('');
+      const mJb = j.allParsedLines.length;
       expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
       const sess = (await bouncerInfo(p))?.sessionId ?? '';
       expect(sess, "P's session").not.toBe('');
+      // The preference is account-wide (16b4ec17): J, A's other connection,
+      // is told +b by the row and stays in no session.
+      expect(await seen(j, mJb, raw => new RegExp(` MODE ${reEscape(J0)} :?\\+b`, 'i').test(raw)),
+        "P's hold on is account-wide: J is told MODE +b").toBe(true);
+      expect(await inSession(hubOp, J0), 'the preference alone puts J in no session').toBe(false);
+      const pNum = await numericOf(hubOp, X);
+      expect(await accountRows(hubOp, ua), "setup: A's one session on the hub").toHaveLength(1);
 
-      // P becomes the other account; the session stays listed under A.
-      const r = await authenticateSaslOAuthBearer(p, await kc.token(ub, pw));
-      expect(r.success, `OAUTHBEARER as ${ub}: ${r.error}`).toBe(true);
-      expect(r.account, "P's account now").toBe(ub);
-      await sleep(1000);
-      expect((await accountRows(hubOp, ua)).join(' '), "the session is still listed under A").toContain(sess);
-      const jNum = await numericOf(hubOp, J0);
+      // Services rename P to B.  The session ends: nothing is listed under
+      // A on either server, nothing was filed under B, and P is the same
+      // connection, now B's, in no session.
+      const mP = p.allParsedLines.length;
+      await servicesAccountChange(hubOp, leafOp, X, ub, idB);
+      expect(await rowsSettle(hubOp, ua, 0), "the rename ended A's session on the hub").toEqual([]);
+      expect(await rowsSettle(leafOp, ua, 0), "the rename ended A's session on the leaf").toEqual([]);
+      expect(await accountRows(hubOp, ub), 'the session was not filed under B').toEqual([]);
+      expect(await inSession(hubOp, X), 'P is in no session').toBe(false);
+      expect(await numericOf(hubOp, X), 'P is the same connection').toBe(pNum);
+      expect(closedOrKilled(p, mP), 'P stays connected').toEqual([]);
+      expect(closedOrKilled(j, mJb), "J, A's other connection, stays connected").toEqual([]);
 
-      // J (A) turns +b: refused, nothing set, nothing on the wire.
-      const mJ = j.allParsedLines.length;
-      const since = new Date().toISOString();
-      const fail = await reply(j, `MODE ${J0} +b`, raw => / FAIL /.test(raw) || / MODE /.test(raw));
-      expect.soft(fail, 'J is refused').toMatch(/FAIL MODE SESSION_CONFLICT /);
-      await sleep(2000);
-      expect.soft(lastNick(j), 'J keeps its nick').toBe(J0);
-      expect.soft(await inSession(hubOp, J0), 'J is in no session').toBe(false);
-      expect.soft(await umodes(j, J0), 'J is not +b').not.toMatch(/b/);
-      expect(closedOrKilled(j, mJ), 'J stays connected').toEqual([]);
-      expect.soft(naming(parsedServerLines('nefarious2', since), jNum), 'the leaf heard nothing of J').toEqual([]);
+      // J (A) turns +b: A has no session now, so nothing refuses it.  J
+      // makes A's new session and is its primary.
+      const fail = await reply(j, `MODE ${J0} +b`, raw => / FAIL /.test(raw), 4000);
+      expect(fail, 'J is not refused').toBe('');
+      let joined = false;
+      for (let i = 0; i < 20 && !joined; i++) {
+        joined = await inSession(hubOp, J0);
+        if (!joined) await sleep(500);
+      }
+      expect(joined, "J is in a session: A's new one").toBe(true);
+      const rowsNew = await rowsSettle(hubOp, ua, 1);
+      expect(rowsNew, 'A has one session again').toHaveLength(1);
+      expect(rowsNew[0], 'a new session, not the ended one').not.toContain(sess);
+      expect(lastNick(j), 'J keeps its nick').toBe(J0);
 
-      // A login of A with the preference on registers in no session.
+      // A login of A with the preference on joins that session as J's
+      // device (it registered in no session while a primary of another
+      // identity held the old one).
       mdOp.send(`METADATA *${ua} SET draft/persistence/hold private :1`);
       await sleep(1500);
       const rl = await createSaslBouncerClient(ua, pw, { nick: L0 });
       bouncers.push(rl.client);
       await sleep(1000);
-      expect.soft(lastNick(rl.client), 'the login keeps its own nick (no alias of P)').toBe(L0);
-      expect.soft(await inSession(hubOp, L0), 'the login is in no session').toBe(false);
-      expect(await kcIdOf(hubOp, L0), "the login is A's").not.toBe('');
+      expect(lastNick(rl.client).toLowerCase(), "the login is J's device").toBe(J0.toLowerCase());
+      expect(await inSession(hubOp, X), 'P, renamed, is still in no session').toBe(false);
+      expect(await kcIdOf(hubOp, X), "P is B's").not.toBe(idA);
+      expect(await rowsSettle(leafOp, ua, 1), "the leaf knows A's new session").toHaveLength(1);
       await countersMatch(hubOp, leafOp, hubZ0, leafZ0,
-        [{ role: 'live', home: HUB_NAME }, { role: 'live', home: HUB_NAME }, { role: 'live', home: HUB_NAME }],
-        'after the refusals');
+        [{ role: 'live', home: HUB_NAME }, { role: 'live', home: HUB_NAME }, { role: 'alias', home: HUB_NAME }],
+        'after the rename');
     } finally {
       for (const c of bouncers) {
         try { await bouncerDisableHold(c); } catch { /* gone */ }
       }
-      hubOp.send(`BOUNCER ORESET ${ua}`);
+      for (const u of [ua, ub]) hubOp.send(`BOUNCER ORESET ${u}`);
       await sleep(1500);
       for (const u of [ua, ub]) {
         try { await kc.remove(await kc.id(u)); } catch (err) {
@@ -1467,15 +1606,15 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
   }, 240_000);
 
   /**
-   * Fix round 2, N4: P, the primary of A's session, re-authenticates by
-   * OAUTHBEARER to B and then turns hold on. P is still the primary of A's
-   * session (the record keeps its pointer); B has no session, so a check by
-   * account alone read P as in no session and made B one, with P the
-   * primary of two. A client that is some session's primary or device by
-   * itself is never a joiner: refused as another identity's (SESSION_CONFLICT;
-   * the WARN form on PERSISTENCE), and B gets no session.
+   * The renamed primary then turns hold on.  Before nefarious2#323 the
+   * record of the first account's session kept its pointer to P, so P was
+   * refused as another identity's (SESSION_CONFLICT, fix round 2, N4) and
+   * its new account could get no session while that one lived.  The rename
+   * ends that session now, so nothing holds P: its new account gets a
+   * session of its own with P as its primary, and the first account's
+   * stays ended.
    */
-  it("a primary whose account changed under its session turns hold on: refused, and its new account gets no session", async (ctx) => {
+  it("a primary renamed by services turns hold on: its new account gets a session of its own, and the old account's stays ended", async (ctx) => {
     if (!(await slotUp()) || !(await isSecondaryServerAvailable())) {
       console.warn('SKIPPED: needs the prod graph');
       ctx.skip();
@@ -1495,7 +1634,7 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
     const leafZ0 = await stableCounters(leafOp);
     try {
       await kc.make(ua, pw);
-      await kc.make(ub, pw);
+      const idB = await kc.make(ub, pw);
       accounts.push({ account: ua, password: pw });
       const X = uniqueNick('nx');
       await holdOff(ub, pw);
@@ -1505,46 +1644,34 @@ describe('bouncer: turning hold on joins the account\'s session', () => {
       expect(await bouncerEnableHold(p), 'P turns hold on').toBe(true);
       const sess = (await bouncerInfo(p))?.sessionId ?? '';
       expect(sess, "P's session").not.toBe('');
+      const pNum = await numericOf(hubOp, X);
+      expect(await accountRows(hubOp, ua), "setup: A's one session").toHaveLength(1);
 
-      // P becomes B; A's session keeps P as its primary.
-      const r = await authenticateSaslOAuthBearer(p, await kc.token(ub, pw));
-      expect(r.success, `OAUTHBEARER as ${ub}: ${r.error}`).toBe(true);
-      expect(r.account, "P's account now").toBe(ub);
-      await sleep(1000);
-      expect((await accountRows(hubOp, ua)).join(' '), "A's session is still listed").toContain(sess);
-      expect(await accountRows(hubOp, ub), 'B has no session').toEqual([]);
-
-      // BOUNCER SET HOLD on: FAIL, nothing made, nothing on the wire.
+      // Services rename P to B: A's session ends and P is in no session.
       const mP = p.allParsedLines.length;
-      const since = new Date().toISOString();
-      expect(await reply(p, 'BOUNCER SET HOLD on', raw => / (FAIL|NOTE) BOUNCER /.test(raw)),
-        'BOUNCER SET HOLD on is refused').toMatch(new RegExp(`FAIL BOUNCER SESSION_CONFLICT SET :${reEscape(CONFLICT_TEXT)}`));
-      // PERSISTENCE SET ON: the WARN form and the unchanged STATUS.
-      const statusBefore = await reply(p, 'PERSISTENCE STATUS', raw => / PERSISTENCE STATUS /.test(raw));
-      p.clearRawBuffer();
-      const mS = p.allParsedLines.length;
-      p.send('PERSISTENCE SET ON');
-      await seen(p, mS, raw => / PERSISTENCE STATUS /.test(raw));
-      await sleep(500);
-      const pLines = p.allParsedLines.slice(mS).map(m => m.raw);
-      expect.soft(pLines.filter(l => / FAIL /.test(l)), 'PERSISTENCE SET ON sends no FAIL').toEqual([]);
-      expect.soft(pLines.filter(l => / WARN PERSISTENCE /.test(l)), 'a WARN says why').toEqual(
-        [expect.stringMatching(new RegExp(`WARN PERSISTENCE SESSION_CONFLICT SET :${reEscape(CONFLICT_TEXT)}`))]);
-      expect.soft(pLines.filter(l => / PERSISTENCE STATUS /.test(l)).map(l => l.replace(/^.* PERSISTENCE STATUS /, '')),
-        'the unchanged STATUS').toEqual([statusBefore.replace(/^.* PERSISTENCE STATUS /, '')]);
-      expect.soft(pLines.filter(l => / PERSISTENCE SET /.test(l)), 'no SET acknowledgement').toEqual([]);
-      await sleep(1500);
+      await servicesAccountChange(hubOp, leafOp, X, ub, idB);
+      expect(await rowsSettle(hubOp, ua, 0), "the rename ended A's session on the hub").toEqual([]);
+      expect(await rowsSettle(leafOp, ua, 0), "the rename ended A's session on the leaf").toEqual([]);
+      expect(await accountRows(hubOp, ub), 'setup: B has no session').toEqual([]);
+      expect(await inSession(hubOp, X), 'P is in no session').toBe(false);
+      expect(await numericOf(hubOp, X), 'P is the same connection').toBe(pNum);
+      const heldLine = `Bouncer: ${X} (${ub}) turns hold on while session ${sess} of ${ua} holds it: refused`;
+      const held0 = hubUserLog(heldLine).length;
 
-      expect(await accountRows(hubOp, ub), 'B has no session on the hub').toEqual([]);
-      expect(await accountRows(leafOp, ub), 'B has no session on the leaf').toEqual([]);
-      const rowsA = await accountRows(hubOp, ua);
-      expect(rowsA, "A's one session").toHaveLength(1);
-      expect(rowsA[0], "A's session").toContain(sess);
-      expect(rowsA[0], 'still live: P is its primary').toMatch(/ active /);
-      expect(await clientSessionId(hubOp, X), "P still carries A's session id").toBe(sess);
+      // BOUNCER SET HOLD on, as B: accepted, and B has a session with P in it.
+      const answer = await reply(p, 'BOUNCER SET HOLD on', raw => / (FAIL|NOTE) BOUNCER /.test(raw));
+      expect(answer, 'BOUNCER SET HOLD on is not refused').not.toMatch(/ FAIL /);
+      const rowsB = await rowsSettle(hubOp, ub, 1);
+      expect(rowsB, 'B has one session on the hub').toHaveLength(1);
+      expect(rowsB[0], 'and it is live').toMatch(/ active /);
+      expect(await inSession(hubOp, X), 'P is in it').toBe(true);
+      expect(await rowsSettle(leafOp, ub, 1), 'the leaf knows it').toHaveLength(1);
+      expect(await accountRows(hubOp, ua), "A's session stays ended on the hub").toEqual([]);
+      expect(await accountRows(leafOp, ua), "A's session stays ended on the leaf").toEqual([]);
+      expect(hubUserLog(heldLine).length - held0, 'nothing held P: no refusal was logged').toBe(0);
+      expect(await numericOf(hubOp, X), 'P is the same connection').toBe(pNum);
       expect(closedOrKilled(p, mP), 'P stays connected').toEqual([]);
-      expect(parsedServerLines('nefarious2', since).filter(l => / BS [CA] /.test(l)), 'no BS C or BS A reached the leaf').toEqual([]);
-      await countersMatch(hubOp, leafOp, hubZ0, leafZ0, [{ role: 'live', home: HUB_NAME }], 'after the refusals');
+      await countersMatch(hubOp, leafOp, hubZ0, leafZ0, [{ role: 'live', home: HUB_NAME }], 'after the rename');
     } finally {
       for (const c of bouncers) {
         try { await bouncerDisableHold(c); } catch { /* gone */ }

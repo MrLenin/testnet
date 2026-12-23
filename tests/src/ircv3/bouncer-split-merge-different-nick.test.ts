@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest';
 import {
   RawSocketClient,
   PRIMARY_SERVER,
@@ -38,6 +38,7 @@ import {
 } from '../helpers/index.js';
 import { createLeafOperClient, leafAddress } from '../helpers/webhook-post';
 import { execFileSync } from 'node:child_process';
+import { hub2Away, hub2Back } from '../helpers/bed-control.js';
 
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
@@ -75,9 +76,13 @@ const NUMERIC = /^[A-Za-z0-9[\]]{5}$/;
  * KILL from the side that keeps its primary ends the session with every
  * count back where it was before the account connected.
  *
- * The bed's multi profile also links hub2 (an older third fork server)
- * to the hub; the prod graph has two fork servers, so each case takes
- * hub2 off while it runs.
+ * The bed's multi profile also links hub2 (a third fork server) to the
+ * hub; the prod graph has two fork servers, so the file stops hub2's
+ * container while it runs (hub2Away()/hub2Back()).  A SQUIT alone is not
+ * enough: hub2 connects again by itself 30 s later, and a counter read in
+ * that second sees five more servers (seen 2026-12-17, twice: every client
+ * count right, `servers` 9 for 4).  The dropHub2() calls in the cases stay
+ * for a bed whose hub2 could not be stopped.
  */
 const HUB2_NAME = 'hub2.fractalrealities.net';
 
@@ -216,6 +221,10 @@ describe('bouncer: a split-merge of two primaries with different nicks', () => {
   /** The case's account, reset on both servers in cleanup. */
   const accounts: { account: string; password: string }[] = [];
   let hub2WasLinked = false;
+  let hub2Stopped = false;
+
+  beforeAll(() => { hub2Stopped = hub2Away(); }, 60_000);
+  afterAll(async () => { await hub2Back(hub2Stopped); }, 300_000);
 
   afterEach(async () => {
     for (const c of bouncers) {

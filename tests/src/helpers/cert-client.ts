@@ -24,19 +24,28 @@ export function makeCert(dir: string, name: string): void {
 }
 
 export class CertClient {
-  readonly nick = `cfp${Math.random().toString(36).slice(2, 9)}`;
+  readonly nick: string;
   readonly lines: string[] = [];
   closed = false;
   private sock!: tls.TLSSocket;
   private buf = '';
+  private readonly port: number;
+  private readonly user: string;
 
-  constructor(private readonly certDir: string, private readonly certName: string) {}
+  /** `opts.port` picks the server (the leaf's TLS port is 6698), `opts.nick` a fixed nick,
+   *  `opts.user` the USER ident (two clients from this host differ only by it). */
+  constructor(private readonly certDir: string, private readonly certName: string,
+              opts: { port?: number; nick?: string; user?: string } = {}) {
+    this.port = opts.port ?? TLS_PORT;
+    this.nick = opts.nick ?? `cfp${Math.random().toString(36).slice(2, 9)}`;
+    this.user = opts.user ?? 'cfp';
+  }
 
   async connect(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       this.sock = tls.connect({
         host: HOST,
-        port: TLS_PORT,
+        port: this.port,
         cert: fs.readFileSync(path.join(this.certDir, `${this.certName}.crt`)),
         key: fs.readFileSync(path.join(this.certDir, `${this.certName}.key`)),
         // The bed serves its own self-signed chain; this client exercises X3's
@@ -49,7 +58,7 @@ export class CertClient {
       this.sock.on('close', () => { this.closed = true; });
     });
     this.send(`NICK ${this.nick}`);
-    this.send('USER cfp 0 * :certfp test');
+    this.send(`USER ${this.user} 0 * :certfp test`);
     await this.waitFor(/ 001 /, 0, 15000);
   }
 

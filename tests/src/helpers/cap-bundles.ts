@@ -28,7 +28,7 @@ export const CAP_BUNDLES: Record<string, string[]> = {
   sasl: ['sasl'],
 
   /** For testing channel metadata */
-  metadata: ['draft/metadata-2', 'message-tags'],
+  metadata: ['batch', 'draft/metadata-2', 'message-tags'],
 
   /** For testing multiline messages */
   multiline: ['draft/multiline', 'batch', 'message-tags'],

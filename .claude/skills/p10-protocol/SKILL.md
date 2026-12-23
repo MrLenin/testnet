@@ -21,6 +21,26 @@ P10 is the server-to-server protocol used by Undernet-derived IRC servers (inclu
 - **Token**: 1-2 character command abbreviation (defined in `msg.h`)
 - **Parameters**: Space-separated, last param can be prefixed with `:` for spaces
 
+### S2S compact tag region (fork links only)
+
+Toward an IRCv3-aware link (SERVER flag `v`) with `P10_MESSAGE_TAGS` on, a line may start with one compact tag region (`format_s2s_tags_with_client`, send.c; parsed in `parse_server`, parse.c):
+
+```
+@A<time_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,F<msgid>][,P[<status>]][,C<client-tags>] <line>
+```
+
+| Segment | Meaning |
+|---|---|
+| `A` | version; the event's time (7 base64) and msgid (14) |
+| `,S` / `,H` | bouncer session id of the line's client / its hold mark (beside `,S` only) |
+| `,M` | multiline framing on `ML` lines: flag (`+` `c` `-` `.`) + batch reference |
+| `,F` | multiline fallback mark on a `P`/`O` line: one of the single-line fallback lines (preview lines and the `[N more lines]` NOTICE) an originating server sent for multiline message `<msgid>`, which it stored whole. A server the line passes through does not store it (`store_relayed_pm`, ircd_relay.c) and re-arms `,F` toward its next fork hop; the target's own server stores it as usual. Server-to-server only. |
+| `,P` | status-message PRIVMSG mark on a `WC`/`WH`/`WV` line (#226), no data: the line is a `PRIVMSG @#chan` (`%#chan`, `+#chan`). The line is the one a `NOTICE @#chan` sends, lead `@ `/`% `/`+ ` included, so legacy servers (no tag region) and fork servers that do not know `,P` show today's `NOTICE @#chan :@ <text>`. A server that reads it (`server_relay_channel_statusmsg`, ircd_relay.c) gives its own members `PRIVMSG @#chan :<text>` -- exactly the token's two-byte lead stripped (`ircd_statusmsg_unlead`); a missing lead means the NOTICE form -- relays the line unchanged and re-arms `,P` (`sendcmdto_set_statusmsg_privmsg`, send.c). Never stored. Sent only toward a link without `S`; an `S` link gets the `,P<status>` form. Server-to-server only. |
+| `,P<status>` | status message (#226), one byte `@`/`%`/`+`: the line, a `P` or `O` to `#chan` (no status in the target), is a `PRIVMSG`/`NOTICE` to `<status>#chan`. Sent only to a link that announced `S` in its SERVER flags (`FLAG_STATUSMSG_AWARE`); every other link gets the wall line (`WC`/`WH`/`WV`, lead included, bare `,P` for a PRIVMSG toward a `v` link), so a server that would deliver a `P #chan` to the whole channel never sees one. The receiver (`server_relay_tagged_statusmsg` → `server_relay_statusmsg_core`, ircd_relay.c) delivers `PRIVMSG|NOTICE <status>#chan :<text>` to members with that status or higher and relays it per link the same way; it is never stored. Any other data is ignored. Server-to-server only. |
+| `,C` | client-only tags, **always last** (its value may contain commas, it runs to the end of the region) |
+
+A receiver skips a segment letter it does not know (parse.c `default:`), and does not relay it: a new segment rolls out without breaking older fork servers, which simply do not act on it. Legacy links never get the region.
+
 ## Numeric Format
 
 | Type | Format | Example | Description |
@@ -90,6 +110,32 @@ The numeric is derived from the server's position in the network and uses a base
 
 **A BURST that wins on its timestamp takes the key, Upass and Apass whole** (2026-12-19).  `ms_burst()`'s wipe-out clears ours before the BURST's mode string is parsed, so the winner's are set whatever they sort (the sort rule, `ircd_strcmp() <= 0` keeps ours, is for two channels of the SAME timestamp) and are relayed whole.  One the BURST does not carry is settled after the relay (`burst_settle_lost()`): a BURST from the server that made it (`cptr == sptr`) carries that server's whole channel, so ours stays cleared, our members are told, and every other server is told by a server `MODE #c -kUA * * * <new ts>` after the relayed BURST (it names none of ours: a forced server MODE removes whatever key or password it names, on fork, stock and X3 alike); a BURST passed on by another server may have lost the key on the way (a server without this keeps its own where it sorts first or is the same, and relays no `k`), so our KEY is put back, and the server on the way that cleared it tells us by that MODE; a key the BURST names and the parse refused (not clean) is put back too (kept, a key leaves the channel closed; cleared, it would leave it open while the winner is keyed).  An Apass or Upass is NEVER put back (2026-12-19, after the push): a JOIN with either gives ops (the Apass, manager too) past `+k`, `+i`, `+l` and bans, so one kept from the losing channel lets its holder take ops in the winning one.  Ours stay cleared also for a BURST passed on (our members are told; the other servers only by the first server to get the BURST, so no server is told once per server in front of it), for a password the parse refused, and while we do not announce op-levels (`FEAT_OPLEVELS`: `channel_modes()` leaves them out of a BURST to a link without `FLAG_OPLEVELS`, so their absence says nothing).  Cost: where the winner has one and the BURST we got does not carry it, this server has none until it is set again, so a JOIN with it is refused here.  A BURST with no mode string goes the same way.  Mixed builds: a server without this keeps the defect for its copy and, when it is the first to get the BURST, for the servers behind it; an older or stock server behind one with it is told a key we cleared, and gets the winner's key in the relay, but keeps its own where that sorts first (so it can then disagree with the fixed server in front of it, where before both kept the loser's).  A server applying the MODE shows a HACK(3) when OPLEVELS is off.  Not covered: a BURST passed on by a server that had no key, from a keyless winner (ours is put back); a limit or redirect a BURST with no mode string leaves in force.  Tests: cmocka `reveal_handlers_cmocka` (`burst_ts_loss_*`, `a_burst_passed_on_*`, `a_burst_with_no_modes_*`, `a_key_the_burst_names_*`, `a_password_the_burst_names_*`, `with_oplevels_off_*`); testnet `tests/src/ircv3/channel-key-ts-loss.test.ts`.
 
+**A channel `MODE`'s trailing timestamp** (a server's `M <chan> <modes> <ts>`): an OLDER one re-dates the channel on every server **without a wipe** (no mode, ban, topic or status loss, unlike an older BURST or JOIN; an older CREATE for an existing channel also re-stamps it without a wipe, `m_create.c`, same on the stock server, but it moves the channel's incarnation, so on the fork the history stamped with the old one stops being current), but the stock server relays the line only when the same MODE is a real change there; a MODE that changes nothing re-dates that server alone and the two sides then disagree about the timestamp. So a services re-date goes with a mode that is real on every server (`+R`, ChanServ's `+o`). A NEWER one is not taken: it is ignored while the sender is still bursting (`mode_parse()`, `channel.c`), otherwise bounced (the mode is not applied and is sent back; no op is removed, since that is done only when the sender is not a server). A BURST relayed by a server carries the timestamp it resolved, not the sender's. X3's own burst lists members without status ahead of those with one: a member without a `:` suffix inherits the previous member's status, and each BURST line starts with none. X3's use of it: the `x3-services` skill, "Channel timestamps" (built, not yet shipped).
+
+## Bouncer nick requests: `BX W` and SERVER flag `N`
+
+- **SERVER flag `N`** (`FLAG_NICKWRITER`): the server is the one writer of its session users' nicks and handles `BX W`.  Announced unconditionally in our own SERVER line (`+...vF[H]N`) and repeated when relaying another server's SERVER line; a legacy server never repeats it, so every server behind a legacy or older fork hop is seen without it.  `nick_writer_route(home)` = every server from `home` up to our link is IRCv3-aware and has `N`.
+- **`<DS> BX W <device YYXXX> <nick> <ts>`** — a bouncer device on DS asks its primary's server for a rename; sent only on an all-`N` route, toward `cli_from(primary)`, by `sendcmdto_one`.  The primary's server answers an accepted rename with an ordinary `<P> N <nick> <ts>` to EVERY link (the request's included), a refusal with the numeric (432/433/437/438) addressed to the device's numeric.  Never sent to a legacy server.
+- **`<S> BX W <device> <nick> <ts> R`** — a returned request: the device was promoted on the request's side while it was in flight; sourced by the server returning it (a line under DS's own prefix coming back to DS is a fake direction).
+- Receivers accept a request only from the device's own server over the device's direction and never for a client of their own; a forged line is a protocol violation (DESYNCH wallops).  Older fork servers forward an unknown BX subcommand cut to its letter (`BX W` alone), which is why the route needs `N` on every hop.
+
+## Bouncer session echo: `BX E` and `BX M` (#229)
+
+A DM one device of a session sends is copied to the session's devices on other servers (`bounce_echo_pm_to_session`, m_batch.c's multiline DM loop).  Both lines are addressed to the device's numeric, sourced from the sender's server, and only ever routed toward fork servers (an alias is known only through BX C).  `BX M` also delivers a multiline DM to the *recipient's* devices on other servers (m_batch.c); there the `<primary>` field is the sender.
+
+```
+[@A<time><msgid>,C<client-tags> ]<S> BX E <dest YYXXX> <primary YYXXX> <P|O> <target-nick> <msgid|*> :<text>
+[@A<time><msgid>,C<client-tags> ]<S> BX M +<bid> <dest> <primary> <P|O> <target-nick> <msgid|*> [@<client-tags>] :<line>
+<S> BX M <bid> <dest> :<line>        (c<bid>: a draft/multiline-concat line)
+<S> BX M -<bid> <dest> :<paste-url>
+```
+
+- **Tag region** (fork senders since #229): the message's time and the sender's client-only tags ride the compact tag region of `BX E` and of the BX M start line (`sendcmdto_one_region`), only toward a link where `send_s2s_tags_on()` holds (IRCv3-aware, `P10_MESSAGE_TAGS`) and only with a 14-char msgid; otherwise the bare line.  Since #163 the region goes with or without client tags (`@A<time><msgid>` alone when there are none): the receiver must read the copy's time from the region, where a peer clock too far ahead has already been replaced by its own (parse_server), and not from the msgid, which still carries the origin's clock.  Whole up to 4094 bytes, outside the 510-byte body, so the text budget is unchanged.
+- **Receiver** (`bounce_alias_echo`, `bounce_alias_multiline_echo`): the region is used only when it is the current line's stash AND its msgid equals the line's msgid parameter (`bounce_bx_event_pick`, bouncer_wire.c; a deferred line keeps its own copy for its replay, which runs during the BX C).  Otherwise the time is the one the msgid carries (`msgid_decode_time_ms`) and there are no tags.  Delivered through `sendcmdto_one_delivery` with that event armed: the recipient's msgid and time, the client tags only to a device with message-tags (decided on the device's own server), never its label or open batch.  A BX M batch keeps its tags on the heap (region ahead of the body parameter) and its opener carries time, msgid, account and tags like the local echo's.  Only connections with echo-message get either (bouncer-architecture #11).
+- **BX M body `@<client-tags>`**: what older servers read.  A new sender adds it only when whole -- at most `BX_M_BODY_CTAGS_MAX` (511, an older receiver's buffer) and the untagged line, first line's text included, still fits 510 bytes (`bounce_bxm_body_ctags_sendable`, measured with the send's own format `BXM_START_CTAGS_FMT`); otherwise an older receiver delivers the batch untagged.  (An older sender sends it regardless; with long tags its line is cut at 510, the text parameter is lost and its receiver takes the tag string as the first line.)
+- **Middle fork hop**: re-sends BX E and a BX M start line (with or without the body parameter) through `sendcmdto_one_ctags`, keeping the region under the same guard; an older middle hop strips the region (the far receiver then decodes the time, no tags) and drops a start line that has the body parameter.
+- **Skew**: new→new tags + exact time; old sender or old middle → exact time from the msgid, no tags; old receiver → as before.  A copy that arrives without a region (an older sender or middle hop, tags off on a link) takes the msgid's time unchecked: with the origin's clock too far ahead it shows that clock's time while every other line of the message shows ours.  `*` lines (per-line `BX E` fallback lines after the first) have neither msgid nor time.
+
 ## Bouncer relay rules: SERVER flag `K`
 
 - **SERVER flag `K`** (`FLAG_RELAY_RULES`): the server follows the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither (it follows the N a yielding server relays with no hold mark at one nick time; a server that cannot answers it with the classic rules, a KILL).  Announced in our own SERVER line only while `P10_MESSAGE_TAGS` is on, as `H` is: a relayed N is followed by the session id on it (`,S`), and a server with the tags off sends none -- it still reads a region it is sent and follows that N itself, but the N it relays on carries no id and the servers behind it answer with the classic rules (so the gate is stricter than needed for a tags-off server with nothing behind it).  **One writer for our own letters:** `server_own_flags()` (`server_flags.c`, cmocka `server_flags_cmocka`), asked by both ends of a handshake (`server_estab()`, `completed_connection()`): `+[h]6[o]vF[H]NS[K]`; a new letter goes there.  Repeated when relaying another server's SERVER line; an older fork server never repeats it, so every server behind such a hop is seen with `F` and without `K`; a legacy server repeats neither letter, so a fork server behind one is seen as a legacy server and is not counted.  Read in one place: a server between declines an N (`bounce_relay_meets()`) only while every server it knows of that announces `F` announces `K` too (`relay_rules_everywhere()`, a walk of the server tree as it is at that N: a server whose SERVER line has not been read yet is not in it).  No line changes with it.  After a runtime change of `P10_MESSAGE_TAGS` the link must be made again for the letter to follow, as for `H` (`feature_notify_p10_message_tags()` warns for both).  Sunset: when no fork build before it is left, the check goes first and the letter one release later.
@@ -158,7 +204,7 @@ Client              Nefarious                    X3
   |                     |                         |
   |                     |<--SASL src tgt L acct---|  (login info)
   |                     |<--SASL src tgt D S------|  (done, success)
-  |<--904 LOGGEDIN------|                         |
+  |<--900 LOGGEDIN------|                         |
   |<--903 SASLSUCCESS---|                         |
   |--CAP END----------->|                         |
   |                     |                         |
@@ -166,7 +212,9 @@ Client              Nefarious                    X3
 
 ### SASL Flow - Post-Registration (REAUTHENTICATE)
 
-For token refresh after the user is already registered (introduced via `N`):
+Re-authentication after the user is already registered (introduced via `N`). Only a client that sent `CAP LS 302` (SASL 3.2) gets here; any other registered client's AUTHENTICATE is answered 462 by the ircd and nothing goes to services. What it may prove is `SASL_REAUTH`'s (sasl-keycloak skill): under `refresh`/`same` an `L` naming another account than the client's is refused at once (907, the exchange ends, the `D S` after it reaches nobody); under `any` (the default) the `D S` changes the account and the ircd announces `AC <user> M <account> <ts>` (X3's ts from the `L`) -- except for a bouncer session's connection (907). A client that had no account may log in for the first time (`AC R`). An `M` reply (908) ends the exchange at once with 904.
+
+`AC <user> M` has two senders: X3's RENAME (`irc_rename()`, from X3's server, no ts) and the user's own server after a SASL account change (ts slot always present, "0" when unknown). Relays keep the source, so a receiver tells them apart by it (rename: the strict-presence window carries over; switch: it does not).
 
 ```
 Client              Nefarious                    X3
@@ -181,15 +229,15 @@ Client              Nefarious                    X3
   |--AUTHENTICATE <jwt>-|                         |
   |                     |--SASL tgt src C <jwt>-->|
   |                     |                         |
-  |                     |<--SASL src tgt L newacct|  (may be same or different)
+  |                     |<--SASL src tgt L acct---|  (must be the client's own)
   |                     |<--SASL src tgt D S------|
-  |<--904 LOGGEDIN------|                         |
+  |<--900 LOGGEDIN------|                         |
   |<--903 SASLSUCCESS---|                         |
   |                     |                         |
-  |                     |==AC usrnum newacct ts==>|  (broadcast if registered)
+  |                     |==AC usrnum R acct ts===>|  (first login after registration only)
 ```
 
-**Key**: After successful post-registration SASL, Nefarious MUST send `AC` to propagate the account change network-wide (only if user was already introduced via `N`).
+**Key**: A first login after registration sends `AC R` network-wide (the user was already introduced via `N`). A refresh of the same account sends no `AC`; a login naming another account is refused, so SASL never produces `AC M`.
 
 ## ACCOUNT (AC) Command
 
@@ -244,6 +292,30 @@ CI <names|*> <kc_id|*> <event_id> <kind> B      a catch-up line at end of burst 
 
 - `names`: the account names the sender resolved, comma-joined (payload name, names its id purge dropped, the account of every client carrying the id), so a peer owning an id-less session can match by name. `kind`: `D` delete, `X` disable, `R` reset, `C` credential removed, `E` enable, `P` purge only. `event_id`: 1-39 chars of `[A-Za-z0-9._:-]`, the network-wide dedupe key (`webhook_eventlog.c`, 1024 entries).
 - Receiver: parse (`webhook_relay_parse`; junk purges what it names and goes no further), dedupe by the id (already applied: drop, do not forward), purge every name and the id, resolve more names globally, deauth the sessions THIS server owns for `D`/`X`, forward the plain form. Every server receives every event directly from the SPI too, so the relay covers misses; the `B` line is the catch-up a server sends a newly linked peer (`sasl_webhook_link_catchup`, `m_endburst.c`), stripped on forward.
+
+## Account metadata pull between fork servers (`MD ?`, `MD +`, `MD .`)
+
+Fork-only and hop-local: sent only to an IRCv3-aware direct link, taken only from a direct link (`ms_metadata_pull`, `ms_metadata_pull_more`, `ms_metadata_pull_end` in `m_metadata.c` drop a line whose source is not the link itself), never relayed. The rows of an answer are ordinary stamped account rows, `MD =<acct> <stamp> <key> <flags> [:<piece>]` (flags `*` public, `P` private, `D` deletion marker; a `+` after `*`/`P` on a piece that continues).
+
+| Line | Meaning |
+|---|---|
+| `MD ? <seq> <A\|R> <acct>=<fp>[,<acct>=<fp>…]` | ask, at most 8 accounts; `<fp>` = `<rows>.<16 hex>` |
+| `MD ? <seq> R <acct>=+<key>` | next page: rows after `<key>`; exactly one account |
+| `MD + <seq> <acct> <key>` | more rows remain after `<key>` |
+| `MD . <seq>` | end of the answer |
+
+- **Request syntax** (`md_pull_parse`, `metadata_lww.c`): `<seq>` decimal; scope exactly `A` (rows and read markers) or `R` (rows only); an account is 1-15 bytes with no `=`, `,`, space, CR or LF and no leading `:` (`md_pull_account_wire_ok`, the one rule of the asker, `md_pull_parse` and `md_pull_more_parse`); an item without `=` (a bare account name) is malformed; a continuation needs scope `R`, must be the only item, and its key runs to the end of the field (commas included) and must pass `md_wire_key_valid`. A malformed request gets no answer, not even `MD .`; it is logged at L_WARNING naming the link, at most once per link per 30 s with a count (`ms_metadata: malformed pull request from <server> ... - dropped (<n> more not logged)`, `mdsync_refused_pull_notice`).
+- **Fingerprint** (`md_fp_add`, `md_fp_format`; `metadata_account_fingerprint` in `metadata.c`): per row, FNV-1a 64 over the key, a 0 byte, the stamp text (`<ms>.<logical>.<node>`), a 0 byte, one letter (`*` public, `P` private, `D` deletion marker), a 0 byte, then the value bytes (none for a marker). The row hashes are summed modulo 2^64; the text is `<rows>.<sum as 16 lowercase hex digits>`. It covers the account's live rows and deletion markers of replicable keys (`md_key_replicable`: wire-valid, not `last_present`), each key as the store folds it. A walk that visits more than 4096 rows (`MDSYNC_FP_MAX_VISIT`, internal rows counted) or meets a store error has no fingerprint; the asker then sends the empty account's, `0.0000000000000000`.
+- **Answer** (`mdsync_answer_pull`, `metadata_sync.c`), item by item: a fingerprint equal to the answerer's own gets no rows. Any other fingerprint, and a continuation, gets one page: up to 128 rows (`MDSYNC_PAGE_ROWS`) in store key order, live rows and deletion markers paged alike, followed by `MD + <seq> <acct> <last key sent>` when more remain. With scope `A`, a fingerprint item (in step or not) is followed by up to 256 of the account's newest read markers as `MR <acct> <target> <ts>`; a continuation never is. One `MD . <seq>` closes the whole request. A store error is never reported as the end: a fingerprint the answerer cannot compute is answered with the first page; a walk that fails after sending rows names the last one in `MD +`; one that fails before any row sends nothing for the account (both logged at L_WARNING). An answerer without a store sends no rows, only `MD .`.
+- **Asking** (`mdsync_send_pull`, the one builder of `MD ?`): each fingerprint item carries this server's fingerprint of the account, computed when the request is built (the attach pull computes it once for all its links). An account name `md_pull_account_wire_ok` refuses is not asked (the sweep never queues it): L_WARNING `mdsync: account <acct> cannot be named in a pull request to <server> ...`, at most once per link per 30 s with a count.
+  - **Sequence 0** (untracked on the wire): the attach pull (`mdsync_on_attach`: an account attaching to a client, here at scope `A`, on another server at `R`, skipped while that client's link is still bursting; at most once a minute per account; sent to every IRCv3-aware direct link not bursting) and the pull-back (`R`, sent by an answerer for an account whose CLEAR floor is in force, at most once a minute per account per link). An `MD + 0` is followed at once by the continuation. The chains are held in a per-link table of 128 slots (`md_chain0_*`) only while pages remain: answers on a link come in request order, each closed by `MD . 0`, so the table numbers its requests and counts the closes. A running chain that leaves its slot before its answer ended (the slot taken by another account's ask with all 128 running, or the chain expired after 60 s) is logged at L_INFO, at most once per link per 30 s with a count: `metadata sync with <server>: chain slot of account <acct> reused for another account's ask before its answer ended (<what>) - asked again at its next attach (<n> more not logged)`, or `chain of account <acct> expired before ...`; `<what>` is `pages outstanding` when the chain had followed an `MD +` and that continuation's answer had not ended, else `its first answer still outstanding` (`md_chain0_ask`/`md_chain0_reap` report which). The account is asked again on its next attach. The table fills when more than 128 sequence-0 asks are open on one link at once: a netjoin relayed through a link that is not bursting sends one attach pull per logged-in user, so a legacy server with more than about 130 logged-in users relinking to one fork server overflows the second fork server's table toward the first, and each ask past 128 drops a running chain. An `MD + 0` no chain takes is dropped and logged at L_INFO, once per link per 30 s.
+  - **End-of-burst sweep** (`mdsync_link_eob`, run at a direct peer's `EB`): asks that peer about every account with a user attached anywhere this server can see, local or remote, so each side also asks about the other side's users (the burst just introduced them); that is how the keys left out of the burst arrive. Accounts with a local user first (scope `A`), then the accounts with only remote users (scope `R`); batches of up to 8 accounts of one scope; its own nonzero sequence numbers; one request in flight. A continuation an answer named is sent after that answer's `MD .`, before the next batch. Closing line, L_INFO: `metadata sync with <server>: <n> accounts in <n> requests, <n> pages (<n> in step, <n> rows)` ("in step" counts accounts answered with no row and no `MD +`; an answerer's walk that failed before its first row looks the same).
+  - A continuation key must sort after the last key asked after for the account (`metadata_key_cmp`, the store's order), and the answer to a continuation must have brought at least one row; otherwise the chain ends with an L_WARNING naming the link.
+- **Burst** (`server_finish_burst`, `s_serv.c`): a server with its store open does not burst a logged-in user's keys that count against the key cap (`metadata_key_counts`), `draft/webpush/` keys among them; they arrive by the peer's sweep. It still bursts the IRCv3 registry keys, the mode-synced keys and the `draft/persistence/` rows (as stamped `MD =` rows), every key of a client with no account (`MD !<sessid>`, or by nick), and channel rows. A server without a store bursts the keys it holds in memory, mode-synced keys excepted, at stamp `0.0.0`.
+- **Window after a link:** between the end of the burst and the end of the sweep, an account's keys that count against the cap are not up to date on the receiving server, for the account's local users as for its remote ones; a `GET` there answers from the rows it already holds for the account (the value from before a split, a key deleted elsewhere still present, or "not set" for a key it never held). Accounts with only remote users are asked after the accounts with a local user. Measured on the test bed with both servers under valgrind: 300 keys within about 10 s; the time grows with the number of accounts and keys.
+- **Store required:** a fork server without a metadata store does not apply account rows it receives (burst, live or pulled: `metadata_account_merge` fails) and does not relay them.
+- **More than 4096 rows:** an account whose stored rows (live rows plus deletion markers) exceed `MDSYNC_FP_MAX_VISIT` has no fingerprint on any server, so it is never in step: every pull of it re-sends all its rows, a page at a time.
+- **Deploy:** a wire change between fork servers: both ends of a link run it, or neither catches up with the other. A link with one side upgraded stays up and live rows still cross it, but neither side catches up on what it missed, and the capped keys the upgraded side leaves out of its burst never reach the other. The upgraded side refuses the other's old-form requests (bare account names) with the rate-limited L_WARNING above; the old side refuses the new form without a log line, so the upgraded side's sweep of that link never logs its closing line and its sequence-0 chains on it expire (logged as above). Use the same `METADATA_TOMBSTONE_TTL` on every fork server, and the same `STALE_AFTER` on every fork server (the two need not be equal to each other). The fingerprint counts deletion markers, and a marker past its lifetime is still counted and paged until the periodic purge (`metadata_account_purge_old_tombstones`, every `METADATA_PURGE_FREQUENCY`, hourly by default) removes it; a server that has already purged it takes it back from a peer that still holds it (a marker over no row is taken, stored and relayed). Purge timers run at different phases, so two servers with equal settings can disagree between their purge ticks: a pull in that window re-sends the account's rows both ways and re-creates the marker on the side that had purged it. With different lifetimes this lasts as long as the lifetimes differ. The cost is extra catch-up traffic for an account that attaches inside such a window; no value comes out wrong.
 
 ## FAKEHOST (FA) Command
 
@@ -447,6 +519,8 @@ B #chan 1234567890 +nt ABAAB,ABAAC:o999,ABAAD:v
 ```
 
 **Server flag**: Servers with oplevels support include `o` in their SERVER flags.
+
+**Server flag `S`** (`FLAG_STATUSMSG_AWARE`, #226): the server relays a status message (`PRIVMSG`/`NOTICE` to `@#chan`, `%#chan`, `+#chan`) as the `P`/`O` it is, marked `,P<status>`. Always announced. A status message is never stored in history.
 
 ### FEAT_HALFOPS
 
@@ -658,10 +732,18 @@ All IRC messages sent to clients supporting `message-tags` capability MUST inclu
 
 `generate_msgid()` (send.c) produces a contiguous 14-char HLC-seeded token — no separators, no startup timestamp:
 ```
-<server_numeric:2><hlc_logical_b64:3><counter_b64:9>
+<server_numeric:2><hlc_logical_b64:3><hlc_time_ms_b64:7><counter_b64:2>
 ```
 
-Example: `ABAAAAAAAAAAAB` (2-char `cli_yxx(&me)` + 3-char base64 HLC logical + 9-char base64 `++MsgIdCounter`).
+Example: `ABAAAaHr8hyhOd` (2-char `cli_yxx(&me)` + 3-char base64 HLC logical + 7-char base64 HLC physical time in ms + 2-char base64 `++MsgIdCounter & 0xFFF`). `msgid_decode_time_ms()` (ircd_string.c) reads the mint time back out of any such id.
+
+**Derived msgid: a delayed-join reveal's JOIN (N067).** Every server shows a hidden (+D) member itself, on the event that reveals it (a message, a TOPIC, a MODE giving status, `-D`), and that JOIN is not relayed. Its msgid is not minted: `msgid_derive_join()` makes it from the event's msgid, the channel's name (lower case) and the member's numeric, so every server that has the event's msgid has the same JOIN msgid, with nothing extra on the wire:
+```
+<h bits 26-15:2><logical:3><event_time_ms - 1:7><h bits 38-27:2>
+h = 64-bit FNV-1a of event msgid, NUL, server numeric, NUL, client numeric, NUL, channel, NUL; then h ^= h >> 33, h *= 0xff51afd7ed558ccd, h ^= h >> 33
+logical = 0x8000 | (h & 0x7FFF)
+```
+It decodes like a minted id, 1 ms before the event (the JOIN sorts before the event it precedes). Logical bit 15 keeps it apart from minted ids: `hlc_step()` carries into the physical time at `HLC_LOGICAL_MAX` (0x7FFF), so a minted logical never has it. The hash has 39 bits: two reveals of the same millisecond that differ in event, channel or member share an id with probability 2^-39. The event's msgid is the one the line arrived with (`cli_s2s_msgid` of the inbound link), or, when the event starts here or came untagged and mints after the reveal, the id that mint will return (`generate_msgid_ahead()`, send.c). A server that does not derive (an older build) mints its own JOIN msgid; servers on either side of it still agree with each other.
 
 ### Implementation in m_batch.c
 

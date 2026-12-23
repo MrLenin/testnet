@@ -197,6 +197,44 @@ See Jobe's Python reference: https://jobe.users.mdbnet.net/p10b64ipv6decode.txt
 
 Tags are optional and appear at the start of the line, prefixed with `@`.
 
+#### Compact tag region between fork servers
+
+Toward an IRCv3-aware link (SERVER flag `v`) with `P10_MESSAGE_TAGS` on, fork servers send one compact region instead (`format_s2s_tags_with_client`, send.c; parsed in `parse_server`, parse.c). Legacy links never get it.
+
+```
+@A<time_7><msgid_14>[,S<sessid>[,H<mark>]][,M<flag><batchref>][,F<msgid>][,P[<status>]][,C<client-tags>] <line>
+```
+
+| Segment | Meaning |
+|---|---|
+| `A` | version; the event's time (7 base64) and msgid (14) |
+| `,S` / `,H` | bouncer session id of the line's client / its hold mark (beside `,S` only) |
+| `,M` | multiline framing on `ML` lines: flag (`+` `c` `-` `.`) + batch reference |
+| `,F` | multiline fallback mark on a `P`/`O` line (since 253218e0): one of the single-line fallback lines (preview lines and the `[N more lines]` NOTICE) that an ORIGINATING server sent for multiline message `<msgid>`, which it stored whole. A server the line only passes through does not store it and does not forward it to the target's aliases (the origin serves each device itself); it re-arms `,F` toward its next fork hop. The target's own server stores it as usual. Server-to-server only; a client cannot set it. |
+| `,P` | status-message PRIVMSG mark on a `WC`/`WH`/`WV` line (#226): the line is a `PRIVMSG @#chan` / `%#chan` / `+#chan`, not a `NOTICE`. No data (a `,P` with data is a later version's and is skipped). The line itself is unchanged -- its text still starts with the `@ ` / `% ` / `+ ` lead the wall commands add -- so a legacy server, which never gets the tag region, and a fork server that does not know `,P`, deliver it as today's `NOTICE @#chan :@ <text>`. A server that reads `,P` delivers `:<nick!user@host> PRIVMSG @#chan :<text>` to its own members with that status or higher, stripping exactly the two-byte lead of the line's token (`WC` `@ `, `WH` `% `, `WV` `+ `); a `,P` line whose text does not start with that lead, or has nothing after it, is delivered in the NOTICE form. It relays the line on unchanged and re-arms `,P` toward its next fork hops. Never stored in history. Server-to-server only; a client cannot set it. |
+| `,P<status>` | status message between fork servers that announced `S` in their SERVER flags (`FLAG_STATUSMSG_AWARE`; nefarious2 #232, landed 2026-11-19), one byte `@`/`%`/`+`: the line is a `P` or `O` to `#chan` (no status in the target) and means a `PRIVMSG`/`NOTICE` to `<status>#chan`. Sent only to an `S` link; every other link still gets the wall line (`WC`/`WH`/`WV`, lead included, bare `,P` for a PRIVMSG), so a server that would deliver a `P #chan` to the whole channel never sees one. The receiver delivers it to members with that status or higher and relays it per link the same way. Never stored in history. |
+| `,C` | client-only tags, **always last** (its value may contain commas and runs to the end of the region) |
+
+A receiver skips a segment letter it does not know and does not relay it, so a new segment rolls out without breaking older fork servers, which simply do not act on it (an unpatched relay stores the fallback lines and drops the mark).
+
+**`,P` across a mixed path.** A `PRIVMSG` to a status target travels as the
+wall line a `NOTICE` to the same target sends, so every hop that cannot read
+`,P` degrades to the NOTICE form rather than to nothing, and P10's tree means
+no server receives it twice:
+
+| path from the origin | what that server's members with the status see |
+|---|---|
+| origin (fork) | `PRIVMSG @#chan :<text>` (sender: echo-message echo in the same form) |
+| fork -> fork (reads `,P`) | `PRIVMSG @#chan :<text>`, the origin's msgid and time, client-only tags (`,C`) |
+| fork -> fork that announced `S` (#232) | `PRIVMSG @#chan :<text>` or `NOTICE @#chan :<text>` (the NOTICE without the wall lead), one msgid and time on every server, client-only tags; a NOTICE passes the channel's `+N`/`+c` checks and its sender gets an echo and labeled answer like the PRIVMSG |
+| fork -> fork that does not know `,P` | `NOTICE @#chan :@ <text>` (it drops `,P` and `,C` from its own relay) |
+| fork -> legacy | `NOTICE @#chan :@ <text>`; the legacy-bound line is byte-identical to a `NOTICE @#chan` relay: `<YYXXX> WC #chan :@ <text>` |
+| fork -> legacy -> fork | `NOTICE @#chan :@ <text>` (the tag region is gone after the legacy hop) |
+| X3 (behind legacy) | `WC` is ignored (`cmd_dummy`), as for the NOTICE |
+
+The origin cuts the text once to fit both client forms; the NOTICE form
+(`:<src> NOTICE @#chan :@ <text>`) is one byte longer and binds.
+
 ### Examples
 
 ```
@@ -1220,20 +1258,32 @@ Final:       [SERVER] CH WB <target> <msgid> :<b64>
 | timestamp | Unix timestamp with milliseconds |
 | sender | nick!user@host of message sender |
 | account | Account name or `*` if not logged in |
-| type | Message type (same as CH R: 0=PRIVMSG, etc.) |
+| type | One letter: `P` PRIVMSG, `N` NOTICE, `J` JOIN, `L` PART, `Q` QUIT, `I` KICK, `M` MODE, `O` TOPIC, `T` TAGMSG, `K` NICK, `R` REDACT; a letter the store does not know drops the line |
 | `+` | Continuation marker (more chunks follow) |
 | b64 | Base64-encoded message content |
 
 **Examples**:
 ```
 # Plain text write forward
-B4 CH W #channel yH5kM9x2 1736856000.123 alice!alice@host alice 0 :Hello!
+B4 CH W #channel yH5kM9x2 1736856000.123 alice!alice@host alice P :Hello!
 
 # Base64 chunked write forward (multiline message)
-B4 CH WB #channel abc123 1736856000.123 alice!a@host alice 0 + :SGVsbG8gV29y...
+B4 CH WB #channel abc123 1736856000.123 alice!a@host alice P + :SGVsbG8gV29y...
 B4 CH WB #channel abc123 + :bGQgdGhpcyBp...
 B4 CH WB #channel abc123 :cyBtdWx0aWxpbmU=
 ```
+
+**What a storeless server forwards** (shipped 2026-12-06 as d75e3b65..758a6770, nefarious2 PR #318
+plus two fix-ups): channel PRIVMSG, NOTICE and TAGMSG only, to the first directly
+linked server that advertises a store and is not services. Only a line the server made (a local
+client's) or one for a channel a member of its own is in; a line it only relays toward other
+servers is not forwarded. A `+P` channel and a local `&` channel forward nothing. A `+Y` sender's
+PRIVMSG/NOTICE goes as type `G` (a gap row) with empty content, always as a plain `CH W`; the
+store keeps a `G` row with no text and no tags whatever the line carried, and a store without
+this change drops the line. The store takes `CH W`/`CH WB` for `#` channels only. `CH WB` reads its type letter
+from the same table as `CH W`: a `G` is kept as a gap row with no text, and a letter the store
+does not know stores nothing (before, both were stored as a PRIVMSG with the text). Before this
+change a server STARTED with `CHATHISTORY_STORE` off forwarded nothing at all (issue #315).
 
 **Deduplication**: STORE servers deduplicate by msgid. CH W uses the original msgid, never generates a new one.
 
@@ -1604,6 +1654,67 @@ X3 pushes these metadata keys via MD tokens when a user authenticates or changes
 | `x3.registered` | Public | Channel registration timestamp |
 | `x3.founder` | Public | Channel founder account |
 | `x3.infoline.<#channel>` | Public | User's infoline for a specific channel |
+
+#### Account rows between fork servers: the pull (`MD ?`, `MD +`, `MD .`)
+
+Fork servers keep an account's metadata rows in step by asking each other for them. These lines are fork-only and hop-local: a server sends them only to an IRCv3-aware direct link, accepts them only from a direct link (a line whose source is not the link itself is dropped), and never relays them. The rows of an answer are ordinary stamped account rows:
+
+```
+[SERVER] MD =<account> <stamp> <key> <flags> [:<piece>]
+```
+
+`<stamp>` is `<ms>.<logical>.<node>`; `<flags>` is `*` (public) or `P` (private) for a live row, with `+` appended on a piece of a value that continues on the next line, and `D` for a deletion marker (no piece).
+
+| Line | Meaning |
+|---|---|
+| `MD ? <seq> <A\|R> <acct>=<fp>[,<acct>=<fp>…]` | ask, at most 8 accounts; `<fp>` = `<rows>.<16 hex>` |
+| `MD ? <seq> R <acct>=+<key>` | next page: rows after `<key>`; exactly one account |
+| `MD + <seq> <acct> <key>` | more rows remain after `<key>` |
+| `MD . <seq>` | end of the answer |
+
+**Request.** `<seq>` is a decimal sequence number; `0` means untracked. The scope is exactly `A` (rows and read markers) or `R` (rows only). An account name is 1-15 bytes, holds no `=`, `,`, space, CR or LF, and does not start with `:`; the same rule holds for the account of an `MD +` line, and an asker leaves out of its requests (with a warning) a name that breaks it. Every item carries `=`: an item without one (a bare account name) makes the request malformed. A continuation item (`=+<key>`) needs scope `R` and must be the only item; its key runs to the end of the parameter, commas included, and must be a valid wire key. A malformed request gets no answer at all, not even `MD .`; the receiver logs a warning naming the link, at most once per link every 30 seconds with a count of the refusals not logged (`ms_metadata: malformed pull request from <server> ... - dropped (<n> more not logged)`).
+
+**Fingerprint.** For each row: FNV-1a 64 over the key, a 0 byte, the stamp text, a 0 byte, one letter (`*` public, `P` private, `D` deletion marker), a 0 byte, then the value bytes (none for a marker). The row hashes are summed modulo 2^64. The text is `<rows>.<sum as 16 lowercase hex digits>`. It covers the account's live rows and deletion markers of replicable keys (wire-valid keys other than the server's own `last_present`), each key as the store folds it. A server whose walk of the account visits more than 4096 rows, or meets a store error, has no fingerprint for it and asks with the empty account's, `0.0000000000000000`. An account whose stored rows (live rows plus deletion markers) exceed 4096 therefore has no fingerprint on any server: it is never found in step, and every pull of it re-sends all its rows, a page at a time.
+
+**Answer.** Item by item:
+
+- a fingerprint equal to the answerer's own fingerprint of the account: no rows;
+- any other fingerprint, and a continuation: one page of up to 128 rows in store key order, live rows and deletion markers paged alike, then `MD + <seq> <acct> <last key sent>` when more rows remain;
+- with scope `A`, a fingerprint item (in step or not) is followed by up to 256 of the account's newest read markers as `MR <acct> <target> <ts>`; a continuation never is.
+
+One `MD . <seq>` closes the whole request. A store error is never reported as the end of the rows: a fingerprint the answerer cannot compute is answered with the first page; a walk that fails after sending rows names the last one in `MD +`, so the asker continues from there; a walk that fails before its first row sends nothing for the account. Both are logged. An answerer without a metadata store sends no rows, only `MD .`.
+
+**Asking.** Every fingerprint item carries the asker's own fingerprint of the account, computed when the request is built.
+
+- *Sequence 0* is used by the attach pull and the pull-back. The attach pull runs when an account attaches to a client: scope `A` for a client on this server, `R` for one elsewhere (skipped while that client's link is still bursting), at most once a minute per account, to every IRCv3-aware direct link not bursting. The pull-back is sent by an answering server, scope `R`, for an account whose CLEAR floor is in force, at most once a minute per account per link. An `MD + 0` is followed at once with the continuation. Sequence-0 chains are held in a per-link table of 128 slots only while pages remain: answers on a link arrive in request order, each closed by `MD . 0`, so the asker numbers its requests and counts the closes. A running chain that leaves its slot before its answer has ended (the slot taken by another account's ask while all 128 are running, or the chain expired after 60 s) is logged, at most once per link every 30 seconds with a count: `metadata sync with <server>: chain slot of account <acct> reused for another account's ask before its answer ended (<what>) - asked again at its next attach (<n> more not logged)`, or `chain of account <acct> expired before its answer ended (<what>) ...`. `<what>` is `pages outstanding` when the chain had followed an `MD +` and that continuation's answer had not ended, otherwise `its first answer still outstanding`. The account is asked again on its next attach. The table fills when more than 128 sequence-0 asks are open on one link at once: a netjoin relayed through a link that is not bursting sends one attach pull per logged-in user it introduces, so when a legacy server with more than about 130 logged-in users relinks to one fork server, the second fork server's table toward the first overflows, and each ask past 128 drops a running chain. An `MD + 0` that no chain takes is dropped and logged, at most once per link per 30 s.
+- *The end-of-burst sweep* runs when a direct peer's `EB` arrives. The server asks that peer about every account that has a user attached anywhere it can see, local or remote, so each side also asks about the users the other side's burst introduced. Accounts with a local user are asked first (scope `A`), then the accounts with only remote users (scope `R`). Requests go in batches of up to 8 accounts of one scope, under the sweep's own nonzero sequence numbers, one request in flight; a continuation an answer named is sent after that answer's `MD .`, before the next batch. The sweep ends with one log line: `metadata sync with <server>: <n> accounts in <n> requests, <n> pages (<n> in step, <n> rows)`. "In step" counts the accounts answered with no row and no `MD +`; an answerer whose walk failed before its first row looks the same.
+- A continuation key must sort after the last key asked after for that account, in the store's key order, and the answer to a continuation must have brought at least one row. Otherwise the asker ends that account's chain with a warning naming the link.
+
+**Burst.** A server with its metadata store open does not put in the link burst a logged-in user's keys that count against the key cap (`METADATA_MAX_KEYS`); `draft/webpush/` keys count against it, so they too arrive by the sweep. The burst still carries the IRCv3 registry keys (avatar, bot, color, display-name, homepage, pronouns, status), the mode-synced keys and the `draft/persistence/` rows as stamped `MD =` rows, every key of a client with no account (`MD !<sessid>`, or by nick), and channel rows. A server without a store bursts the keys it holds in memory, mode-synced keys excepted, at stamp `0.0.0`.
+
+**After a link.** Between the end of the burst and the end of the sweep, an account's keys that count against the cap are not up to date on the receiving server, for the account's local users as for its remote ones: a `GET` there answers from the rows it already holds for that account (the value from before a split, a key deleted elsewhere still present, or "not set" for a key it never held). Accounts with only remote users are asked after the accounts that have a local user. Measured on the test bed with both servers under valgrind: 300 keys arrived within about 10 seconds. The time grows with the number of accounts and keys.
+
+**Store required.** A fork server without a metadata store does not apply the account rows it receives (in the burst, live or pulled) and does not relay them.
+
+**Deploy.** This is a wire change between fork servers: both ends of a link run it or neither does; until both do, neither catches up with the other. A link with only one side upgraded stays up and live rows still cross it, but neither side catches up on what it missed, and the capped keys the upgraded side leaves out of its burst never reach the other. The upgraded side refuses the other's requests (bare account names) and logs them as malformed, as above; the other side refuses the new form without a log line, so the upgraded side's sweep of that link never logs its closing line and its sequence-0 chains on that link expire (logged as above).
+
+Use the same `METADATA_TOMBSTONE_TTL` on every fork server, and the same `STALE_AFTER` on every fork server (the two need not be equal to each other). A fingerprint counts deletion markers, and a marker past its lifetime is still counted and still paged until the periodic purge (`METADATA_PURGE_FREQUENCY`, hourly by default) removes it. A server that has already purged a marker takes it back from a peer that still holds it: a marker over no row is taken, stored and relayed. The purges of different servers run at different moments, so two servers with equal settings can disagree about an account between their purges; a pull in that window re-sends the account's rows both ways and re-creates the marker on the side that had purged it. Servers with different lifetimes disagree in this way for as long as the lifetimes differ. The cost is extra catch-up traffic for an account that attaches inside such a window; no value comes out wrong.
+
+**Example** (a sweep request about two accounts; `alice` is in step, `bob` is not and has more than one page):
+
+```
+AB MD ? 17 A alice=12.3f0c9a1b2d4e5f60,bob=0.0000000000000000
+AC MR alice #chan 1735128000.123
+AC MD =bob 1735128000123.0.2 avatar * :https://example.com/b.png
+...                                  (128 rows of bob in store key order)
+AC MD + 17 bob cu/k126
+AC MR bob #chan 1735128000.456
+AC MD . 17
+AB MD ? 18 R bob=+cu/k126
+AC MD =bob 1735128000123.0.2 cu/k127 * :v127
+...
+AC MD . 18
+```
 
 ---
 
@@ -2193,6 +2304,7 @@ ABAAB ML -ABAAB1735308001 BBAAC :
 **Sender (Nefarious - originating server)**:
 1. Client completes multiline BATCH with `-batchid`
 2. `process_multiline_batch()` validates target and permissions
+   - A DM goes as `ML` only when the whole way to the target's server carries it (`ml_route_carries_multiline()`: every hop IRCv3-aware and announced `ML`). Otherwise the originating server sends the bounded fallback itself as ordinary `P`/`O` lines marked `,F<batch msgid>` (since 253218e0). A line too long for its relayed form is split into concat parts when the batch is accepted.
 3. Delivers to local clients (as BATCH for multiline-capable, individual PRIVMSG otherwise)
 4. For a channel, to each server link with a member behind it, once (`ml_channel_links()`): a multiline link gets the whole batch back to back -- `ML +batchid target :first_line`, the continuation lines (`ML batchid` / `ML cbatchid`), then `ML -batchid target :` -- and a legacy link gets the fallback PRIVMSGs. A DM goes toward the target's server.
 
@@ -2213,9 +2325,9 @@ ABAAB ML -ABAAB1735308001 BBAAC :
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_MULTILINE_MAX_BYTES` | 4096 | Maximum total bytes in multiline message |
+| `FEAT_MULTILINE_MAX_BYTES` | 16384 | Maximum total bytes in multiline message (the draft's `max-bytes`: the text plus one byte per joining line feed) |
 | `FEAT_MULTILINE_MAX_LINES` | 100 | Maximum lines in multiline message |
-| `FEAT_CLIENT_BATCH_TIMEOUT` | 60 | Seconds before client batch times out |
+| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds before a client's own batch times out (below 1 acts as 1; no "never"). Client-side only: the meter that judges a client's batch (`MULTILINE_METER_WINDOW`) is per server, and nothing of it is sent between servers |
 
 ---
 
@@ -2507,6 +2619,48 @@ Dispatched by the BX top-level handler at [bouncer_session.c:6831](../testnet/ne
 | `M` | Targeted | `bounce_alias_multiline_echo` | Deliver a `BATCH +multiline` PM echo (chunked) to a session member on another server |
 | `K` | Broadcast | `bounce_alias_snomask` | Sync the snomask to an oper-status alias |
 | `V` | Broadcast | `bounce_alias_visibility` | Sync per-alias channel-membership visibility (M4b alias channel-roster sync) |
+| `W` | Targeted (toward the primary's server) | BX W handler (`nick_request_action`) | A device's nick REQUEST to its session primary's server (single writer); `… R` returns it to a device promoted meanwhile. See below |
+
+#### Nick changes by a bouncer device: SERVER flag `N` and `BX W` (single writer, November 2026)
+
+
+#### SERVER flag `N` — nick writer
+
+| Letter | Meaning | Sent | Relayed |
+|---|---|---|---|
+| `N` | The server is the one writer of its session users' nicks: it handles `BX W` (a bouncer device's nick request) and answers it. | Always, in the server's own SERVER line (`+[h]6[o]vF[H]N`); no feature switch, so both ends of a route reach the same answer. | Repeated by fork servers that know it when they relay another server's SERVER line (link time, burst, remote introduction). Legacy servers never repeat unknown letters; older fork servers repeat only the letters they know. |
+
+A route is a *nick-writer route* when every server from the primary's server (included) up to the sender's own link is IRCv3-aware (`v`) and announced `N` (`nick_writer_route()`). One hop without it makes the route fail for every server behind it.
+
+#### `BX W` — a bouncer device's nick request
+
+```
+<DS> BX W <device YYXXX> <nick> <ts>          request
+<S>  BX W <device YYXXX> <nick> <ts> R        return (device promoted meanwhile)
+```
+
+- **Sent by** the device's server DS when a local bouncer device sends `NICK` and its session primary P is on another server reached by a nick-writer route. DS renames nothing and relays nothing. Before sending, DS refuses locally only: a nick held on DS by a registered client or a server (433), the device's own NICKDELAY on its own connection (438 + bounce NICK), a burst-gated link toward P (438). `<ts>` is DS's time; it identifies the request (with the nick) for a return.
+- **Routed** toward `cli_from(P)` with `sendcmdto_one`; middle servers forward it unchanged toward P. Only crosses links whose far end announced `N`: never reaches a legacy server or X3.
+- **Accepted only** from the device's own server (`cli_user(device)->server == source`) over the device's direction (`cli_from(device) == link`), never naming a client of the receiver. Anything else is a protocol violation: dropped, never forwarded, logged at WARNING, and announced with a DESYNCH wallops at most once a minute per sending link (with a count of the suppressed ones). Before any of that every `BX W` is validated where it arrives: the nick must pass the nick rules, `<ts>` must be all digits, and a sixth parameter must be exactly `R`; a malformed or truncated line is dropped quietly (INFO). Races (device gone; primary back the way the request came; a return that no longer matches) are dropped and logged at INFO, never as a violation.
+- **The primary's server** (P is its client, a held ghost included) judges with every rule a local `NICK` by P would meet: invalid nick or one longer than its `NICKLEN` feature → 432; juped, held there by a registered user or by a login still registering, or the CTCP-versioning nick → 433 (never a KILL); channel ban → 437; P's NICKDELAY → 438; a plain unregistered local holder gives way as for any rename. Accepted: `<P> N <nick> <ts>` to **every** link (the request's included), TS stamped by P's server, one msgid and time minted there, plus `BX N` to IRCv3 links. Refused: the numeric to the device's numeric only (no correction: nothing was renamed).
+- **Return:** a server that finds the device promoted (no longer an alias) on the side the request came from sends it back once, marked `R`, sourced from itself. Servers on the way forward it toward the device; the device's own server applies it as the device's own `NICK` only if all of these hold: the client is now the primary of a session of its own; it asked for exactly that nick (byte-for-byte) at that `<ts>` within the last 60 s; the return arrives over the link the request went out on; and the request has not been answered or superseded. The remembered request (one per device, on the device's own connection) is forgotten when its outcome arrives (the accepted `N`, or a refusal numeric), when the client renames itself, and when a return is applied, so a return is taken at most once and never undoes a newer rename. A returned request is not charged NICKDELAY a second time.
+
+#### Fallback (route without `N`)
+
+DS renames at once and relays `<device> N <nick> <ts>` toward P (the alias numeric only over an IRCv3-aware link) and `<P> N <nick> <ts>` elsewhere. P's server, if it has `N`, judges the alias-numeric request the same way and answers toward the request's link with `<P> N <resulting nick> <lastnick ts>` (fresh msgid): a correction after a refusal, a no-op or tie-breaker after an acceptance; the refusal numeric goes to the device over an IRCv3-aware link.
+
+#### Production hops (F2 —fork— F1 —legacy— L, X3 behind L)
+
+| Case | F2↔F1 | F1→L (→X3) |
+|---|---|---|
+| D on F2, P on F1, accepted | F2→F1 `BX W`; F1→F2 `P N` + `BX N` | one `P N` |
+| D on F2, P on F1, refused | F2→F1 `BX W`; F1→F2 numeric to D | nothing |
+| D on F1, P on F2, accepted | F1→F2 `BX W`; F2→F1 `P N` + `BX N` | F1 relays the one `P N` |
+| D on F1, P on F2, refused | F1→F2 `BX W`; F2→F1 numeric to D | nothing |
+| P's server old (no `N`) | fallback: alias `N` to P's server, rename at once | as before |
+| D's server old | old DS renames at once; new P's server answers (correction / tie-breaker) | the rename, and a correction if refused |
+
+
 
 #### Wire Formats
 
@@ -2572,18 +2726,22 @@ Mutable fields piggybacked through this token include AWAY, capability advertise
 
 **Echo (E)** — PM echo delivery to a remote session member:
 ```
-[SERVER] BX E [TARGET_NUMERIC] [FROM_NUMERIC] [TOK] [PM_TARGET] [MSGID] :[TEXT]
+[@A<TIME><MSGID>[,C<CLIENT_TAGS>] ][SERVER] BX E [TARGET_NUMERIC] [PRIMARY_NUMERIC] [P|O] [PM_TARGET] [MSGID|*] :[TEXT]
 ```
-When a session has two connections on different servers and one of them sends a PM, the *other* client should also see it so the conversation is complete on every device. BX E is the wire encoding of that cross-server delivery. Since 2026-09-15 it is only emitted toward, and only delivered to, a member that negotiated `echo-message`: the echo is a message sourced from the user's own nick, and a client without echo-message files it under its source, i.e. a query window with the user's own nick (BX M has the same gate on delivery). TARGET_NUMERIC is the session member that should receive the echo, FROM_NUMERIC is the sender's alias, TOK is the IRC verb (PRIVMSG/NOTICE), PM_TARGET is the original recipient nick, MSGID is the IRCv3 msgid to ensure dedup.
+When a session has connections on different servers and one of them sends a PM, the session's other connections see it too, so the conversation is complete on every device. BX E is the wire encoding of that cross-server copy (`bounce_echo_pm_to_session`). It is only emitted toward, and only delivered to, a member that negotiated `echo-message` (2026-09-15): the copy is sourced from the user's own nick, and a client without echo-message files it under its source, i.e. a query window with the user's own nick (BX M has the same gate). TARGET_NUMERIC is the member that receives the copy, PRIMARY_NUMERIC the session's primary (the copy's source), `P`/`O` the PRIVMSG/NOTICE token, PM_TARGET the original recipient's nick, MSGID the message's msgid (`*` on the per-line multiline fallback lines after the first).
 
-**Multiline Echo (M)** — chunked PM echo for `BATCH +multiline`:
+Since #229 (2026-11) the line carries the sender's client-only tags (`+draft/reply`, `+evilnet.github.io/edit`, ...) and the message's time in the S2S compact tag region, `@A<time><msgid>[,C<client_tags>]` (`sendcmdto_one_region`), whole up to 4094 bytes and outside the 510-byte body; only toward an IRCv3-aware link with `P10_MESSAGE_TAGS` on and only with a 14-character msgid (the bare line otherwise). Since #163 the region goes with or without client tags (`@A<time><msgid>` alone when there are none), so the receiver reads the copy's time from the region -- where a peer clock running too far ahead has already been replaced by its own on arrival -- and not from the msgid, which still carries the origin's clock. The receiver (`bounce_alias_echo`) uses the region only when it is the current line's own and names the same msgid as the MSGID parameter (`bounce_bx_event_pick`; a line deferred until its BX C arrives keeps its own copy for the replay). Otherwise it takes the time the msgid carries and no client tags. It delivers through `sendcmdto_one_delivery` with that event armed: the recipient's msgid and `@time` to the millisecond, the client tags only to a device with `message-tags` (decided on the device's own server), never the device's label or a batch it has open. A middle fork hop re-sends the line with the region under the same guard.
+
+**Multiline Echo (M)** — chunked PM echo for `BATCH +draft/multiline`:
 ```
-[SERVER] BX M+[BID] [ALIAS_NUM] [FROM_NUM][TOK] [TARGET_NICK] [MSGID] [@CTAGS] :[LINE]   (batch start + first line)
-[SERVER] BX M  [BID] [ALIAS_NUM] :[LINE]                                                 (interior line)
-[SERVER] BX Mc [BID] [ALIAS_NUM] :[LINE]                                                 (concat continuation)
-[SERVER] BX M- [BID] [ALIAS_NUM] :[PASTE_URL]                                            (end of batch, optional paste URL)
+[@A<TIME><MSGID>[,C<CLIENT_TAGS>] ][SERVER] BX M +[BID] [ALIAS_NUM] [PRIMARY_NUM] [P|O] [TARGET_NICK] [MSGID|*] [@CTAGS] :[LINE]   (start + first line)
+[SERVER] BX M [BID] [ALIAS_NUM] :[LINE]                                                                                         (interior line)
+[SERVER] BX M c[BID] [ALIAS_NUM] :[LINE]                                                                                        (concat continuation)
+[SERVER] BX M -[BID] [ALIAS_NUM] :[PASTE_URL]                                                                                   (end, optional paste URL)
 ```
-Same delivery semantics as BX E but for multi-line batches; BID is the batch id so concurrent multiline batches on the same link don't collide. The `c` flag on M marks a continuation line that should be concatenated with the preceding line client-side (per the `draft/multiline` `concat` semantics).
+Same delivery semantics as BX E for multiline batches; BID keeps concurrent batches on one link apart; `c` marks a line concatenated with the one before (`draft/multiline-concat`). Since #229 the start line carries the client tags and the batch's time in the tag region, as BX E does. The body `@CTAGS` parameter is what older receivers read: a new sender adds it only when it is whole -- at most 511 bytes (an older receiver's buffer) and the untagged line, the first line's text included, still fits 510 bytes -- and otherwise leaves it out (an older receiver then delivers the batch untagged). A new receiver keeps the region's tags (else the body parameter's) on the heap and opens the device's batch with `@time`, `@msgid`, `@account` and the client tags, each on the device's caps, not nested in a batch it has open; a device without `draft/multiline` gets the fallback lines with the batch's time. A middle fork hop forwards the start line with or without `@CTAGS` (an older middle hop drops the start line that has it).
+
+Skew: new→new tags and exact time; an older sender or an older middle hop → exact time from the msgid, no tags (an older sender's `@CTAGS` still counts); an older receiver → as before. A legacy hop between fork servers drops BX as before (fork servers stay contiguous); legacy servers and X3 never get the tag region.
 
 **Snomask Sync (K)** — sync snomask to oper aliases:
 ```
@@ -2682,13 +2840,14 @@ AB BX V EFAAB +#ops
 **Echo-message across a session:**
 
 ```
-# Alice's primary on AB sends `PRIVMSG bob :hi`.  Her alias on CD
-# must see the echo too.  AB emits:
-AB BX E CDAAB ABAAB PRIVMSG bob 7Z3pK1ABCDEFGHJKL :hi
+# Alice's primary ABAAA on AB sends
+#   @+draft/reply=ABAAAaHak0Xj40 PRIVMSG bob :hi
+# Her device CDAAB on CD must see it too.  AB emits (CD is IRCv3-aware):
+@AaHak0XjABAAAaHak0Xj41,C+draft/reply=ABAAAaHak0Xj40 AB BX E CDAAB ABAAA P bob ABAAAaHak0Xj41 :hi
 
-# CD locates CDAAB locally, formats the echo per echo-message rules,
-# and writes it to her alias's socket — with the same msgid so the
-# client dedups against the original.
+# CD finds CDAAB locally, checks echo-message, and delivers it with
+# bob's msgid and time, and the client tag under message-tags:
+@+draft/reply=ABAAAaHak0Xj40;time=2026-11-14T15:00:47.203Z;msgid=ABAAAaHak0Xj41;account=alice :alice!a@host PRIVMSG bob :hi
 ```
 
 ---
@@ -3062,6 +3221,10 @@ In a network with mixed old/new servers:
 | 2.8 | November 2026 | The children request (W5 Task 14): `CH Q <target> K` asks a store for the context children (reactions, REDACTs) of the listed msgids on the `<reqid>K` reply leg, one `E` per store after the `*` line; `CH A S <days> [<features>]`, `K` = it answers; a CAPABILITY-GATED subcommand. A middle hop now forwards a `CH Q`'s trailing parameter (SEARCH selectors were dropped through a fork middle hop; SKEW-SAFE). |
 | 2.9 | November 2026 | TARGETS (W5 Task 11): `CH Q * T` carries the requester's identity after the type mask (`A<account>` / `S<sessid>`); the responder answers for that requester only (its channels and PM pairs above the window's lower bound, in-window rows first, veto rows last, at most 500 with `T` on `E` when it cut), `E 0 U` when it cannot name it; BETWEEN semantics on the requester (exclusive bounds, integer ms, direction by argument order); a responder's `T` or lost answer withholds the end tag / makes the page partial. SKEW-SAFE lines, one window for F1 and F2. |
 | 2.10 | November 2026 | W5 Push F: a TARGETS responder whose PM pair index failed sends its rows then `E <reqid> <n> [T]U` (was a bare `E 0 U`), and one veto row past 500 when nothing in-window was cut; the REDACT catch-up (`CH Q * D`) is asked again, backed off, while its store stays linked; a store's bouncer catch-up leg federates as a LATEST page (with the children request). No new line; SKEW-SAFE. |
+| 2.11 | November 2026 | `,P` compact tag segment (#226): a `WC`/`WH`/`WV` line marked `,P` is a `PRIVMSG` to `@#chan`/`%#chan`/`+#chan`; fork servers that read it deliver the PRIVMSG form, every other server the unchanged NOTICE form. SKEW-SAFE (unknown segments are skipped; the line toward legacy links is unchanged). |
+| 2.12 | November 2026 | Single writer for a session user's nick: SERVER flag `N` (always announced; relayed only by servers that know it) and `BX W` — a bouncer device's nick REQUEST to its primary's server (`<DS> BX W <device> <nick> <ts>`, and `… R` for the return to a device promoted meanwhile). The device's server renames nothing; the primary's server judges the request, relays an accepted `N` to every link, and answers a refusal with the numeric to the device only. Used only on routes where every hop announced `N`; otherwise the old alias-numeric `N` is used. |
+| 2.13 | November 2026 | BX E / BX M: the sender's client tags and the message's time ride the compact tag region (#229); corrected the E/M grammar (the PRIMARY's numeric, the P/O token, `M +<bid>`); the BX M body `@CTAGS` parameter is sent only when the whole line fits. |
+| 2.14 | November 2026 | BX E / BX M: the tag region is sent with or without client tags, so a copy's time passes the receiver's peer-clock check (#163); a peer time further ahead than HLC_MAX_FORWARD_MS is replaced by the receiver's clock once per line; P10_MESSAGE_TAGS defaults to on (#153). |
 
 ---
 

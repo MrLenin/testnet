@@ -375,7 +375,7 @@ async function getPoolCleanupClient(): Promise<RawSocketClient> {
       // requesting the cap, the server rejects METADATA as "Unknown
       // command" (421).  capReq before capEnd negotiates it for the
       // session.
-      await c.capReq(['draft/metadata-2']);
+      await c.capReq(['batch', 'draft/metadata-2']);
       c.capEnd();
       const nick = `poolcln${Math.random().toString(36).slice(2, 7)}`;
       c.register(nick);

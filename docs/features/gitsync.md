@@ -31,16 +31,32 @@ GitSync replaces the shell-based `gitsync.sh` script with a native C implementat
 | Flag | Default | Description |
 |------|---------|-------------|
 | `FEAT_GITSYNC_ENABLE` | FALSE | Enable native GitSync |
-| `FEAT_GITSYNC_INTERVAL` | 3600 | Sync interval (seconds) |
+| `FEAT_GITSYNC_INTERVAL` | 300 | Sync interval (seconds); the first sync runs about a second after start |
+| `FEAT_GITSYNC_CONNECT_TIMEOUT` | 5 | Seconds allowed to connect to the remote (0 = the system's) |
+| `FEAT_GITSYNC_TIMEOUT` | 10 | Seconds one read or write on the remote may wait |
 | `FEAT_GITSYNC_DEADLINE` | 120 | Seconds a whole sync may run before its process is killed (used clamped to 30..3600); status `Timeout` |
-| `FEAT_GITSYNC_REPOSITORY` | "" | Git repo URL (SSH format) |
-| `FEAT_GITSYNC_BRANCH` | "master" | Branch to track |
+| `FEAT_GITSYNC_CA_FILE` | "" | CA bundle for an HTTPS remote (empty = the system's) |
+| `FEAT_GITSYNC_REPOSITORY` | "" | Git repo URL (SSH or HTTPS) |
+| `FEAT_GITSYNC_BRANCH` | "master" | Branch to track; a branch the remote lacks is a failed sync |
 | `FEAT_GITSYNC_SSH_KEY` | "" | SSH private key path |
-| `FEAT_GITSYNC_LOCAL_PATH` | "linesync" | Local clone directory |
-| `FEAT_GITSYNC_CONF_FILE` | "linesync.data" | Config file in repo |
+| `FEAT_GITSYNC_LOCAL_PATH` | "gitsync" | Local checkout directory (refused if empty, `/`, or the working directory or an ancestor of it) |
+| `FEAT_GITSYNC_CONF_FILE` | "gitsync.conf" | Config file in repo |
 | `FEAT_GITSYNC_CERT_TAG` | "" | Git tag for SSL cert |
+| `FEAT_GITSYNC_CERT_PATH` | "" | Cert file path within the repo (alternative to a blob tag) |
 | `FEAT_GITSYNC_CERT_FILE` | "" | Cert output path (defaults to SSL_CERTFILE) |
 | `FEAT_GITSYNC_HOST_FINGERPRINT` | "" | Known host key (TOFU) |
+
+Defaults above are the fork's as of 349dad9b (2026-11-15). The names `linesync` / `linesync.data` used in examples on this page are explicit settings carried over from the shell script, not defaults.
+
+### Behaviour worth knowing
+
+- **First start:** with GitSync enabled, an `include` of the synced file that does not exist yet is not a config error. The first sync runs about a second after start, fetches it, and the config is re-read.
+- **Changing repository or branch:** the checkout is re-pointed in place. An existing checkout is never deleted.
+- **Files in the way:** untracked or ignored files that a sync would overwrite are stashed (`git stash list` in the checkout recovers them); if the sync is then refused, the stash is put back. The live checkout is not a place to stage commits.
+- **Refused content:** a commit carrying a symlink or a submodule.
+- **HTTPS remotes:** the server certificate is verified (`GITSYNC_CA_FILE` or the system bundle).
+- **Trust model:** whoever can write to the config repository is trusted like the server admin; the synced file can define Operator and IAuth blocks.
+- **A remote that never answers:** an SSH server that accepts the connection and never answers no longer holds the server: the sync runs in its own process and is killed at `GITSYNC_DEADLINE` (status `Timeout`).
 
 ### The sync process
 

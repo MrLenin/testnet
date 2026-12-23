@@ -58,6 +58,7 @@ Feature flags are configured in the `features {}` block of the IRCd config file.
 | `FEAT_RENAME` | TRUE | Channel rename, one switch: advertises `draft/channel-rename`, and only while it is on may a local client issue `RENAME`. Off, `RENAME` is answered `FAIL RENAME CANNOT_RENAME <channel> :Channel rename is disabled on this server`, and a registered channel's request still waiting on services is denied the same way when the approval arrives. Only the issuing server refuses: a rename from a peer is applied whatever this says. Switching it sends CAP NEW/DEL of `draft/channel-rename`, then of `evilnet.github.io/channel-relocate` when whether that is offered changes. `CAP_draft_channel_rename` is a deprecated alias of it (a `SET` of the old name answers `Feature deprecated, use RENAME`) |
 | `FEAT_RENAME_CONSENT` | FALSE | Relocation mode (spec `docs/specs/channel-relocate.md`), a sub-flag of `RENAME`: it does nothing while `RENAME` is off. With `RENAME` on it also advertises `evilnet.github.io/channel-relocate` and the ISUPPORT token `RELOCATE=<RELOCATE_GRACE>` (a REHASH that turns either flag off takes the token away). `CAP_evilnet_channel_relocate` is obsolete: accepted, and nothing reads it. Both old names are removed once neither the bed's configs nor Afternet's set them, and no earlier than the ship after the one that brought `RENAME` |
 | `FEAT_CAP_metadata` | TRUE | Enable `draft/metadata-2` capability |
+| `FEAT_CAP_evilnet_metadata_batch` | TRUE | Enable the `evilnet.github.io/metadata-batch` capability (value `max-lines=<n>,max-bytes=<n>`, then `,before-connect` while `FEAT_METADATA_BATCH_BEFORE_CONNECT` is TRUE): METADATA lines on the client itself (`*` or its own nick; an opening on a channel or anyone else is refused `METADATA_BATCH_INVALID`), all `SET` or all `SUB`/`UNSUB` (the first line fixes the kind; a line of the other kind fails the batch), sent in one client batch and judged at its close by the metadata batch meter (`FEAT_METADATA_BATCH_METER_WINDOW`); admitted, the lines are applied in the order sent and answered with one batch of the kind, `evilnet.github.io/metadata-batch-set <nick>` (one reply per SET, nothing else) or `evilnet.github.io/metadata-batch-sub <nick>`, top-level (no batch of the client's type is sent; a batch with no lines gets nothing) or, for a labeled batch, as its labeled response (a `labeled-response` wrapper, the label on a lone batch, or `ACK`); a label on `BATCH -` gets its own `ACK`; a mode-synced key's `MODE` is never in the `-set` batch (untagged, or inside the labeled response). A batch fails where its error is found, with one `FAIL BATCH` (at the opening, at the offending line, at a line sent while it is open that is not part of it -- any line but its own `METADATA` lines and its `BATCH -`, `PING` and `PONG` included; that line then runs as with no batch open --, `METADATA_BATCH_COOLDOWN` at `BATCH -`, `TIMEOUT`); the lines behind it are dead lines, dropped and charged by size. While a batch is in flight an ordinary line with more than the receive queue's normal size behind it is an `Excess Flood`: the batch's room holds the batch only. Offered only while a metadata capability is: withdrawn (CAP DEL) while FALSE, while `METADATA_BATCH_MAX_LINES` is 0, or while `CAP_draft_metadata_2` (FALSE by default) is FALSE; while it is otherwise offered (TRUE and `METADATA_BATCH_MAX_LINES` above 0), switching `CAP_draft_metadata_2` sends one CAP DEL / CAP NEW of it after the metadata capability's own, and nothing while it is withdrawn for one of those reasons. A batch on `*` or the own nick names the connection: a line naming `*`, the nick it was opened on or the client's current nick is applied to the client (a nick change cannot redirect it), a line naming any other nick or a channel fails it (`METADATA_BATCH_INVALID_TARGET`); a batch opened before registration is refused (`FAIL BATCH METADATA_BATCH_INVALID`, its lines ignored) unless it is a batch of `SUB`/`UNSUB` lines on `*` sent by a client logged in by SASL (after its `903`, before `CAP END`; see `FEAT_METADATA_BATCH_BEFORE_CONNECT`). Usable with `batch` and `draft/metadata-2`; once registered, an opening without `batch` is refused `FAIL BATCH UNKNOWN_TYPE` (and `METADATA` without `batch` is answered 421, so nothing is set); before registration such an opening is ignored and its tagged SETs run as ordinary pre-registration SETs. Spec: `docs/specs/metadata-batch.md`; settings, cost and send-queue sizing: `docs/features/metadata.md` |
 | `FEAT_CAP_draft_webpush` | FALSE | Enable `draft/webpush` capability (the bed and prod set it TRUE; the cap value carries `vapid=<key>` only once a key is provisioned) |
 
 ### Authentication Tokens (Nefarious, `draft/authtoken`)
@@ -117,38 +118,24 @@ A throttled client gets `FAIL REGISTER RATE_LIMITED`; IRC operators bypass the t
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_MULTILINE_MAX_BYTES` | 4096 | Maximum total bytes in multiline message |
-| `FEAT_MULTILINE_MAX_LINES` | 24 | Maximum lines in multiline message |
+| `FEAT_MULTILINE_MAX_BYTES` | 16384 | The draft's `max-bytes`: the text of a batch's lines plus one byte per joining line feed |
+| `FEAT_MULTILINE_MAX_LINES` | 100 | The draft's `max-lines`: lines in one batch |
 
 ### Multiline Flood Protection
 
 The multiline batch system includes comprehensive flood protection to prevent abuse while rewarding legitimate multiline usage.
 
-**Lag Discounting**: Instead of applying fake lag immediately for each PRIVMSG in a batch, lag is accumulated during the batch and applied with a configurable discount when the batch ends. This recognizes that batched messages are transmitted simultaneously per the IRCv3 multiline spec.
+**The meter**: a batch's lines are not fake-lagged one by one; its `BATCH +` is charged as any command. The batch is admitted or refused once, at its `BATCH -`, before anything of it is delivered; the meter never refuses an opening (`BATCH_RATE_LIMIT` does, with `RATE_LIMIT_EXCEEDED`). Its price is what its lines would cost alone (per line the class's fake-lag minimum + the line's size as received, tags included, / the fake-lag factor: `2 + bytes/120` s at the defaults). It is judged against the larger of the account's and the connection's multiline debt (draining one second per second): admitted when there is no debt or debt + price <= `MULTILINE_METER_WINDOW`, and then charged to both; else refused whole with `FAIL BATCH MULTILINE_COOLDOWN <seconds to wait>` under the batch's label, nothing delivered. What is read and thrown away -- the members of a batch that fails, times out, is replaced or refused (by the meter or by its target), and every dead line (a line tagged with a reference that is not the open batch's, a `BATCH -` naming no open batch; dropped quietly, `NO_ACTIVE_BATCH` and `BATCH_ID_MISMATCH` are not sent) -- is charged by size, max(1, bytes/120) s a line at the defaults, to the connection's meter clock only, at most one window ahead; a meter refusal is charged so before its wait is computed. Past one window of thrown-away input the rest goes on the ordinary fake-lag clock. The longest wait a refusal can name is the price of the dearest batch that can be admitted, 100 members of the largest size a member may have (607 bytes): 100 x (2 + 607/120) = 700 s at the defaults; no refusal names more unless the server's clock stepped back (the upper bound the code holds a clock to is one maximum batch's price on the wire, 100 x 2 + 61263/120 + 100 = 810 s). While a batch is in flight the receive queue may hold one batch more (`MULTILINE_MAX_LINES` x 609 + 363 bytes, 61263 at the defaults; for a client that also uses the metadata batch, the larger of the two kinds' rooms) before `Excess Flood`; one batch, not several, never the sum. The room holds the batch, not ordinary lines: a line taken while a batch is in flight (open, or its tail live) that is not the batch's own line, not a dead line and not a `BATCH` command, with more than the queue's normal size still behind it, is an `Excess Flood` too. A line sent while a batch is open that is not part of it (the client-batch draft: none may be sent until the batch is closed; nor a `BATCH` with a `batch` tag) fails the batch, `MULTILINE_INVALID` under its label, and then runs as with no batch open (an ordinary command is charged its usual fake lag). See `docs/features/multiline.md`, "Where a batch fails", "The meter" and "What feeds the debt".
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_MULTILINE_LAG_DISCOUNT` | 50 | Percentage of lag applied for DMs (0-100) |
-| `FEAT_MULTILINE_CHANNEL_LAG_DISCOUNT` | 75 | Percentage of lag applied for channels (higher since more users affected) |
-| `FEAT_MULTILINE_MAX_LAG` | 30 | Maximum accumulated lag in seconds (prevents extremely long batches from building massive lag debt) |
-| `FEAT_MULTILINE_RECIPIENT_DISCOUNT` | TRUE | If all recipients support draft/multiline (no fallback needed), halve the discount percentage |
-| `FEAT_BATCH_RATE_LIMIT` | 10 | Maximum batches per minute per client (0 = disabled) |
-| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds before incomplete batch is auto-cleared |
-| `FEAT_MULTILINE_ECHO_PROTECT` | TRUE | Prevent echo-message amplification attacks |
-| `FEAT_MULTILINE_ECHO_MAX_FACTOR` | 2 | Max ratio of output-to-input bytes for echo-message |
+| `FEAT_MULTILINE_METER_WINDOW` | 360 | Seconds of multiline debt the meter allows; 0 turns the meter off |
+| `FEAT_MULTILINE_COOLDOWN_DISCOUNT` | 50 | Obsolete: the cooldown is gone; accepted and ignored so configurations still load |
+| `FEAT_BATCH_RATE_LIMIT` | 10 | Client batch openings (multiline and metadata alike) per minute per connection (0 = no limit); past it `FAIL BATCH RATE_LIMIT_EXCEEDED <ref>` at `BATCH +`, no wait named. An opening is counted once its type is known and its reference is valid, whatever becomes of it after; separate from the meter |
+| `FEAT_CLIENT_BATCH_TIMEOUT` | 30 | Seconds a client batch may stay open (then `FAIL BATCH TIMEOUT <ref>`), and seconds the lines behind a batch that stopped before its `BATCH -` (failed, timed out, replaced, refused at its opening) are dropped quietly (its tail; a batch refused or ended at its `BATCH -` has none). Below 1 acts as 1: there is no 0 and no "never". One second is a floor, not a recommended value; realistically the setting should not be less than 5 s (the remaining lines of a batch refused at its opening keep their Excess Flood room only this long). A batch left open keeps its Excess Flood room up to twice this plus the check period |
 | `FEAT_MULTILINE_LEGACY_THRESHOLD` | 3 | Line count to trigger legacy fallback preview |
 | `FEAT_MULTILINE_LEGACY_MAX_LINES` | 5 | Max preview lines for legacy clients |
 | `FEAT_MULTILINE_FALLBACK_NOTIFY` | TRUE | Send NOTICE explaining truncation to legacy recipients |
-
-**Discount Values**:
-- `100` = Full lag (no benefit to multiline, like regular messages)
-- `50` = 50% lag (default for DMs - rewards multiline while preventing abuse)
-- `75` = 75% lag (default for channels - higher since more users affected)
-- `0` = No lag (dangerous - allows unlimited flooding)
-
-**Recipient-Aware Discounting**: When `MULTILINE_RECIPIENT_DISCOUNT` is enabled and ALL recipients support draft/multiline (no fallback to individual PRIVMSGs was needed), the lag discount is halved. This rewards clients for sending multiline to recipients who can properly receive it as a batch.
-
-**Echo-Message Protection**: When `MULTILINE_ECHO_PROTECT` is enabled, the server limits echo-message output to prevent amplification attacks where a malicious client sends a small batch that expands into a large echo. The max output is `input_bytes * ECHO_MAX_FACTOR`.
 
 **Legacy Fallback**: For recipients without draft/multiline support, the server creates a truncated preview:
 - `LEGACY_THRESHOLD`: Line count to trigger preview mode (default: 3 lines)
@@ -232,7 +219,6 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 | `FEAT_CHATHISTORY_STORE` | TRUE | Actually store messages locally to RocksDB |
 | `FEAT_CHATHISTORY_WRITE_FORWARD` | TRUE | Forward writes to storage servers (Phase 4 federation) |
 | `FEAT_CHATHISTORY_STORE_REGISTERED` | TRUE | Store history for registered channels even on non-storage servers |
-| `FEAT_CHATHISTORY_STRICT_TIMESTAMPS` | FALSE | Reject messages with timestamps older than retention period |
 | `FEAT_CHATHISTORY_TRIM_SLICE_MS` | 15 | Main-loop ms one retention/eviction slice may take (clamped 1..1000); resets the `max slice` STATS figure when changed |
 | `FEAT_CHATHISTORY_PRESENCE_SYNC_SLICE` | 2000 | Strict presence's link-time sync (every stored account window sent as PN lines to a fork peer at its END_OF_BURST): lines per slice, one slice a second, whole records (values below 1 count as 1). A slice also stops while the link's sendq is over half its limit; no line ceiling (the pre-W5 one-pass walk stopped at 20 000 lines and never synced the accounts sorting after the cut). A relink restarts the sync; `burst-synced N interval(s) to S in M slice(s)` in the SYSTEM log at the end |
 | `FEAT_HISTORY_MAP_SIZE_MB` | 1024 | The store's logical size cap in MB (0 = no cap); a REAL cap enforced by the trim engine (see "Storage Watermarks" below) |
@@ -250,7 +236,7 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 
 **Retention Purge**: Messages older than `CHATHISTORY_RETENTION` days are aged out by walking a persistent time index (`by_time`, globally ordered by timestamp — not a scan of the messages store) in budgeted main-loop slices, through the same one-delete-per-row path eviction uses. Each slice takes at most `CHATHISTORY_TRIM_SLICE_MS` ms (default 15, clamped 1..1000) of main-loop time; while a backlog remains the slice timer re-arms every second (ircd timers have whole-second resolution — a large backlog drains over minutes, never in one blocking pass), and with nothing left to do the next pass starts at the regular `CHATHISTORY_MAINTENANCE_INTERVAL` tick. Lowering `CHATHISTORY_RETENTION` kicks a pass immediately instead of waiting for that tick. Set `CHATHISTORY_RETENTION` to 0 to disable age-out entirely. (Replaces the pre-2026-11 `history_purge_old`, a full scan of the messages column family every maintenance tick that stalled the main loop for roughly 12-21 seconds per pass once the store held a few hundred MB — see the chathistory-trim plan and the deferred-items register.)
 
-**Retention advertisement** (fork extension): storage servers advertise `evilnet/CHATHISTORYRETENTION=<seconds>` (days × 86400) in ISUPPORT next to the spec's `CHATHISTORY=<limit>` (vendor-prefixed, as IRCv3 does with `draft/ICON`), so clients can stop paging past the horizon. Hint only; requests past it are still answered. Re-announced through `draft/extended-isupport` when the value or `CHATHISTORY_STORE` changes. See `docs/features/chathistory.md`.
+**Retention advertisement** (fork extension): storage servers advertise `evilnet.github.io/CHATHISTORYRETENTION=<seconds>` (and, for a transition release, the old name `evilnet/CHATHISTORYRETENTION` with the same value) (days × 86400) in ISUPPORT next to the spec's `CHATHISTORY=<limit>` (vendor-prefixed, as IRCv3 does with `draft/ICON`), so clients can stop paging past the horizon. Hint only; requests past it are still answered. Re-announced through `draft/extended-isupport` when the value or `CHATHISTORY_STORE` changes. See `docs/features/chathistory.md`.
 
 **Federation**: When enabled, if local RocksDB results are incomplete (fewer messages than requested or gaps detected), the server will query all other servers for additional messages. Results are merged and deduplicated by msgid before returning to the client. This allows clients to access history even if their connected server was down when messages were sent.
 
@@ -296,10 +282,18 @@ value (the older `limit=…,pm=…` form no longer exists); see the ISUPPORT tok
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_METADATA_MAX_KEYS` | 20 | Per-target limit on a target's own keys, enforced on SET at the server where the write is made. Mode-synced keys (`umode.*`, `chathistory.nostorage`, `chathistory.pm`), IRCv3 registry keys (user: avatar bot color display-name homepage pronouns status; channel: avatar display-name) and `draft/persistence/` keys do not count. A peer's row is applied whatever this says (a ceiling of 4x, never under 80, only stops a runaway peer). `draft/metadata-2`'s `max-keys` advertises this plus the 14 exempt keys a client may set on itself (34 by default) |
+| `FEAT_METADATA_MAX_KEYS` | 20 | Limit on the keys of a logged-in account (and of a connection whose SASL has succeeded before registration; an account written with no client online), enforced on SET at the server where the write is made. The other two key limits follow it while they are -1, so set all three together. Do not raise it to hundreds of keys until every fork server runs the server-to-server metadata catch-up that pages and fingerprints an account's rows (earlier catch-up carries only the newest 128 rows of an account). For a user, mode-synced keys (`umode.*`, `chathistory.nostorage`, `chathistory.pm`), IRCv3 registry keys (avatar bot color display-name homepage pronouns status) and `draft/persistence/` keys do not count; for a channel, avatar, display-name and `draft/persistence/` keys do not count (`draft/persistence/` keys are written by the server, not by clients). A peer's row is applied whatever this says (a ceiling of 4x the holder's cap, never under 80, only stops a runaway peer). `draft/metadata-2`'s `max-keys` advertises the logged-in figure plus the 14 exempt keys a client may set on itself (34 by default) |
+| `FEAT_METADATA_MAX_KEYS_CHANNEL` | -1 | Limit on a channel's own keys. -1 follows `METADATA_MAX_KEYS`; 0 or more is the cap. Only avatar, display-name and `draft/persistence/` keys (written by the server) stand outside it |
+| `FEAT_METADATA_MAX_KEYS_UNAUTH` | -1 | Limit on the keys of a user who is not logged in. -1 follows `METADATA_MAX_KEYS`; 0 or more is the cap. With 0 such a user can set only the IRCv3 registry user keys and the keys synced with user modes (its `draft/persistence/` keys also stand outside the cap, but the server writes them) |
 | `FEAT_METADATA_MAX_VALUE_BYTES` | 300 | Per-value size limit (bounded by the 512-byte IRC line), enforced at the writing server; a peer's row is applied up to 1023 bytes, our value buffer (`METADATA_VALUE_LEN`; our buffer size, not a spec limit). Advertised as `max-value-bytes` |
-| `FEAT_METADATA_MAX_SUBS` | 50 | Per-client subscription limit (SUB). Advertised as `max-subs` (the CAP value follows these three settings at runtime) |
+| `FEAT_METADATA_MAX_SUBS` | 50 | Subscription limit (SUB) of a logged-in client. Keep it at least the account cap plus the keys a client follows for others. Advertised as `max-subs` (the CAP value follows `METADATA_MAX_KEYS`, `METADATA_MAX_VALUE_BYTES` and this setting at runtime) |
+| `FEAT_METADATA_MAX_SUBS_UNAUTH` | -1 | Subscription limit of a connection that is not logged in. -1 follows `METADATA_MAX_SUBS`; 0 or more is the limit |
 | `FEAT_METADATA_RATE_LIMIT` | 10 | Per-client METADATA command rate limit |
+| `FEAT_METADATA_BATCH_MAX_LINES` | 100 | Lines one `evilnet.github.io/metadata-batch` batch may hold (the capability's `max-lines`); the line past it fails the batch (`FAIL BATCH METADATA_BATCH_MAX_LINES <n>`); a batch is held to the value in effect when it was opened. 0 withdraws the capability (CAP DEL; a registered client's opening is answered `FAIL BATCH UNKNOWN_TYPE`, one before registration `FAIL BATCH METADATA_BATCH_INVALID`). A change is announced by CAP NEW |
+| `FEAT_METADATA_BATCH_METER_WINDOW` | 600 | Seconds of metadata debt the metadata batch meter allows; 0 turns the meter off. A batch is judged once, at its `BATCH -`, before any line runs: its price is what its lines cost alone (`2 + bytes/120` s a line at the defaults; before registration always 2 and 120), judged against the larger of the account's (the SASL account before registration; registration does not clear it) and the connection's metadata debt; admitted when there is no debt or debt + price <= this, then charged to both; else refused whole, `FAIL BATCH METADATA_BATCH_COOLDOWN <seconds>` under the `BATCH +` label. What is thrown away (a batch not applied, dead lines) is charged by size as for multiline (before registration nothing goes on the ordinary clock). The meter never refuses an opening. The longest wait a refusal can name is the price of the dearest batch that can be admitted, 100 lines of the largest size a line may have (584 bytes): 100 x (2 + 584/120) = 600 s at the defaults; no refusal names more unless the server's clock stepped back (the upper bound the code holds a clock to: 100 x 2 + 58810/120 + 100 = 790 s). The rules are multiline's (`docs/features/multiline.md`, "What feeds the debt"); see `docs/features/metadata.md` |
+| `FEAT_METADATA_BATCH_MAX_BYTES` | 32768 | Bytes one metadata batch may hold (`max-bytes`): per line 8 for `METADATA` plus 1 + the length of each parameter (the trailing `:`, tags and CR LF not counted); the line past it fails the batch (`FAIL BATCH METADATA_BATCH_MAX_BYTES <n>`); a batch is held to the value in effect when it was opened. 0 fails every batch that holds a line. It does not price a batch (the meter does) and does not bound its size as sent: while a metadata batch is in flight the receive queue may hold one batch more, `METADATA_BATCH_MAX_LINES` x 586 + 210 bytes (58810 at the defaults; 586 = `@batch=` + a 64-byte reference + a space + a 512-byte body + CR LF; 210 = the longest untagged opening line, 137, and the closing line, 73), and a line longer than 586 bytes fails the batch (`METADATA_BATCH_INVALID`). Every class that metadata-aware clients use should have a sendq that holds a full batch's answer -- for SETs about this + 60 x `METADATA_BATCH_MAX_LINES` bytes (about 39000 at the defaults with a 28-character server name and 10-character nicks; a SUB batch's answer grows with the keys it names, one reply per key), and as much again in notifications for a client subscribed to the keys being written (100 public SETs put up to about 36000-38000 bytes into every subscribed client's send queue that shares a channel) -- and an account's whole sign-on, about keys x (70 + key + value bytes) plus the rest of the sign-on (about 179000 + 4000 for 500 keys of 8 + 280 bytes on the test bed; more with a long MOTD). The server writes each burst in one pass; client sockets have a 2048-byte send buffer and once a write would block the server does not try again in that pass, so what has not left waits in the send queue. Measured on one host with sendq 160000 only: see `docs/features/metadata.md` |
+| `FEAT_METADATA_BATCH_BEFORE_CONNECT` | TRUE | Whether the `evilnet.github.io/metadata-batch` capability's value carries the token `before-connect` (last: `max-lines=100,max-bytes=32768,before-connect`): a client whose SASL exchange completed on this connection (`903`; a login by `REGISTER` does not count) and that has not sent `CAP END` may send one batch of `SUB`/`UNSUB` lines on `*` before registration. It is held to its `BATCH -`, answered at once with the `-sub` batch (named by the nick the server has accepted for the connection, `*` while it has accepted none: before `NICK`, and when the `NICK` is deferred to registration because a bouncer session's client holds the nick -- every revive and attach with the usual nick; a client accepts either), followed by no synchronization and no other metadata line before registration. A `SET` in it, the batch still open at `CAP END`, or any other line sent while it is open (`NICK`, `USER`, `AUTHENTICATE`, `PING`, `PONG`...: that line still runs, registration completes) fails it (`METADATA_BATCH_INVALID`, nothing applied); a batch left open on a connection that never registers is failed `TIMEOUT` if it has been open `CLIENT_BATCH_TIMEOUT` when the registration timeout closes the connection, else it goes with the connection unanswered (only the `ERROR`), nothing of it applied. Before `CAP END` the connection has no class: the answer is held to `DEFAULTMAXSENDQLENGTH`, not the class `sendq` (see `docs/features/metadata.md`, Send queue). It is judged by the meter at its close against the SASL account's debt, and registration does not clear that debt. The subscriptions and the opening count belong to the connection: a client subscribes on every connection, and a connection that revives a held session brings its own. A change is sent to cap-notify clients as `CAP NEW`; FALSE leaves the token out and refuses every opening before registration; the per-connection rules stay (a hold still frees the subscriptions, a revive still gives the reviving connection's subscriptions, opening count, dead batch reference and batch tail). See `docs/features/metadata.md` |
+| `FEAT_LIST_AVATAR_TAG` | TRUE | (Shipped 2026-12-06 as e40000e8..38bf7163: nefarious2 PR #311 plus its fix-ups.) A LIST row (322) that names a channel carries the channel's public `draft/metadata-2` `avatar` key as the message tag `evilnet.github.io/avatar`. It goes to a local client that has `message-tags`, is metadata-aware (`draft/metadata-2` + `batch`), is subscribed to `avatar`, and would be given the value by `METADATA <channel> GET avatar` (a +s channel it is only invited to carries none). The value comes from the channel's memory, so there is no store read. A value that does not fit is left off whole, with a debug log line naming the channel. There is no capability for it; the subscription is the client's opt-in. FALSE: no row carries the tag. See `docs/features/list-avatar.md` |
 | `FEAT_METADATA_BURST` | TRUE | Send metadata during netburst to IRCv3-aware tree/legacy peers (CRDT peers receive the doc via CR F instead) |
 | `FEAT_METADATA_DB` | "metadata" | RocksDB directory path for the metadata CF |
 | `FEAT_METADATA_CACHE_TTL` | 14400 | Age (seconds) at which legacy TTL-class rows expire — see tier notes below |
@@ -380,11 +374,59 @@ The settings the 2026-12-16 fork landing (tip 19eadfde) added or changed, and th
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_P10_MESSAGE_TAGS` | FALSE | Enable message tags in P10 S2S protocol |
+| `FEAT_P10_MESSAGE_TAGS` | TRUE (since 249afa77, 2026-11-14; FALSE before) | Send the compact S2S tag region to fork peers (those announcing flag `v`); legacy servers and X3 never get it |
 
-**P10 Message Tags**: When enabled, Nefarious includes IRCv3 message tags (msgid, time, etc.) in P10 server-to-server messages. This allows services like X3 to receive and process message metadata. Disabled by default for compatibility with older P10 implementations.
+**P10 Message Tags**: When enabled, Nefarious includes IRCv3 message tags (msgid, time, etc.) in P10 server-to-server messages. This allows services like X3 to receive and process message metadata. On by default since 249afa77 (2026-11-14); before, off by default. The region is sent only to a peer that announced the IRCv3 SERVER flag `v`, so a legacy server or X3 never receives it. A fork server with no config line next to an older fork build with no line carries tags one way only: upgrade fork servers together or pin the line (production pins it TRUE).
 
 **SERVER flags tied to it (fork `e3b85a34`)**: a fork server announces the SERVER flag letters `H` (bouncer hold marks) and `K` (the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither) only while `P10_MESSAGE_TAGS` is on; a runtime change takes effect when the link is made again. While any fork server a server knows of announces no `K` (this setting off there, or an older build), that server declines no N between two such clients and the classic collision rules decide (at one nick timestamp both clients end). Keep the setting on, and the same, on every fork server.
+
+### SASL Re-authentication and Failure Limit (IRCd)
+
+Shipped on the fork at 426b2808 (2026-11-15).
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_SASL_REAUTH` | "any" | What a registered, logged-in SASL 3.2 client's re-authentication may do: `any` (any mechanism, the account may change), `same` (any mechanism, the same account only), `refresh` (only the same-account OAUTHBEARER token refresh). A bad value keeps the previous one |
+| `FEAT_SASL_MAX_FAILURES` | 5 | Failed SASL exchanges allowed on one connection (0 = no limit) |
+
+**Which clients the setting governs**
+- A connection that sent `CAP LS` with version 302 or higher is a SASL 3.2 client for the rest of its life (a later `CAP LS` never lowers it). An explicitly requested `cap-notify` does not make a client 3.2.
+- Every other connection gets SASL 3.1's answers, as stock master gives them: after registration every `AUTHENTICATE` is `462`; before registration any further `AUTHENTICATE` after a successful login is `907`.
+
+**Numerics** (the most specific one that exists; `904` only where nothing more specific does)
+- `907`: a non-refresh attempt under `refresh`; a re-authentication that proves a different account where that is not allowed; an account change by a connection of a bouncer session (every setting); a client whose registration is not finished; a name that differs only by casemapping; `EXTENDED_ACCOUNTS` off.
+- `904`: the same name under another Keycloak id (every setting, where the login carries an id).
+- `FAIL AUTHENTICATE ALREADY_AUTHENTICATED` accompanies these for standard-replies clients.
+- A failed, aborted or refused re-authentication leaves the existing login untouched, before and after registration (before registration an earlier login stands until another exchange succeeds).
+
+**An account change under `any`**
+- Announced as `AC <numeric> M <account> <timestamp> [<id>]` from the client's own server; stock master and X3 accept it. The timestamp slot is always present.
+- History presence is not inherited on a switch (it is on a services rename; the two are told apart by the line's source).
+- The connection's mode-synced user modes are re-derived for the new account; cached ban verdicts are cleared (also on a first login after registration and on services-forced account changes).
+- On a network where every login gets a bouncer session (`BOUNCER_DEFAULT_HOLD`), only clients outside a session can switch.
+
+**Deploy rule**: the default is `any`. A network whose policy is one account per connection sets `refresh` (the bed and production do). Keep `refresh` or `same` until every fork server runs a build with this change: an older fork server treats a switch as a rename and broadcasts the inherited presence window.
+
+**Failure limit**
+- Counted: an exchange whose credentials went to a backend and ended without a login (bad credentials, a refused token, an over-long response, a proven account refused by policy, or the client aborting or abandoning it after the credentials were sent). Not counted: an abort before anything was sent, a mechanism that is not offered (`908` + `904`), the server's own unavailability or a timeout while the request is still with the backend, and the `907`/`462` refusals given before an exchange starts. A successful login or refresh resets the count; a REGISTER login does not.
+- At the limit before registration: the failure gets its numeric, then the connection is closed with "Too many SASL failures". After registration: no disconnect; further exchanges are refused with `904` until the client reconnects. Once reached, the limit is final for that connection.
+- Under `refresh`, five failed token refreshes in a row lock that connection out of refreshing until it reconnects. Under `any`/`same` a logged-in client can alternate its own refresh with guesses at another account, so only fake lag bounds the guess rate.
+
+### SASL mechanism list: `SASL_LOCAL_MERGE` (IRCd)
+
+Shipped 2026-12-06 as 84e5cb09..3af3254e: nefarious2 PR #314 plus its fix-ups.
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_SASL_LOCAL_MERGE` | FALSE | With `SASL_LOCAL` on and Keycloak reachable, the sasl value (CAP LS `sasl=`, CAP NEW, 908) is `SASL_LOCAL_MECHANISMS` alone. With this on, it is `SASL_LOCAL_MECHANISMS` followed by each mechanism the relay offers that the local list does not name (case ignored), in the relay's order |
+
+- **The relay list** is IAuth's own list while IAuth handles SASL, else the list services announced, else `SASL_DEFAULT_MECHANISMS`. It is merged only while the relay can take a mechanism.
+- **Registered clients are never offered IAuth's part**, because IAuth serves only registering clients. A cap-notify CAP 302 client whose `CAP LS` gave the longer value is sent one `CAP NEW :sasl=<registered value>` at the end of its registration (a plain registration, a revive of a held session, an attach as another device). Where the two values are the same, nothing is sent.
+- **Services' part drops out when their list does.** Under `SASL_SERVER "*"` that happens only when the server that announced the list leaves, including behind a splitting hub; with a named `SASL_SERVER`, when a matching server leaves. IAuth's part drops out when IAuth stops handling SASL.
+- The value is always a clean list (no empty names, no repeats, whole names, at most 126 bytes).
+- **Cap-notify clients get CAP NEW on a change**, including at a `/SET` of `SASL_LOCAL_MERGE`, `SASL_LOCAL`, `SASL_LOCAL_MECHANISMS`, `SASL_DEFAULT_MECHANISMS`, `SASL_SERVER` or `CAP_sasl`. The log names the setting.
+- **Behaviour change for everyone, merge on or off:** under `SASL_SERVER "*"` an unrelated server leaving no longer clears services' mechanism list.
+- **IAuth handles SASL only when its `#IAUTH POLICY` has `S` and the program reads that line.** iauthd-ts (and iauthd.pl) read only the file named by `-c` and follow no `include`; where `ircd.conf` is a stub of include lines, point `-c` at the file that holds the `#IAUTH` lines. The test bed's hub runs iauthd-ts on the stub, so its IAuth does not handle SASL (`tests/src/ircv3/sasl-local-merge.test.ts` covers both cases).
 
 ### GitSync Configuration
 
@@ -393,13 +435,16 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `FEAT_GITSYNC_ENABLE` | FALSE | Enable native GitSync functionality |
-| `FEAT_GITSYNC_INTERVAL` | 300 | Sync interval in seconds (`ircd_features.c:F_I(GITSYNC_INTERVAL, 0, 300, 0)`) |
+| `FEAT_GITSYNC_INTERVAL` | 300 | Sync interval in seconds. The first sync runs about a second after start, not one interval later |
+| `FEAT_GITSYNC_CONNECT_TIMEOUT` | 5 | Seconds allowed to connect to the remote (0 = the system's) |
+| `FEAT_GITSYNC_TIMEOUT` | 10 | Seconds one read or write on the remote may wait |
 | `FEAT_GITSYNC_DEADLINE` | 120 | Seconds a whole sync (it runs in a second ircd process, `ircd --gitsync-sync`) may run before it is killed and reported as `Timeout`; used clamped to 30..3600 |
-| `FEAT_GITSYNC_REPOSITORY` | "" | Git repository URL (SSH format) |
-| `FEAT_GITSYNC_BRANCH` | "master" | Git branch to track |
+| `FEAT_GITSYNC_CA_FILE` | "" | CA bundle an HTTPS remote's certificate is verified against (empty = the system's) |
+| `FEAT_GITSYNC_REPOSITORY` | "" | Git repository URL (SSH or HTTPS) |
+| `FEAT_GITSYNC_BRANCH` | "master" | Git branch to track; a branch the remote does not have is a failed sync |
 | `FEAT_GITSYNC_SSH_KEY` | "" | Path to SSH private key for authentication |
-| `FEAT_GITSYNC_LOCAL_PATH` | "linesync" | Local directory for git repository |
-| `FEAT_GITSYNC_CONF_FILE` | "linesync.data" | Config file name in repository |
+| `FEAT_GITSYNC_LOCAL_PATH` | "gitsync" | Local directory for the checkout. Refused if empty, `/`, or the server's working directory or an ancestor of it |
+| `FEAT_GITSYNC_CONF_FILE` | "gitsync.conf" | Config file name in repository |
 | `FEAT_GITSYNC_CERT_TAG` | "" | Git tag containing SSL certificate |
 | `FEAT_GITSYNC_CERT_PATH` | "" | Path to cert file within the repo (alternative to a blob tag) |
 | `FEAT_GITSYNC_CERT_FILE` | "" | Override for certificate output path (defaults to SSL_CERTFILE) |
@@ -408,9 +453,13 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 **GitSync Architecture**:
 - Uses libgit2 for the git operations, in a second ircd process (`ircd --gitsync-sync`; natively on Linux the server's own running image, under valgrind or without `/proc` the ircd file on disk) that the server kills at `FEAT_GITSYNC_DEADLINE`; the server itself never calls libgit2
 - Supports SSH key authentication (from ircd.pem or separate key file)
-- TOFU (Trust On First Use) for host key verification
+- TOFU (Trust On First Use) for host key verification; an HTTPS remote's certificate is verified
 - Cert tags allow distributing SSL certificates via git
 - Remote control via GITSYNC oper command (force sync, status, pubkey, hostkey)
+- First start: an `include` of the synced file that does not exist yet is not an error when GitSync is enabled; the first sync fetches it and the config is re-read
+- The checkout is re-pointed in place when the repository or branch changes; an existing checkout is never deleted. Untracked or ignored files that are in the way are stashed (recoverable with `git stash list` in the checkout); a commit carrying a symlink or a submodule is refused
+- Trust model: whoever can write to the config repository is trusted like the server admin (the synced file can define Operator and IAuth blocks)
+- A remote that accepts the SSH connection and then never answers no longer blocks the server: the sync process is killed at the deadline and the status is `Timeout`, with where it was, for example "timed out after 120 s connecting to host:22 (the connection or the SSH handshake)" (the phase varies). After a sync that did not end with an OK result, and at every process's first sync, the checkout is repaired first; details, the kqueue engine and which binary runs: `docs/features/gitsync.md`
 
 **P10 Token**: The `GS` token enables remote GitSync control between servers.
 
@@ -421,20 +470,61 @@ Built-in DNS-based blocklist checking without external scripts.
 | Feature | Default | Description |
 |---------|---------|-------------|
 | `FEAT_NATIVE_DNSBL` | FALSE | Enable native DNSBL lookups |
-| `FEAT_DNSBL_TIMEOUT` | 5 | DNS query timeout in seconds |
-| `FEAT_DNSBL_CACHETIME` | 3600 | Seconds to cache DNSBL results |
-| `FEAT_DNSBL_BLOCKMSG` | "Your IP is listed in a DNS blocklist" | Message sent to blocked users |
+| `FEAT_DNSBL_TIMEOUT` | 5 | Seconds a list may take to answer before it counts as not listing the client (0 = wait for the resolver) |
+| `FEAT_DNSBL_CACHETIME` | 86400 | Seconds an answer is reused (a `DNSBL` block's own `cachetime` overrides it; 0 = never) |
+| `FEAT_DNSBL_CACHEMAX` | 16384 | Addresses kept in the cache; the oldest goes |
+| `FEAT_DNSBL_BLOCKMSG` | "Your IP is listed in a DNS blacklist" | Message sent to blocked users |
 
-**DNSBL Architecture**:
-- Asynchronous DNS lookups during connection registration
-- Result caching to reduce DNS load
-- Configurable blocklist zones via DNSBL blocks in ircd.conf
-- Actions: kill, gline, mark (apply user modes)
+**DNSBL block** (one per list entry): `DNSBL { name = "<zone>"; host = "<index list>"; bitmask = N; action = mark|block_all|block_anon|whitelist; reason = "<mark>"; cachetime = <time>; class = "<class>"; };`
+
+**DNSBL Architecture** (models the iauthd scripts' `#IAUTH DNSBL` lines; fork tip 349dad9b, 2026-11-15):
+- The value judged is the last octet of each A record of the answer (every record, up to 16). `host` lists the exact values (0-255) that match; `bitmask = N` matches a value `v` when `v & N`; with both, either matches; with neither, every answer matches. A malformed index list is a configuration error
+- Precedence, independent of block order and of the order answers arrive in: a whitelist hit beats every block; `block_all` beats `block_anon`; `block_anon` refuses the client unless it has logged in (SASL, LOC). The scripts differ: there the match handled last decides between block=all and block=anonymous
+- Marks come only from entries whose action is `mark` (one word, at most 64 characters); every matching mark entry marks a client that stays. Marks show in WHOIS and are sent to every server and to services
+- `class` puts a matched client that stays in that connection class (a class IAuth's `D` gave stands)
+- Only definite answers are cached, under the address that was asked about; a failed or timed-out lookup is asked again on the next connection
+- IPv6 clients are looked up too (the scripts skip them)
+- The verdict is acted on only after IAuth is done with the client, and is undone if the client's address changes (WEBIRC)
+- Next to iauthd: configure the same lists on both sides, whitelists included. A native whitelist hit overrides native blocks only; it does not stop a kill from IAuth. Set `#IAUTH DNSTIMEOUT` equal to `DNSBL_TIMEOUT`
 - No P10 tokens (DNSBL is local to each server)
 
 **Virtual METADATA Keys**:
 - `presence` - Returns current effective presence ("present", "away:message", or "away-star")
 - `last_present` - Returns Unix timestamp of when account was last present
+
+### OAUTHBEARER token policy (Nefarious `Keycloak {}` block)
+
+A token passes the signature and expiry checks, then the deployment policy
+(`oauth_token_policy()`, `ircd/oauth_policy.c`), on local validation and on the
+introspection fallback alike:
+
+| Block item | Feature | Check |
+|---|---|---|
+| `issuer` | `KEYCLOAK_ISSUER` | `iss` equals it exactly (Keycloak's front-end issuer URL) |
+| `allowed_clients` | `KEYCLOAK_ALLOWED_CLIENTS` | `azp` is in the list (case-insensitive) |
+| — | — | `typ` absent or `Bearer`: Keycloak ID, refresh, offline and logout tokens are refused |
+| `audience` | `KEYCLOAK_AUDIENCE` | one of the `aud` values equals it exactly (case-sensitive) |
+| `insecure_token_validation` | `KEYCLOAK_INSECURE_TOKEN_VALIDATION` | `yes` skips all four (DEV/TEST ONLY) |
+
+Each check fails closed: an unset issuer, client list or audience refuses every
+OAUTHBEARER token unless insecure mode is on. Keycloak puts `aud=account` in every
+access token, so the audience needs an **Audience** protocol mapper
+(`oidc-audience-mapper`, "Included Custom Audience" = the configured value, "Add to
+access token" and "Add to token introspection" on) on every allowed client, or a
+client scope carrying one (optional, for a client whose tokens also go elsewhere).
+
+What it stops: ID, refresh and logout tokens, and access tokens minted without
+the audience (other clients and services). What it does **not** stop: a token
+that carries the audience, handed by a client to some other server, replayed
+here until it expires. Only the client closes that, by sending its token to
+this network's own host alone (the seance#378 must-fix). Upgrade
+order for a server with OAUTHBEARER users: add the mapper, set `audience`, then run
+the build that checks it. PLAIN is unaffected.
+
+Bed: `scripts/setup-keycloak.sh` adds mapper `testnet-irc-audience` (aud
+`testnet-irc`) to `irc-client`; the bed's blocks stay `insecure_token_validation =
+yes`, and `tests/src/ircv3/sasl-oauth-audience.test.ts` switches the hub to secure
+mode for its own run.
 
 ### Webhook block (Nefarious, Keycloak event listener)
 
