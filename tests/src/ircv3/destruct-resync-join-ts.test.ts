@@ -16,10 +16,11 @@ import { assertBedLinks } from '../helpers/bed-control.js';
  * sent it back reversed, until a BURST.  A server at 0 sends `J <chan> 0`
  * itself and passes the 0 on.
  *
- * Fixed in two places (fork branch fix/destruct-join-ts): the JOINs sent back
- * after a DESTRUCT name the channel's timestamp, and a channel made by a JOIN
+ * Fixed in three places (fork branch fix/destruct-join-ts): the JOINs sent
+ * back after a DESTRUCT name the channel's timestamp, so does the JOIN that
+ * sends a member back when a KICK is bounced, and a channel made by a JOIN
  * with no timestamp, or with 0, takes the receiving server's own time, which
- * the first MODE, JOIN or BURST with the real timestamp then corrects.
+ * the first MODE, JOIN or BURST with the real timestamp then normally corrects.
  *
  * The fake server (helpers/fake-server.ts) links to the hub and sends the
  * lines a real server only sends in the crossing.  Case e is for a stock
@@ -219,6 +220,32 @@ describe('A JOIN from a server never leaves a channel at timestamp 0', () => {
     expect(in2, 'the looking client is still in the second channel').toContain(mine);
     expect(in2, 'the user is out of the second channel').not.toContain(f.nick.toLowerCase());
     hubView.send(`PART ${c1},${c2}`);
+  }, 90_000);
+
+  it('a bounced KICK sends the kicked member back with a JOIN that carries the timestamp', async () => {
+    const chan = `#drj-f-${uniqueId()}`;
+    const u = await connectClient(PRIMARY_SERVER, 'drjk', []);
+    clients.push(u);
+    const uNick = ownNick(u);
+    u.send(`JOIN ${chan}`);
+    await u.waitForJoin(chan, undefined, 10_000);
+    const T = await channelTs(u, chan);
+    expect(T, 'the hub holds the channel with a real timestamp').toBeGreaterThan(1_000_000_000);
+    const uNum = await numericOf(fake, uNick);
+    // A user of the fake server joins, with no status on the hub, and kicks the op.
+    const f = fake.introduceUser(`drjf${uniqueId().slice(0, 5)}`);
+    fake.send(`${f.numeric} J ${chan} ${T}`);
+    await fake.roundTrip();
+
+    const from = fake.mark();
+    fake.send(`${f.numeric} K ${chan} ${uNum} :not an op here`);
+    const join = await fake.waitFor(l => new RegExp(`^${escRe(uNum)} J ${escRe(chan)}( |$)`).test(l), 10_000, from);
+    const mode = await fake.waitFor(l => new RegExp(`^\\S+ M ${escRe(chan)} `).test(l), 10_000, from);
+
+    expect(join, 'the kicked member is sent back with the channel\'s timestamp').toBe(`${uNum} J ${chan} ${T}`);
+    expect(mode, 'its op follows in a MODE that carries the timestamp').toMatch(new RegExp(` ${T}$`));
+    expect(await namesIn(u, chan), 'the member is still in the channel on the hub').toContain(uNick.toLowerCase());
+    expect(await channelTs(u, chan), 'the hub\'s own copy is as it was').toBe(T);
   }, 90_000);
 
   it.runIf(process.env.RUN_STOCK_SLOT_CASE === '1')('the stock server does not take 0 from an unfixed hub', async () => {
