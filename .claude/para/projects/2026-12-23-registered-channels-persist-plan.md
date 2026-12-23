@@ -124,10 +124,12 @@ tested on a throwaway merge with it, never on the branch tip alone.
    → Task 1 unit case 5. And **`J 0`** (leave every channel) still does that. → Task 1 bed case d.
 4. **The correction.** A channel made at the server's own time takes the real, older timestamp from the
    MODE that follows, on every server, and keeps its members. → Task 1 bed case c.
-5. **A clock more than a minute behind.** The channel is then made older than the real one and refuses the
-   correcting MODE until the next BURST. No test: a DESTRUCT fires at least 60 s after the channel emptied,
-   so the real timestamp is at least that old. → named in `doc/p10.txt` and the commit body (Task 1 Steps
-   5 and 6).
+5. **A clock behind by more than the channel's age.** (Rewritten after the review; the first wording said
+   "more than a minute behind" and "until the next BURST", both wrong.) The channel is then made older than
+   the real one, and the older timestamp wins: the correcting MODE is bounced, the guess spreads in this
+   server's JOINs and BURSTs, and the real channel loses modes and status. A minute holds only for a
+   DESTRUCT that met a JOIN; after two crossed DESTRUCTs and a CREATE, or at a KICK bounce, the channel can
+   be seconds old. No test. → named in `doc/p10.txt` and the commit body.
 
 ---
 
@@ -222,7 +224,7 @@ tested on a throwaway merge with it, never on the branch tip alone.
 - Consumes: Task 1's two edits (its Interfaces block) and its bed case e.
 - Produces: one commit on `fix/destruct-join-ts-master`.
 
-- [ ] **Step 1: make the edits by hand** (no cherry-pick: `master` has neither the unit suite nor the
+- [ ] **Step 1: make the edits by hand** (no cherry-pick: `master` has neither the fork's unit suite (it does have `burst_exmode_t`, which links `m_join.o`: found by the review, a case was added there) nor the
   fork's lines around them). `master`'s `ms_join()` has no `history_recv_reset()`; add nothing but the
   timestamp line, its comment and the `log_write`.
 - [ ] **Step 2: compile gate:**

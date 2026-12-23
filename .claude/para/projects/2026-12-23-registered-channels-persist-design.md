@@ -5,13 +5,18 @@ X3 task, keep the JOIN fix".** What is built now is the ircd fix under "Design: 
 Keeping registered channels moved to "Long term". Line numbers are the checkouts of 2026-12-23
 (ircd `815d6197`, X3 `423fadc`, stock `nefarious-upstream`).
 
-**Built 2026-12-23, nothing pushed:** the JOIN fix, on `fix/destruct-join-ts` (`63033e30`, off the
-fork tip `a042ce1e`) and by hand on `fix/destruct-join-ts-master` (`e9e190a1`, off `master`
+**Built 2026-12-23, nothing pushed:** the JOIN fix, on `fix/destruct-join-ts` (`65fd74a2`, on the
+fork tip `815d6197`) and by hand on `fix/destruct-join-ts-master` (`af146f33`, off `master`
 `aa169044`). Fork: five unit cases in `s2s_handlers_cmocka` (three red before the fix), and the bed
 file `tests/src/ircv3/destruct-resync-join-ts.test.ts` (testnet `0a5e6ac5`; a, b, c red on the
-bed's build, all four green on the fix). `master`: compiled; its receiving side run on the bed
-through the stock slot (case e, red then green); its sending side not run. The long-term keep rule
-is not built.
+bed's build, all four green on the fix). `master`: a unit case for the receiving side in
+`burst_exmode_t` (red, then green), the receiving side also run on the bed through the stock slot
+(case e, red then green); its sending side compiled, not run. The long-term keep rule is not built.
+
+**After the independent review (same day):** the two edits stand. Three texts were untrue of the
+code and are corrected on both branches (the "Known limit" below, a third sender of a JOIN with no
+timestamp, what the DESTRUCT answer's MODE carries). Open for the user: whether the KICK bounce's
+JOIN should name the timestamp too, and whether "the server's own time" stays the value.
 
 ## Intent
 
@@ -105,9 +110,22 @@ Own change branch off the fork tip; the same fix as a PR to evilnet `master`.
   and carries no timestamp (or 0) does not leave it at 0. The channel is made at the server's
   own time, and the resync's following MODE line, which carries the real timestamp, re-dates it
   (checked when the plan was written: `channel.c:3738-3742`, `:6114-6117`).
-- Known limit: the server's own time has to be newer than the real timestamp for that MODE to
-  correct it. A DESTRUCT fires at least 60 s after the channel emptied, so this needs a clock
-  more than a minute behind.
+- Known limit (corrected after the review; the first wording had both the trigger and the
+  consequence wrong): the server's own time is a guess, and it has to be newer than the real
+  timestamp for that MODE to correct it. With the server's clock behind by more than the
+  channel's age, the guess is the older timestamp and the older one wins: the server sends the
+  correcting MODE back reversed and stamped with the guess, its JOINs and BURSTs carry the guess,
+  and the real channel takes it and loses the modes, ops and voices those take away. After a
+  DESTRUCT that met a JOIN the channel is at least a minute old. After two DESTRUCTs that crossed
+  and a CREATE (`m_destruct.c`'s second case), or at a KICK bounce, it can be seconds old, and a
+  clock one second behind is enough. The servers still end on one timestamp, which a channel at 0
+  did not.
+- A third sender of a JOIN with no timestamp, found by the review and left as it is: a KICK
+  bounce (`m_kick.c`: the kicked member is sent back with `J <chan>`), on every build. The
+  receiving side covers it on a fixed server; an unfixed server whose copy is gone still makes
+  the channel at 0.
+- Not covered: a BURST or CREATE that carries 0 still puts the receiving server's channel at 0, so
+  a relink of a server holding a 0 moves the 0 across (its restart removes it).
 - Test first: unit cases and a bed case that show the 0, then the fix.
 
 ## Long term
