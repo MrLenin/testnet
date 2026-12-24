@@ -23,13 +23,16 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function query(c: RawSocketClient, target: string) {
   const start = c.allLines.length;
   c.send(`CHATHISTORY LATEST ${target} * 50`);
-  await sleep(2000);
-  const lines = c.allLines.slice(start);
-  const open = lines.find(l => / BATCH \+\S+ chathistory /.test(l));
-  const fail = lines.find(l => / FAIL CHATHISTORY /.test(l));
+  let lines: string[] = [], m: RegExpExecArray | null = null, fail: string | undefined, ended = false;
+  for (const end = Date.now() + 15000; !ended && !fail && Date.now() < end;) {
+    await sleep(50);
+    lines = c.allLines.slice(start);
+    fail = lines.find(l => / FAIL CHATHISTORY /.test(l));
+    m = lines.map(l => / BATCH \+(\S+) chathistory (\S+)/.exec(l)).find(Boolean) ?? null;
+    ended = !!m && lines.some(l => l.endsWith(` BATCH -${m![1]}`));
+  }
   expect(fail, fail).toBeUndefined();
-  expect(open, `no chathistory batch for ${target}: ${lines.join('\n')}`).toBeTruthy();
-  const m = / BATCH \+(\S+) chathistory (\S+)/.exec(open!)!;
+  if (!m || !ended) throw new Error(`no finished chathistory batch for ${target}: ${lines.join('\n')}`);
   const rows = lines.filter(l => l.includes(`@batch=${m[1]}`) || l.includes(`batch=${m[1]};`));
   return { target: m[2], rows };
 }
