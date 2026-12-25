@@ -557,13 +557,14 @@ Tags follow IRCv3 message-tags specification:
 2. Extract client-only tags from message
 3. Validate target exists and is accessible
 4. Relay to local recipients with `message-tags` capability
-5. Send `TM @+typing=active #channel` to servers
+5. Send `TM #channel` (client tags in the `,C` tag segment; the `@<tags>` body form only with `P10_MESSAGE_TAGS` off) toward each IRCv3-aware server link with a member of the channel behind it, once per link, deaf members skipped (`sendcmdto_channel_serv_butone_v3`, W5 Task 13). A server with no member, and every legacy link, gets nothing. A DM goes toward the target's server only, when that next hop is IRCv3-aware.
 
 **Receiver (Nefarious)**:
-1. Parse TM command with @tags parameter
+1. Parse TM command (client tags from `,C`, or the `@tags` parameter)
 2. Validate target (channel or user numeric)
 3. Relay to local recipients with `message-tags` capability
-4. Propagate to other servers
+4. Store a channel reaction only past the storage gate (W5 Task 13): a member of ours in the channel, and the `CHATHISTORY_REQUIRE_AUTH` rule; typing-only TAGMSGs are never stored
+5. Propagate member-routed, as the sender does (never back toward the source)
 
 **Services (X3)**:
 - Ignores TAGMSG commands
@@ -660,9 +661,9 @@ Example: `AB1703334400` (server AB, timestamp-based)
 #### Architecture
 
 Chathistory uses a **federated query** model:
-- Each server stores all channel messages in local RocksDB (messages are relayed S2S)
+- Each storage server stores the channel messages it receives in local RocksDB. P10 relays a channel message -- PRIVMSG/NOTICE, TAGMSG and multiline alike (W5 Task 13) -- only toward links with members behind them, so a server holds a channel's messages only for the windows in which it had a local member there (its *receive windows*, recorded per channel; W5 Task 9) -- not all of them. Channel events reach every server, but every channel row passes one storage gate (`channel_store_wanted`): made here, or a local member in the channel then; AND the channel's own storage rule (`channel_store_open`: not `+P`, and with `CHATHISTORY_REQUIRE_AUTH` on an authenticated member or `+H`). A window is open only while a local member is there AND `channel_store_open` holds (Task 13 R43), re-decided whenever an input changes (the authenticated-member count crossing 0, `±H`, `±P`, the feature), with the 30 s slack on both edges. The gate's member predicate (non-zombie `MyConnect`) is never narrower than the window's, and both read `channel_store_open`, so a server stores every row inside its open windows -- including a row that crossed one of those changes from another server, which the slack keeps outside them
 - Clients query their connected server via the `CHATHISTORY` client command
-- When local results are incomplete, servers query peers for additional messages
+- When the local answer may be incomplete, servers query peers for additional messages: for a channel, when the span the page claims is not inside one receive window or overlaps a storage peer's absence (a full page included); for a PM, when the page is short or overlaps an absence
 - Results are merged and deduplicated by msgid before returning to client
 - X3 participates in chathistory queries: responds to `CH Q` with `CH E <reqid> 0` (no local store), sends `CH Q` queries for HistServ functionality, and processes `CH R/Z/B/E` responses including zstd decompression and multi-chunk base64 reassembly
 
@@ -704,7 +705,7 @@ The S2S format is optimized for efficiency (single-char subcmd, compact referenc
          A message's history row and its live @time carry the origin's stamp (the S2S tag
          time, else the HLC mint time of its msgid), never the receiving server's clock.
 
-[SERVER] CH Q <target> <subcmd> <ref> <limit> <reqid> [<dest_numeric> [<ref2> [<requester>]]]
+[SERVER] CH Q <target> <subcmd> <ref> <limit> <reqid> [<dest_numeric> [<ref2> [<requester> [<mask> [:<trailing>]]]]]
          <ref2>       second reference (BETWEEN/W); "*" when absent but <requester> follows
          <requester>  P<yxx> | F<yxx> — the requesting client's numeric (2026-09-02, presence-aware
                       paging): a storage server walks with that client's replicated ACCOUNT
@@ -712,7 +713,134 @@ The S2S format is optimized for efficiency (single-char subcmd, compact referenc
                       client asked for ":full" (responder applies has_ops_override itself).
                       Session-anchored or unresolvable requesters get the unfiltered walk and
                       the origin post-filters. Older responders ignore both trailing params.
+         <mask>       the row types the requester can receive (hex, bit = 1 << type; 0 = all)
+         <trailing>   SEARCH (S): the selectors; the children request (K): the msgid list
 ```
+
+**Middle hop** (2026-11-09, W5 Task 14).  A destination-addressed `CH Q`
+that is not for this server is forwarded toward `<dest_numeric>` with
+every parameter it carried, `<trailing>` included.  Until W5 Task 14 a
+middle hop re-emitted the parameters only up to `<mask>` and dropped
+`<trailing>`, so a SEARCH relayed through a fork middle hop reached the
+far store with no selector and matched every row.  An older middle hop
+still drops it (SKEW-SAFE: nothing new on the line).  Not reachable on
+prod today (the fork servers link directly).
+
+**TARGETS** (`T`; W5 Task 11, 2026-11) -- the named requester's own
+targets, with the client's TARGETS window:
+```
+[REQ]   CH Q * T <ts1>,<ts2> <limit> <reqid> <dest> * <P|F><yxx> 0 <A<account>|S<sessid>>
+          <ts1>,<ts2>  the client's two bounds forwarded unchanged, in its order --
+                       ISO 8601, or "sec[.mmm]" when that is what the client sent;
+                       <ts1> is the first selector (the direction)
+          0            the type mask's slot (a responder parses parv[10] as a hex
+                       mask for every subcommand; 0 = all)
+          A<account> | S<sessid>
+                       the requester's identity (parv[11]): its account, else its
+                       session id
+[STORE] CH T <reqid> <target> <latest>      one per row; <target> is the channel's
+                                            name (its current spelling) or the PM
+                                            pair key (folded, as stored); <latest>
+                                            its stamp ("sec.mmm")
+[STORE] CH E <reqid> <n> [T|U]
+```
+- The responder names the requester by `<P|F><yxx>` and the identity
+  token: the numeric's client when it carries that account (`A`) or that
+  session id with no account (`S`); for `S`, else the one non-alias user
+  carrying that session id (the numeric was reused, or `BX P` swapped it
+  in place). It cannot name one: `E <reqid> 0 U`. A request without the
+  token (an older origin) is resolved by the numeric alone, as before.
+  A store whose PM pair index could not be rebuilt at its start (PM
+  history on) sends the rows it has -- every channel, the pairs the index
+  holds -- then `E <reqid> <n> [T]U`: its answer could lack pairs (W5 Push
+  F; it used to answer a bare `E <reqid> 0 U`). Every W5 origin keeps
+  `CH T` rows and reads `U` as an unanswered store: E (20931f3c) and later
+  mark the page partial; F (7946d19a) and D (f72f4f16) withhold the end
+  tag.
+- It sends that requester's own targets it holds a stamp for above the
+  window's lower bound (exclusive), compared as integer milliseconds: the
+  channels the requester is a member of that its access rules allow, and
+  (with `CHATHISTORY_PRIVATE`) the PM pairs one half of which is its
+  identity. In-window rows first, nearest `<ts1>` (ascending when `<ts1>` is
+  the older bound, else descending), then the **veto rows** -- at or past
+  the upper bound, which can only disqualify a target another store holds
+  in the window -- at most 500 lines, past that only to finish a group of
+  equal in-window stamps, or (W5 Push F) to send one veto row when nothing
+  in-window was cut, so the requester never takes the cut for an in-window
+  one. `T` on the `E` when it cut. An unparsable span or
+  a read error answers `E <reqid> 0 U`. It never walks every target it
+  holds (it used to, capped at min(3 x limit, 500) in key order, veto rows
+  counted, bounds swapped).
+- The requester takes each target's maximum stamp over its own and every
+  answer, keeps the window (both bounds exclusive), and pages from `<ts1>`
+  (`docs/features/chathistory.md`, TARGETS). A responder lost (timeout,
+  SQUIT) or answering `U` makes the page partial; one answering `T`
+  withholds the end tag, and -- when it sent no veto row, so it cut among
+  its in-window rows -- makes the page partial when the page reaches past
+  the last in-window row that responder sent or claims the rest of the
+  window (nothing eligible beyond it).
+- The origin asks every storage peer whenever one could hold a newer
+  stamp for one of the requester's targets: with PM history on, always.
+- Skew: SKEW-SAFE lines (`CH T` and `CH E` unchanged; older responders
+  read only up to `<requester>`/`<mask>` in the T branch and ignore the
+  token). An older responder still answers with its capped key-order walk
+  and does not flag its cut, so both fork servers take this in one window.
+
+**Children request** (`K`, 2026-11-09, W5 Task 14) -- the context
+children (reactions, REDACTs) of named msgids:
+```
+[REQ]   CH Q <target> K <+|*> <cap> <reqid>K <dest> * <P|F><yxx> <mask> :<msgid> [<msgid> ...]
+          <+|*>  + = more K lines of this request follow to this store; * = the last
+          <cap>  the most non-REDACT children the requester takes (500); every
+                 REDACT child is sent regardless
+[STORE] CH C <reqid>K <parent> <child> [:<child's client tags>]   } per child of each listed
+[STORE] CH R|Z|B <reqid>K <child> ...                              } msgid, as page context
+[STORE] CH E <reqid>K <n> [U]                                      after the * line only
+          <n>    the children sent for the * line alone (the store keeps no state
+                 across lines); informational: the requester ignores it
+```
+- A channel page federated by the requester lists its own rows whose
+  context range `[row, now]` it did not receive (or that meets a storage
+  peer's absence) -- checked newest first, the first such row taking
+  every older one -- and sends them, in parallel with the page query, to
+  every store whose `CH A S` carried `K` (below), whatever the page's
+  retention filter (a child's time is not its parent's).  Channel pages
+  only, a store's bouncer catch-up leg included (W5 Push F: it is a
+  federated LATEST page); not TARGETS, SEARCH, X, D or the storeless
+  auto-replay (it has no rows of its own to list).
+- A store answers from its reply index, which is keyed by the parent's
+  msgid and written when the child is stored: it answers for a parent it
+  never held.  The children are found exactly as a local page attaches
+  context (a TAGMSG or REDACT, in time order), each after a `CH C` naming
+  the msgid it was asked about.  Non-REDACT children are filtered by
+  `<mask>` and the typing-only veto, at most `min(<cap>, 500)` per line;
+  every REDACT child is sent whatever `<mask>` and `<cap>` say (the
+  requester's redaction filter needs it even for a client that will never
+  see a REDACT line).  No presence filter: the
+  requester filters every row it is sent, as for page context.
+- Stateless per line: each line is answered as it arrives and one `E`
+  follows the `*` line (P10 is FIFO per link and the path is fixed).
+  `U` only there (no store).  A `K` with no destination is ignored, never
+  propagated.  One whose list an older middle hop dropped is answered with
+  nothing, then `E`.
+- The replies are their own leg: the requester tells `<reqid>K` from
+  `<reqid>` (a minted reqid ends in a digit) and never lets a children
+  reply touch the page's count, truncation or partial state: a lost, cut
+  or unanswered children leg costs the page context, never a row, and
+  that is not partial.  The children are spliced after their parents
+  like page context -- once, uncounted -- and reach the client through
+  the same redaction, strict-presence and capability filters.
+- A middle hop relays the replies by the reqid's first two characters, as
+  every reply.
+- Lines are packed to fit 510 bytes: about 28 compact msgids per line on
+  a 30-character channel, 16 at worst (a 200-character channel and a long
+  reqid).
+
+Skew class: CAPABILITY-GATED -- `K` goes only to a store whose `CH A S`
+carried the `K` letter.  An older store neither advertises nor is asked;
+an older requester never asks.  An older middle hop drops the letter on
+relay (the store behind it looks K-less) and drops the list (answered
+empty).
 
 **Response** - Send messages back to requester:
 ```
@@ -731,15 +859,104 @@ Continue:    [SERVER] CH B <reqid> <msgid> [+] :<b64>
 Final:       [SERVER] CH B <reqid> <msgid> :<b64>
 ```
 
+**Client-only tags on a row** (W5 Task 2, 2026-11-08). The `CH R` line
+and the first (or only) `CH B` line of a row that has client-only tags
+(`+reply=`, reactions, the PM session markers) carry them in the compact
+tag region, with the row's own time and msgid in the `@A` part:
+```
+@A<row time_7><row msgid_14>,C<client tags> [SERVER] CH R <reqid> <msgid> <ts> <type> <sender> <account> :<content>
+@A<row time_7><row msgid_14>,C<client tags> [SERVER] CH B <reqid> <msgid> <ts> <type> <sender> <account> [+] :<b64>
+```
+- `,C` is always the last segment of the compact region and runs to its
+  end (`format_s2s_tags_with_client` in send.c, `parse_server` in
+  parse.c), so a tag value may hold a comma.  The tags go verbatim, the
+  server-internal
+  `+evilnet.github.io/ssid=` / `rsid=` / `sid=` included: the requester
+  names a PM conversation from them, and strips them before any client
+  sees the row.
+- Only toward a fork peer that takes S2S tags (IRCv3-aware link,
+  `P10_MESSAGE_TAGS` on; the same rule as every `,C`), and only for a row
+  with a compact 14-character msgid.  Otherwise, and for a row without
+  tags, the line is as above with no tag region.
+- Continuation `CH B` lines carry no tags: the requester keeps the first
+  line's for the row.  `CH Z` needs none: its payload is the stored
+  record, which holds the tags, and the requester keeps those.
+- A middle hop relaying a reply toward the request's origin (a reqid that
+  is not its own) sends it on with the same tag region.
+- The requester's merge keeps one row per message; when it drops a
+  duplicate and the row it keeps has no client-only tags, the kept row
+  takes the dropped one's.
+- `CH C` (context declaration, with the child's tags as its trailing
+  parameter) is unchanged; its tags fill in only a row that brought none.
+
+Skew class: SKEW-SAFE -- a receiver without this change parses the tag
+region into the link's per-line stash, which its CH handlers do not read,
+so its rows stay tagless as before.  CH replies go only to storage peers,
+which are fork servers; a legacy server is never asked.
+
 **End** - Signal end of response:
 ```
-[SERVER] CH E <reqid> <count> [T]
+[SERVER] CH E <reqid> <count> [T|U]
 
 The optional trailing `T` on `CH E` (2026-08-28) marks the responding
 server's result as TRUNCATED at the requested limit (it probed limit+1
 internally); requesters propagate this to the end client as the absence
 of `@draft/chathistory-end` on the delivery batch.  Older parsers
 (including X3's) ignore the extra parameter.
+
+The optional trailing `U` on `CH E` (2026-11-07) marks that the
+responding server never actually answered the query -- no local store,
+an unknown subcommand, or a read error -- as distinct from a genuine
+zero-row answer, which is a bare `E <reqid> 0` with no flag.  `T` and
+`U` never appear together: a responder that did not answer has nothing
+to call truncated.  The requester treats `U` like a lost responder
+(timeout/SQUIT) -- `req->cut`, the same field a timeout or SQUIT sets
+-- but what that means to the end client differs by request type:
+
+- **Paged types (L/B/A/R/W) and TARGETS:** the aggregate's `partial`
+  flag is set and `@draft/chathistory-end` is withheld (fix round 1,
+  2026-11-07: `TARGETS`' own completeness check had read only
+  `fed_truncated`, a safe proxy for `cut` before `U` existed since every
+  prior path that set `cut` also set `fed_truncated`; it now checks
+  `cut` directly too).
+- **SEARCH has no completeness marker at all** (`complete_search_fed`):
+  the spec defines none for a federated search, so a responder's `U`
+  only narrows what the merged result contains -- the client still
+  judges completeness the way it would against a single server (a full
+  page back means narrow the window and ask again).
+- **The redaction catch-up** (`CH Q * D`) keeps its watermark instead of
+  advancing past the gap, same as a timeout.  A D responder whose
+  redaction-index scan cannot start (no `redact_index` CF, a failed
+  iterator) answers `E <reqid> 0 U` (Push B fold-in, 2026-11-08); it used
+  to answer a bare `E <reqid> 0`, which the requester read as a complete
+  round, moving its watermark past every redaction that store holds.
+
+Skew class: RECEIVER-FIRST -- every linkable responder and requester
+build already parses only the `T` character in this slot and ignores
+any other letter, so an older requester reads a lone `U` exactly as it
+reads a bare `E ... 0` today; X3 is U-lined and never sent a `CH Q` to
+begin with.
+
+A children request (`CH Q K`, W5 Task 14) gets ONE `E <reqid>K <n> [U]`
+per store, after its last (`*`) line.  `<n>` is the number of children
+that store sent for the `*` line alone -- a store answers each line as it
+comes and keeps no count across them -- and the requester ignores it.
+Its flags are logged by the requester, never applied: they concern
+context, which is never partial.
+
+**Rule for new CH subcommands vs. new CH E flags.** A new letter in the
+*flags* slot of an existing response (`T`, now `U`) ships RECEIVER-FIRST,
+because every build already scans that slot character-by-character and
+ignores letters it does not recognize -- there is nothing to negotiate.
+A new *subcommand* letter is different: an old responder that gets a
+`CH Q` subcmd it does not recognize falls into the "unsupported
+subcommand" branch and answers `E <reqid> 0 U` (as of 2026-11-07), which
+an even-older requester build (pre-`U`) reads as a plain empty result,
+indistinguishable from "no rows" -- silently wrong rather than loudly
+degraded, and a wasted round trip to every peer that cannot serve it.
+New CH subcommands are therefore CAPABILITY-GATED: advertise support
+first (alongside the existing storage/retention advertisement, `CH A`)
+and only query peers that advertised it.
 ```
 
 #### S2S Subcmd Codes
@@ -751,8 +968,11 @@ of `@draft/chathistory-end` on the delivery batch.  Older parsers
 | `A` | AFTER | Messages after reference |
 | `R` | AROUND | Messages around reference |
 | `W` | BETWEEN | Messages between two references (federated 2026-08-30: second ref rides after dest numeric) |
-| `T` | TARGETS | Channels with recent activity (federated; latest may exceed the window as a veto row, see 2026-09-01 notes) |
+| `T` | TARGETS | The named requester's own targets above the window's lower bound, in-window rows first, veto rows last (W5 Task 11; see **TARGETS** above) |
 | `X` | EXACT | Exact message lookup by msgid (for federated REDACT) |
+| `S` | SEARCH | Federated search; the selectors are the trailing parameter |
+| `D` | (none) | Redaction catch-up scan, `CH Q * D <since_ms> <limit> <reqid> <dest>` |
+| `K` | (none) | Children request: the context children of the listed msgids, on the `<reqid>K` leg; only to a store whose `CH A S` carried `K` (W5 Task 14) |
 
 #### S2S Reference Format
 
@@ -829,38 +1049,48 @@ EF CH E AB1735300000 0
 
 #### Federated REDACT Lookup (CH Q X)
 
-When a REDACT command targets a message not stored locally, the server uses the X (EXACT) subcmd to query storage servers for the specific message by msgid. This allows authorization checks (sender verification) before propagating the REDACT.
+When a REDACT names a message the local store does not hold (a local miss, or no store at all), the server uses the X (EXACT) subcmd to ask the storage servers for that message by msgid. The requester authorizes the REDACT against the returned row (`redact_authorize`, the same rule as for a local row) before showing and propagating it.
 
 **Wire format:**
 ```
 [SERVER] CH Q <target> X M<msgid> 1 <reqid>
 ```
 
-**Response (found):**
+**Response (found):** the row first, then its context children (reactions, REDACTs of it), each preceded by its `CH C` declaration:
 ```
 [STORAGE] CH R <reqid> <msgid> <ts> <type> <sender> <account> :<content>
+[STORAGE] CH C <reqid> <msgid> <child_msgid>
+[STORAGE] CH R <reqid> <child_msgid> <ts> 11 <sender> <account> :<msgid> :<reason>
 [STORAGE] CH E <reqid> 1
 ```
+The row may come as `CH Z` or `CH B` instead of `CH R`, as in any reply. `CH E` counts the row alone. A REDACT child (type 11) tells the requester that the message is already redacted, so the request is an idempotent repeat (the requester echoes it and does nothing else).
 
 **Response (not found):**
 ```
 [STORAGE] CH E <reqid> 0
 ```
 
+**Response (read error):**
+```
+[STORAGE] CH E <reqid> 0 U
+```
+
 **Key behaviors:**
-- Only accepts `M<msgid>` references (rejects timestamps and `*`)
-- Limit is always 1 (single message lookup)
-- Does **not** cascade — the storage server returns immediately without propagating to other servers
-- Queries are sent to all non-U-lined servers advertising chathistory storage (skips services)
-- X3 responds with `CH E <reqid> 0` (no local store)
+- The reference must be `M<msgid>`, and the responder strips the `M`. The prefix keeps a msgid whose server numeric starts with a digit from parsing as a timestamp. Anything else answers `E <reqid> 0`. (Until W5, the responder did not strip the `M`, so it looked up `M<msgid>` and answered `E 0` to every lookup: federated REDACT never found a row.)
+- Limit is always 1 (a single message plus its context children)
+- Like every CH Q without a destination numeric, a responder also forwards the query to its other direct links that advertise storage; each one answers the origin directly. The requester waits for every storage server it counts, or for `CHATHISTORY_TIMEOUT`.
+- Queries are sent to all non-U-lined direct links advertising chathistory storage (skips services)
+- A responder with no store answers `CH E <reqid> 0 U`
+- An older requester reads only the first row (the message, which is sent first) and ignores the `CH C` children
 
 **Flow:**
 1. Client sends `REDACT #channel AB-1703334400-123 :reason`
-2. Server checks local RocksDB — message not found locally
-3. Server sends `CH Q #channel X MAB-1703334400-123 1 <reqid>` to all storage servers
-4. Storage server finds message, responds with `CH R` + `CH E <reqid> 1`
-5. Originating server verifies sender authorization from the response
-6. If authorized, propagates `RD` to the network and deletes from local store
+2. Server checks its local store: the message is not there (or there is no store)
+3. Server sends `CH Q #channel X MAB-1703334400-123 1 <reqid>` to the storage servers
+4. Storage server finds message, responds with `CH R` (plus `CH C` + context rows) + `CH E <reqid> 1`
+5. Originating server authorizes the REDACT against the returned row. A federated row never passes the unauthenticated sender-mask rule, because its sender came over the wire. FAIL contexts are `<target> <msgid>` (plus `<window>` for `REDACT_WINDOW_EXPIRED`).
+6. If the request is authorized and is not a repeat, the server mints the REDACT's msgid and time, shows the REDACT to its local members under that pair, and propagates `RD` with the pair in the S2S tags. Each storage server stores the REDACT row when `RD` arrives: beside the message, or as a tombstone where it does not hold the message. The requester never receives its own `RD`, so it stores its own row (a tombstone, since this was a local miss) under the same pair, never in a `+P` channel (W5 Task 5, R23).
+7. If no storage server returned the row, the answer is `FAIL REDACT UNKNOWN_MSGID <target> <msgid>`. This is the answer even when a storage server did not reply (timeout, SQUIT, `E 0 U`), because the redaction spec has no "unavailable" code; the server logs that the lookup was cut.
 
 #### S2S Advertisement (CH A) - Storage Presence
 
@@ -868,8 +1098,20 @@ Servers advertise their storage capabilities and channel coverage to enable inte
 
 **Storage Advertisement** (sent at BURST):
 ```
-[SERVER] CH A S <retention_days>
+[SERVER] CH A S <retention_days> [<features>]
 ```
+`<features>` (2026-11-09, W5 Task 14): letters, any order, unknown ones
+ignored, so later features add letters.  `K` = this store answers the
+children request (`CH Q K`); a server sends it unless its
+`CHATHISTORY_FED_CHILDREN` is off (it answers `K` regardless).  The
+receiver keeps the letters as the store sent them -- `[A-Za-z]` only, at
+most 8, known to it or not -- replacing them on every `CH A S` (never
+OR'd), and relays and re-floods them verbatim with the ad: a hop never
+strips a letter it does not know, and its own `CHATHISTORY_FED_CHILDREN`
+decides only its own ad (Task 14 fix round 1).  `STATS chathistoryads`
+shows them as ` features=<letters>` after `(updated ...)`.  An older
+receiver reads only `<retention_days>`; an older middle hop (before W5
+Task 14) relays and re-floods `A S <days>` without them.
 
 **Retention Update** (sent on REHASH if retention changed):
 ```
@@ -915,6 +1157,46 @@ AX CH A - :#oldchan1 #oldchan2 #oldchan3
 
 **Routing Logic**: Servers only query peers that have sent `CH A S`. The retention value helps filter queries for old messages.
 
+**Absence and catch-up timing (2026-11-07, W5 Task 12).** A store's
+*absence* opens when its ad is cleared at the SQUIT; while it is open, a
+page whose span overlaps it fans out and is marked
+`evilnet.github.io/chathistory-partial`.  It ends at the **later** of the
+store's **END_OF_BURST** and its `CH A S` (not at the `CH A S` alone), and
+the REDACT catch-up (`CH Q * D`) starts there too.  A store sends
+`CH A S` from `ms_end_of_burst` as soon as *our* EB reaches it, with
+`sendcmdto_one`, which no burst gate holds.  When a server has gated its
+burst toward its uplink (another of its links still bursting while it
+holds a bouncer session), its burst tail and its EB are held, and its
+serv_butone lines meanwhile (`RD`, `K`, `T`, `M` ...) are dropped, the
+lines of every store behind it included.  So a `CH A S` that arrives while
+the burst carrying the store's state is still open -- the store's own, or
+that of any server on the path to it (the junction that gated its burst
+need not be our direct link) -- only marks the ad pending (`eob_pending`).
+The receiver still records the ad and federates to the store, but keeps
+the absence open; it closes it, and kicks the catch-up, at the EB that
+ends the last open burst on that path (`chathistory_server_eob`, called
+for every EB, relayed ones included; one EB can settle several stores
+behind it).  A `CH A S` that arrives after that (an ungated relink: the
+store's EB comes first) closes the absence at once, as before.  The wire
+format does not change (SKEW-SAFE).
+
+**Catch-up retry (W5 Push F).**  A catch-up that did not get everything --
+a round that keeps its watermark (a timeout, `CH E ... U`, a row not read),
+a first round or a continuation that found no free request slot, a last
+(8th) round that left more -- is asked again while the store stays linked
+(its ad up and its burst ended): the same `CH Q * D` from the watermark,
+after 30 s doubling to 10 min (30 s after a last round that moved on),
+reset by a complete round, dropped when the store leaves or advertises
+again.  It used to wait for the store's next relink.  Local; no wire
+change (SKEW-SAFE).
+
+**Bouncer catch-up (W5 Push F).**  On a server with a store, a bouncer
+catch-up channel leg whose span the store did not receive, or that crosses
+an absence, is federated as an on-demand `LATEST` page from the leg's floor
+is: `CH Q <channel> L <iso floor> <limit> <reqid> <dest> * P<yxx> <mask>`
+plus the children request for its local rows.  The existing lines
+(SKEW-SAFE).
+
 #### S2S Write Forwarding (CH W / CH WB)
 
 Non-storing servers forward messages to storage servers for persistence.
@@ -954,6 +1236,21 @@ B4 CH WB #channel abc123 :cyBtdWx0aWxpbmU=
 ```
 
 **Deduplication**: STORE servers deduplicate by msgid. CH W uses the original msgid, never generates a new one.
+
+**Ordering** (W5 Task 5, 2026-11): a non-storing server sends a message's CH W/WB to the store
+**ahead of** relaying the message itself, so on that link the order is `[CH W M][M]`, and a
+store downstream of it holds M before relaying M toward a redactor. This is a best effort, not
+an invariant. A message the non-storing server *relays* reaches its store (often its uplink)
+after passing it, and a REDACT through that store can arrive before the CH W. The store keeps
+such a REDACT as a tombstone, which hides M when the CH W stores it (see
+`docs/features/redaction.md`). The CH W line carries no S2S tags (its payload names the msgid
+and time) and leaves the relay's armed tags alone. Like any `sendcmdto_one` line, it is sent to
+a burst-gated store too. The lines are unchanged: SKEW-SAFE.
+
+**REDACT** (type `R`, the redacted msgid first in the content): one REDACT row per message,
+the rule every REDACT from elsewhere follows. It is stored beside the message when the store
+holds it, and as a tombstone when it does not (never in a `+P` channel). A repeat under a new
+REDACT msgid, of a held or a tombstoned message, stores nothing.
 
 **Storage Decision**: STORE server stores if channel is registered (+r mode) OR has local users.
 
@@ -995,7 +1292,7 @@ ABAAB RD #channel AB-1703334400-123 :Removing inappropriate content
 
 #### Federation
 
-When the target message is not in the local server's RocksDB store, the server uses the CHATHISTORY `X` (EXACT) subcmd to locate the message on remote storage servers before propagating the REDACT. See [Federated REDACT Lookup (CH Q X)](#federated-redact-lookup-ch-q-x) in the CHATHISTORY section for the full wire protocol.
+When the target message is not in the local server's RocksDB store (a local miss, or no store), the server uses the CHATHISTORY `X` (EXACT) subcmd to locate the message on remote storage servers before propagating the REDACT. See [Federated REDACT Lookup (CH Q X)](#federated-redact-lookup-ch-q-x) in the CHATHISTORY section for the full wire protocol. Every server that receives `RD` shows it to its members under the msgid and time in the S2S tags. Each storage server stores one REDACT row per message under the same pair: beside the message when it holds it, or as a tombstone when it does not (no tombstone in a `+P` channel). A tombstone hides the message if the message is stored there later (user decision 2026-11-08). After a federated lookup the requester stores its own row the same way (W5 Task 5, R23), because it never receives its own `RD`.
 
 ---
 
@@ -1454,12 +1751,20 @@ A key whose private scalar does not derive its id is dropped without propagation
 [SERVER] WP R [ACCOUNT] [ENDPOINT] [P256DH] [AUTH] [ARMED] [KEY_ID|-]
 ```
 
-**Unregister Subscription** (→ all; also sent by the stale-subscription sweep for every record
-it reaps, by delivery after three HTTP 403s in a row, and by PERSISTENCE DETACH for every
-endpoint of the account):
+**Unregister Subscription** (→ all: a client's `WEBPUSH UNREGISTER` of an endpoint, an id or `*`;
+delivery, when the push service says the subscription is gone; PERSISTENCE DETACH for every
+endpoint of the account.  NOT the expiry sweep, since fork 19eadfde (2026-12-16): each server
+ages its own copy and tells nobody):
 ```
-[SERVER] WP U [ACCOUNT] [ENDPOINT]
+[SERVER] WP U [ACCOUNT] [ENDPOINT] [REMOVED]
 ```
+`REMOVED` is the unix second of the removal.  Every server the line reaches keeps a removal
+marker (account, subscription id, that second) and from then on takes no `WP R`/`WP B` of the
+subscription whose `ARMED` is not later than it, does not relay it, and answers its sender with
+this same line (sent to that one link), which drops the stale copy there: a server that was
+split away during an unregister can no longer bring the subscription back at the relink.  A
+server one release older sends and relays the line without `REMOVED`; it is read as a removal
+with no time.
 
 **Burst** (on link, one per stored subscription; **relayed onward** since 2026-09-03 so servers
 behind the peer learn a split-off leaf's registrations — idempotent at every hop, newer
@@ -1476,8 +1781,10 @@ advertised, or clients register subscriptions nobody can push to.
 ```
 
 `ARMED` is the unix second of the client's last `WEBPUSH REGISTER`; the receiver keeps the
-newer of its own stamp and the peer's, so a burst never re-arms a record the expiry sweep
-(`FEAT_WEBPUSH_EXPIRE`, default 180 days) has removed.  `KEY_ID` is the bound key (`-` when
+newer of its own stamp and the peer's, and a record already expired by the RECEIVER's own clock
+and `FEAT_WEBPUSH_EXPIRE` (default 0 = no expiry) is not stored, so a burst never brings back
+what the sweep there removed.  A burst row that says no arming time is a copy of unknown age:
+stored as 0, never stamped, and it replaces no copy held.  `KEY_ID` is the bound key (`-` when
 unbound: a pre-ring record, or a connection that never saw a token).  Peers that predate a
 field read the shorter prefix and ignore the rest.
 Stored form on every server: `endpoint|p256dh|auth|armed|keyid`; pre-ring records are
@@ -1490,7 +1797,7 @@ stamped with the migrated single key at the first boot of the ring code.
 | `K` | burst + server→servers | One ring key, private half included; propagated only when new |
 | `V` | server→servers | Advertised public key (legacy, advisory; fanned out, never adopted) |
 | `R` | server→servers | Register push subscription (`ARMED`, `KEY_ID`) |
-| `U` | server→servers | Unregister push subscription (client, expiry sweep, 403 reap, DETACH) |
+| `U` | server→servers, or back to one link | Unregister push subscription, with the second of the removal (client by endpoint, id or `*`; push service gone; DETACH; the answer to a `WP R`/`WP B` a removal marker refuses) |
 | `B` | link burst, relayed | One stored subscription per line (`ARMED`, `KEY_ID`) |
 
 #### Operations
@@ -1887,16 +2194,14 @@ ABAAB ML -ABAAB1735308001 BBAAC :
 1. Client completes multiline BATCH with `-batchid`
 2. `process_multiline_batch()` validates target and permissions
 3. Delivers to local clients (as BATCH for multiline-capable, individual PRIVMSG otherwise)
-4. Sends `ML +batchid target :first_line` to all other servers
-5. Sends continuation lines with `ML batchid` or `ML cbatchid`
-6. Sends `ML -batchid target :` to end batch
+4. For a channel, to each server link with a member behind it, once (`ml_channel_links()`): a multiline link gets the whole batch back to back -- `ML +batchid target :first_line`, the continuation lines (`ML batchid` / `ML cbatchid`), then `ML -batchid target :` -- and a legacy link gets the fallback PRIVMSGs. A DM goes toward the target's server.
 
 **Receiver (Nefarious - remote server)**:
 1. `ms_multiline()` receives ML command
-2. Propagates to other servers (except source)
-3. On `+`: Creates `S2SMultilineBatch` struct, stores first line
+2. On `+`: Creates `S2SMultilineBatch` struct, stores first line; for a channel batch it fixes the batch's relay route there: the multiline links with a member of the channel behind them, never the source (W5 Task 13)
+3. Propagates the line: a channel batch's lines go to exactly the links in its route, compared by pointer with the live downlinks (a link gained mid-batch gets nothing of it; one that lost its members still gets the end); a line of a batch this server has no record of goes to the links with a member now; a channel unknown here goes nowhere; a DM batch goes to every multiline link but the source
 4. On normal/concat: Adds line to batch with concat flag
-5. On `-`: Delivers batch to local clients via `deliver_s2s_multiline_batch()`
+5. On `-`: Delivers batch to local clients via `deliver_s2s_multiline_batch()`, sends the fallback PRIVMSGs to legacy links with members, and stores a channel batch only past the storage gate (a member of ours in the channel, and `CHATHISTORY_REQUIRE_AUTH`)
 6. Frees batch structure
 
 **Batch Storage**:
@@ -2069,6 +2374,7 @@ Certificates can be stored as git tags and automatically synchronized:
 | `D` | Broadcast | Client detached from session |
 | `X` | Broadcast | Session destroyed |
 | `U` | Broadcast | Update session metadata |
+| `O` | Broadcast/Burst | The oper grant a session's record keeps (set or clear) |
 
 #### Wire Formats
 
@@ -2103,6 +2409,21 @@ Certificates can be stored as git tags and automatically synchronized:
 ```
 
 Currently only `name=<value>` is implemented for session rename.
+
+**Oper grant (O)** — the grant a restart of the session's holder gives back:
+```
+[SERVER] BS O [ACCOUNT] [SESSID] [GRANTED_TS] [OPER_NAME] [kcid=<KEYCLOAK_ID>]    set
+[SERVER] BS O [ACCOUNT] [SESSID]                                                clear
+```
+A grant is the record only: it opers nobody.  Since fork 19eadfde (2026-12-16) the set form names the
+Keycloak user the grant was MADE for in a last word `kcid=<id>` (absent when it was made for a user
+nobody named: a services login, or a server one release older; a relay passes the word it got, and a
+malformed word drops the line).  A receiver records a grant only on a record under that session id
+whose Keycloak user is not another one; otherwise it forwards the line and logs "not applied" (two
+users' sessions can share an id after a delete and recreate during a split).  A grant that names
+nobody is not recorded on a record that took a Keycloak id at or after the grant's time.  The clear
+names nobody and applies to every record under the id; it de-opers the session's user on its own
+server, which is why a session that takes an id drops its stored grant locally and sends no clear.
 
 #### Fields
 
@@ -2211,6 +2532,32 @@ Emitted when an alias is promoted to primary on its server (e.g. the previous pr
 
 In both modes the receiver must also set the session's `hs_state = BOUNCE_ACTIVE` to mirror the sending side; missing this destroys the session on disconnect (bouncer-architecture invariant #1).
 
+**Rebind told (B)** — a held ghost reused in place for another server's client (fork `8bf19b71`):
+```
+[SERVER] BX B [OLD_NUMERIC] [SESSID] [L|H] :[NICK] [HOPS] [TS] [USER] [HOST] [+MODES [ARGS]] [IP] [NEW_NUMERIC] :[REALNAME]
+```
+Emitted by the server that held a session's ghost when another server's `N` introduces a client of the same session and the ghost is renumbered in place (a rebind). That `N` is relayed to nobody, so this line is how the other fork servers learn the new numeric; legacy links are told by `BX P`. `L`: the client is live on its server; `H`: it is held there.
+
+- **The `N` is one trailing parameter**, from its nick on, and the receiver splits it again as the parser splits a line. `parse_server()` splits a server line into at most `MAXPARA` (15) parameters and the last takes the rest; an `N` has up to 14, so with the four in front its tail would merge. The text from the subcommand letter on is at most 504 bytes: a longer one gives up bytes of the realname only (cut between characters), and an `N` that does not fit with an empty realname is not told (the rebind still happens; WARNING).
+- **Sent** to every fork link but the one the `N` came over, and but a link whose burst is still held back, while the ghost still carries OLD_NUMERIC and before any other line names NEW_NUMERIC.
+- **Receiver:** tells its own legacy links `BX P`, renumbers its copy of OLD_NUMERIC in place and applies the `N` with the function the rebinding server ran (so every server ends with the same client, the shown host included), sets the session record (`L` live, `H` held by the new server), passes the line on under its original source, and announces its own devices of the session again.
+- **Refusals:** a line that is not what the rebinding server says stops there with a WARNING and is not passed on (source not a server; OLD_NUMERIC not the source's own; NEW_NUMERIC's server unknown, the receiver, not behind the link the line came over, or the source itself; an IP that does not decode). A line refused only for what the receiver's own copy lacks (no such client, a device, NEW_NUMERIC in use) is passed on. A line that is not whole is dropped.
+- **Skew:** a fork server without the handler changes nothing and forwards the bare letter, which the next server drops; it and the servers behind it keep OLD_NUMERIC, as before this line existed. No flag, no deployment order.
+- **NEW_NUMERIC's server not known to the receiver** (it left there while the line was on its way; fork `48c1c31e`): the line still stops, and the receiver ends its copy of OLD_NUMERIC (a user, never a device) as a user of a split server leaves: a `Q` (`*.net *.split`) in the source's name to every link but the one the line came over, under one msgid and time on all of them, never a KILL. Its own record of that session goes first, with no `BS X` and no `BX P` (the session lives on at the source), and a device of its own on that record leaves before the copy (`BX X`). The source gave OLD_NUMERIC up and nothing it sends would end the copy; left alone it stayed until that numeric was reused, and the returning client's `N` made a pair with it that no line settled. A stock legacy server's `BX P` reader has the same gap and keeps OLD_NUMERIC (not fixed).
+
+Full detail: `nefarious/.claude/skills/p10-protocol/SKILL.md`, "Bouncer rebind told: `BX B`".
+
+**SERVER flag `K` — relay rules** (fork `e3b85a34`, December 2026; `FLAG_RELAY_RULES`). No line changes with it; it is one more letter in the SERVER flags word (`+[h]6[o]vF[H]NS[K]`).
+
+- **Meaning:** the server follows the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither: it follows the N a yielding server relays with no hold mark at one nick timestamp, where a server without the rules answers with a KILL.
+- **Announced** in a server's own SERVER line only while `P10_MESSAGE_TAGS` is on, as `H` is: a relayed N is followed by the session id on it (`,S`), and a server with the tags off sends none (it still reads a region it is sent). One writer for a server's own letters, `server_own_flags()`.
+- **Relayed** with another server's SERVER line by a server that knows the letter. An older fork server never repeats it, so every server behind such a hop is seen with `F` and without `K`. A legacy server repeats no fork letter, so a fork server behind one is seen as a legacy server and is not counted; X3 only tests that the flags word starts with `+`.
+- **Read in one place:** a server between two copies declines an N only while every server it knows of that announces `F` announces `K` too (the server tree as it is at that N; a server whose SERVER line has not been read yet is not in it). Otherwise the classic collision rules decide, as before the letter existed (at one nick timestamp both clients end).
+- **Runtime change** of `P10_MESSAGE_TAGS`: the link must be made again for the letter to follow, as for `H`.
+- **Sunset:** when no fork build before it is left, the check goes first and the letter one release later.
+
+Full detail: `nefarious/.claude/skills/p10-protocol/SKILL.md` (SERVER flag `K`) and `nefarious/.claude/skills/bouncer-architecture/SKILL.md` ("A server between two copies declines the N its client keeps against").
+
 **Nick Sync (N)** — alias nick change:
 ```
 [SERVER] BX N [PRIMARY_NUMERIC] [NEW_NICK] [TS]
@@ -2260,7 +2607,7 @@ SIGN is `+` to add an alias's CHFL_ALIAS membership to a channel, `-` to remove.
 | NICK | String(NICKLEN) | IRC nickname |
 | NEW_NICK | String(NICKLEN) | New nick on a BX N nick-sync |
 | TS | Number | Unix timestamp (used by N for nick-change ordering) |
-| FIELD=VALUE | String | Identity-update key/value (BX U). `host`/`realhost`/`realname`/`fakehost`/`cloakhost`/`cloakip`/`username`/`account` (identity mirroring), `caps=<hex>` (BX_CAP_* bitmask: 0x01 draft/multiline, 0x02 batch, 0x04 echo-message (2026-09-15; lets the sending server skip a session echo to a member that cannot place it)), `profile=<name>` (active persistence profile), `la=<unix ts>` (activity, 2026-09-03: emitted by a connection's own server on its first message after a quiet period of min(5 min, half the account's webpush idle window) (2026-09-11, `bounce_activity_quiet`; was a flat 5 min); the numeric may name an ALIAS or the PRIMARY — receivers update `ba_last_active` or `hs_last_active` and forward; it is handled before the alias guard so a primary's numeric is never deferred). Consumers: promotion (most recently active alias wins), session-wide WHOIS idle, oper CHECK per-connection idle, webpush attention. `aw=<0\|1\|2>` (2026-09-11: the connection's OWN away state, 0 present / 1 away / 2 `AWAY *` per draft/pre-away; emitted by its server on every change in the session path and in the link burst for locally hosted aliases that are not present; receivers keep `ba_away`/`hs_primary_away` + `_known` and forward). Consumers: webpush attention for remote members (instead of the session's mirrored effective away, which a present sibling hides), away aggregation (a remote `*` is invisible, like a local one) |
+| FIELD=VALUE | String | Identity-update key/value (BX U). `host`/`realhost`/`realname`/`fakehost`/`cloakhost`/`cloakip`/`username`/`account` (identity mirroring), `caps=<hex>` (BX_CAP_* bitmask: 0x01 draft/multiline, 0x02 batch, 0x04 echo-message (2026-09-15; lets the sending server skip a session echo to a member that cannot place it)), `profile=<name>` (active persistence profile), `la=<unix ts>` (activity, 2026-09-03: emitted by a connection's own server on its first message after a quiet period of min(5 min, half the account's webpush idle window) (2026-09-11, `bounce_activity_quiet`; was a flat 5 min), and at once on a device's first message after its attach (2026-12-16: the attach states the device's clock and does not count as its activity told); the numeric may name an ALIAS or the PRIMARY — receivers update `ba_last_active` or `hs_last_active` and forward; it is handled before the alias guard so a primary's numeric is never deferred). Consumers: promotion (most recently active alias wins), session-wide WHOIS idle, oper CHECK per-connection idle, webpush attention. `aw=<0\|1\|2>` (2026-09-11: the connection's OWN away state, 0 present / 1 away / 2 `AWAY *` per draft/pre-away; emitted by its server on every change in the session path and in the link burst for locally hosted aliases that are not present; receivers keep `ba_away`/`hs_primary_away` + `_known` and forward). Consumers: webpush attention for remote members (instead of the session's mirrored effective away, which a present sibling hides), away aggregation (a remote `*` is invisible, like a local one). `cc=<n>` (the numeric names the session's PRIMARY): the session's connection count, an input of the earned hold. Sent behind every BS A of a primary of the sender's, after the BS A (or BS D) in an announcement (link burst, the re-announce after a BS X), and by the server a device attaches or joins on, before that device's BX C. Receivers keep the LARGER figure and forward; a count that names a user no copy has as its primary goes to the copy without a primary that carries that user's session id (a server announcing a session whose primary is another server's sends no BS A). A fork server older than the 2026-12 hold fix overwrites instead, sends the count before the BS A, and counts no device. `ta=<closed total>[ <open since>]` (the numeric names the session's PRIMARY): the first word is the session's total attached time in seconds, closed stretches only; receivers keep the larger figure, from any server. The second word (since fork c00f5cc0, 2026-12-16) is the clock time at which the primary's socket attached -- the start of the stretch still open, `0` for a held session. Only the primary's own server writes it, and a receiver takes it only when the line's origin is the server of the client it names; it replaces what was kept, is used only to show the hold (`BOUNCER INFO`/`LIST`, `/CHECK`), and is never added to the closed total. A build from before reads the first number and stops, and sends one word (no stretch known). `cc=` and `ta=` are sent together, after the line that makes the receivers' copies name that primary: at a hold (behind its BS D), a promotion, a split-merge demote, in an announcement, behind every BS A of the sender's own primary, behind a forwarded BX P that makes the sender's own connection the primary, when a device of another server is filed under the sender's primary (BX C received), and after the sender's copy took another server's primary by a yield or a ghost rebind. `kcid=<id>` (the numeric names the session's PRIMARY): the Keycloak user the session belongs to, sent after BS C, after BS A and in the burst, and, since fork 19eadfde (2026-12-16), alone when a session adopts the id of a login Keycloak itself confirmed (no `BS O` clear goes with it). A copy without an id takes it and drops its own stored oper grant that does not name that id; a copy bound to another id keeps its own and logs it |
 | TOK | String | IRC verb (`PRIVMSG`, `NOTICE`) on echo paths |
 | MSGID | String | IRCv3 message id for echo dedup |
 | PM_TARGET / TARGET_NICK | String | Original PM destination nick on the echo path |
@@ -2278,6 +2625,8 @@ SIGN is `+` to add an alias's CHFL_ALIAS membership to a channel, `-` to remove.
 During link burst, alias state is reconstructed by re-emitting `BX C` for each alias the local server owns (mirroring how `BS C` re-emits sessions). The burst-tail gating that the retired R/J/F tokens used to provide is now event-driven via `bounce_release_idle_gates()` at convergence-completion sites, with a 1-second fallback timer.
 
 A subtle race: an alias's `BX C` and a subsequent `BX U`/`BX K`/`BX V` for the same alias may arrive on a receiver before the receiver has finished processing the BX C (during burst). The receiver maintains a pending-BX queue keyed on `(alias_numeric, subcmd)`; if the alias isn't in `clientTable` yet, the subcommand is deferred and replayed after the BX C lands. This is the `bx_drain_in_progress` machinery in the handlers (`is_replay` checks).
+
+A second race is between a `BX C` and a handover. A device's server announces its devices under the primary it knows, so a line it sent before it read the `BX P` that renumbered the session's primary names the old numeric. Since fork `95b341d3` a receiver that has already applied the handover, and has no client under that numeric, reads such a line as naming the primary the session has now -- for exactly that account, session id and numeric (`bxc_renumbered_primary()`; each record remembers the one numeric its primary had before the last handover, in memory only) -- files the device under it and passes the line on naming it. A receiver on an older build files nothing and passes the line on as it came. Every other line that names the old numeric (a channel `MODE` for it, a `BX U`) is still dropped.
 
 #### Legacy Interop
 
@@ -2387,22 +2736,14 @@ Client                Nefarious              X3
    |<--903 SASL success---|                   |
 ```
 
-### Mechanism Broadcast (M Subcmd) — NOT IMPLEMENTED
+### Mechanism Broadcast (M Subcmd)
 
-> **Status (2026-09-21):** live X3 has no emitter for this form; it existed only on an
-> abandoned X3 branch. The ircd handler and its end-of-burst re-send were removed from
-> both fork branches (`c290296`) and the mesh (`4924fc6`). The advertised `sasl=` value
-> is per-node configuration (`sasl_local_mechanisms()`, `SASL_LOCAL_MECHANISMS` /
-> `SASL_DEFAULT_MECHANISMS`) plus the iauth mechanism cache. A `SASL * * M` line on the
-> wire is now relayed like any other network-wide `SASL *` form and otherwise ignored.
-> The description below is kept for the record.
+**Purpose**: Services announce the SASL mechanisms they offer, so the `sasl=` CAP value can list them.
 
-**Purpose**: Dynamically advertise available SASL mechanisms.
-
-**Direction**: X3 → Nefarious (broadcast)
+**Direction**: services -> network (broadcast, relayed unchanged by every server)
 
 ```
-[X3_NUMERIC] SASL * * M :[MECHANISM_LIST]
+[SERVICES_NUMERIC] SASL * * M :[MECHANISM_LIST]
 ```
 
 **Example**:
@@ -2410,14 +2751,11 @@ Client                Nefarious              X3
 Az SASL * * M :PLAIN,EXTERNAL,OAUTHBEARER
 ```
 
-**When Sent**:
-1. After X3 completes burst (EOB acknowledgment)
-2. When Keycloak availability changes
-3. When any authentication backend status changes
+**Nefarious handling** (fork servers): `ms_sasl` stores the list (`sasl_mechanisms_announced()`, `ircd/sasl_mechs.c`), logs `SASL mechanisms set to: <list>`, and relays the line. The precedence for the advertised value (`cap_sasl_mechanisms()`): the server's own Keycloak mechanisms, then this list, then `SASL_DEFAULT_MECHANISMS`. The reply must be `M` exactly. The list must be comma-separated mechanism names (RFC 4422's characters, at most 24 each, no empty entry) and short enough to be stored whole (126 bytes); any other list is relayed but not stored, and a warning is logged once until a valid list arrives. An empty list withdraws a stored list that services announced, and leaves IAuth's list in place. Every other `SASL *` form is relayed only. Servers do not re-send the list at end of burst; services re-send it when servers link. (A handler for this line was removed in `c290296` while nothing sent it, and restored with X3's sender.)
 
-**Nefarious Handling** (historical, removed 2026-09-21):
-- Stored the mechanism list in global `SaslMechanisms[]` (the setter survives for iauth)
-- Used in CAP LS 302 response: `sasl=PLAIN,EXTERNAL,OAUTHBEARER`
+**What clients are told**: the ircd remembers what it last told cap-notify clients about `sasl` (offered or not, and the value; set at the end of start-up, before clients are accepted), and after every event that can change `CAP LS` -- a services list stored, replaced or cleared, a health change of the server's own Keycloak tier (`sasl_mark_unhealthy()` / `sasl_mark_healthy()`, `ircd/sasl_auth.c`), any server leaving (`sasl_mechanisms_server_gone()`), any server's end of burst (`sasl_mechanisms_server_linked()`), the end of a rehash (after a removed IAuth program is gone; skipped while a new IAuth program's policy has not arrived, so the next event tells) -- it tells the difference from what `CAP LS` now says (`sasl_tell_now()`, `ircd/sasl_mechs.c`): `CAP NEW :sasl=<value>` with the value `cap_sasl_mechanisms()` now gives, when `sasl` became offered or its value changed, `CAP DEL :sasl` only when `sasl` is no longer offered, and nothing otherwise. The stored list is never sent as is, so a server whose own Keycloak tier is healthy sends nothing, whatever services announce, and whichever servers link or leave. The tier going down sends `CAP NEW :sasl=<value>` while services' list or `SASL_DEFAULT_MECHANISMS` (with a server matching `SASL_SERVER` linked), or IAuth's list, still offers `sasl` (nothing when that is what clients hold), and `CAP DEL :sasl` only without such a fallback; under `SASL_SERVER = "*"` this server itself counts, so splits and links change nothing. Because any server's end of burst is told, a services server returning behind a hub in a net join (it sends no end of burst of its own, and the hub's does not match `SASL_SERVER`) is announced once, with `CAP NEW`. IAuth's list, on a server that never receives this line, keeps its old notifications, and while IAuth handles SASL the services server linking or leaving keeps its old notifications too (so a services server returning behind a hub is not announced there); what those send is remembered as told.
+
+**When the list is cleared**: when a server matching `SASL_SERVER` leaves (`free_client()`, `sasl_mechanisms_server_gone()`). With the default `SASL_SERVER = "*"`, every server matches, so any split clears the list until services announce it again (they re-send it when servers link), and the value falls back to `SASL_DEFAULT_MECHANISMS`, or `sasl` is no longer offered. Fork servers should therefore name the services server in `SASL_SERVER`. When IAuth handles SASL, IAuth's list replaces the cleared one.
 
 ### Data Chunking (C Subcmd)
 
@@ -2606,7 +2944,7 @@ In a network with mixed old/new servers:
 
 | Subcmd | Format | Purpose |
 |--------|--------|---------|
-| `M` | `[X3] SASL * * M :[mechanisms]` | Mechanism broadcast — never emitted by live X3; handler removed 2026-09-21 |
+| `M` | `[X3] SASL * * M :[mechanisms]` | Mechanism broadcast: fork servers store it for the `sasl=` cap value and every server relays it (see "Mechanism Broadcast (M Subcmd)"; the handler was removed 2026-09-21 and restored with X3's sender) |
 
 ### WEBPUSH Subcmds
 
@@ -2614,7 +2952,7 @@ In a network with mixed old/new servers:
 |--------|--------|---------|
 | `V` | `[SERVER] WP V :[vapid_key]` | VAPID broadcast |
 | `R` | `[SERVER] WP R [account] [endpoint] [p256dh] [auth] [armed]` | Register (armed = unix s of the last REGISTER; newer wins on receipt) |
-| `U` | `[SERVER] WP U [account] [endpoint]` | Unregister (client, expiry sweep, DETACH) |
+| `U` | `[SERVER] WP U [account] [endpoint] [removed]` | Unregister (client, push service gone, DETACH; `removed` = unix s of the removal, kept as a marker that refuses an older `R`/`B`) |
 | `B` | `[SERVER] WP B [account] [endpoint] [p256dh] [auth] [armed]` | Link burst, not propagated |
 
 ### GITSYNC Subcmds
@@ -2717,6 +3055,13 @@ In a network with mixed old/new servers:
 | 2.1 | February 2026 | Added CH X (EXACT) subcmd for federated REDACT message lookup, documented W/T subcmds as local-only (not federated), added M-prefix reference format, added federated REDACT flow to RD section |
 | 2.2 | February 2026 | Resolved token collisions: SETNAME SE→SR (was colliding with SETTIME), BOUNCER_TRANSFER BT→BX (was colliding with BATCH) |
 | 2.3 | June 2026 | Audit pass against current `ircv3.2-upgrade`: rewrote BOUNCER_TRANSFER (BX) section to reflect the 9 live subcommands (C/X/P/N/U/E/M/K/V) + the Phase-5-retired R/J/F silent-drop; added CACHEINVAL (CI) section; corrected MDQ from "deprecated" to "never wired" (handler stub registered, no emitter, no X3 receiver); swept Nefarious-side LMDB references to RocksDB (chathistory + metadata storage migrated); fleshed out compression-passthrough note with the `db_cf_opts.compress=0` rationale; removed stale `feature/native-dnsbl-gitsync` branch annotation. X3-side LMDB refs preserved (X3 still uses libmdbx). |
+| 2.4 | November 2026 | Added `CH E` `U` (unanswered) flag beside `T` (W5 Task 6): a responder with no store, an unknown subcommand, or a read error now says so instead of a wire-identical "no rows"; scoped what that means per request type (paged/TARGETS withhold the end tag, SEARCH has no completeness marker, catch-up keeps its watermark); documented the CAPABILITY-GATED rule for future new CH subcommands vs. RECEIVER-FIRST flag additions. |
+| 2.5 | November 2026 | Federated REDACT (W5 Task 4): `CH Q X` now runs on a local miss too, not only on a server without a store; the X responder strips the `M` of its reference (it never did, so every X lookup answered `E 0`); an X reply carries the row's context children after it (`CH C` + rows), and a REDACT among them marks an idempotent repeat; a read error answers `E 0 U`; corrected "does not cascade" (a dest-less CH Q is forwarded to the responder's other storage links) and "deletes from local store" (the requester stores no row). |
+| 2.6 | November 2026 | CH W ordering and REDACT rule (W5 Task 5): a non-storing server sends CH W/WB ahead of the message's relay (a best effort); a write-forwarded REDACT is stored once, beside its message or as a tombstone (user decision 2026-11-08). RD and the federated REDACT lookup: every store keeps one REDACT row per message, beside it or as a tombstone, and the requester of a federated REDACT stores its own row (R23); corrected the two "the requester stores no row" lines. |
+| 2.7 | November 2026 | Federated rows keep their client-only tags (W5 Task 2): the `CH R` line and the first `CH B` line of a tagged row carry `@A<row time><row msgid>,C<tags>`; continuation `B` and `Z` unchanged (Z's record holds the tags); a middle hop forwards the tag region; the requester's merge hands a dropped duplicate's tags to an untagged kept row. SKEW-SAFE. |
+| 2.8 | November 2026 | The children request (W5 Task 14): `CH Q <target> K` asks a store for the context children (reactions, REDACTs) of the listed msgids on the `<reqid>K` reply leg, one `E` per store after the `*` line; `CH A S <days> [<features>]`, `K` = it answers; a CAPABILITY-GATED subcommand. A middle hop now forwards a `CH Q`'s trailing parameter (SEARCH selectors were dropped through a fork middle hop; SKEW-SAFE). |
+| 2.9 | November 2026 | TARGETS (W5 Task 11): `CH Q * T` carries the requester's identity after the type mask (`A<account>` / `S<sessid>`); the responder answers for that requester only (its channels and PM pairs above the window's lower bound, in-window rows first, veto rows last, at most 500 with `T` on `E` when it cut), `E 0 U` when it cannot name it; BETWEEN semantics on the requester (exclusive bounds, integer ms, direction by argument order); a responder's `T` or lost answer withholds the end tag / makes the page partial. SKEW-SAFE lines, one window for F1 and F2. |
+| 2.10 | November 2026 | W5 Push F: a TARGETS responder whose PM pair index failed sends its rows then `E <reqid> <n> [T]U` (was a bare `E 0 U`), and one veto row past 500 when nothing in-window was cut; the REDACT catch-up (`CH Q * D`) is asked again, backed off, while its store stays linked; a store's bouncer catch-up leg federates as a LATEST page (with the children request). No new line; SKEW-SAFE. |
 
 ---
 
@@ -2759,7 +3104,9 @@ pattern).
   so the requester takes the per-target max across servers and
   re-filters the merged list to the window before answering the client
   (`filter_targets_window`). Old responders omit veto rows, degrading
-  to the previous (admit-too-much) behavior.
+  to the previous (admit-too-much) behavior.  (Superseded by W5 Task 11,
+  2026-11: the responder sends the named requester's own targets, veto
+  rows last; see **TARGETS** under the CH section.)
 
 - `<start>`/`<end>`: epoch seconds of a CLOSED presence interval for
   `<account>` in `<channel>`.

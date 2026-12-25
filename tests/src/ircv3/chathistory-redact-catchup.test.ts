@@ -6,7 +6,10 @@ import {
   createRawSocketClient,
   PRIMARY_SERVER,
   SECONDARY_SERVER,
+  releaseTestAccount,
 } from '../helpers/index.js';
+import { HUB, LEAF, CH_CAPS, authed, plain, waitLink, operOn, splitLeaf, healLeaf, say as sayBed } from '../helpers/chathistory-bed.js';
+import { uniqueChannel, uniqueId, bouncerDisableHold } from '../helpers/index.js';
 
 /**
  * Redaction catch-up on the linked bed (fork 2b98f1d, 2026-09-21; design B
@@ -21,6 +24,29 @@ import {
  * Linked bed: the primary and the leaf both store the channel (a member on
  * each).  The leaf is SQUIT, a row is redacted on the primary, the leaf is
  * reconnected: its CH A S re-advertisement triggers the catch-up.
+ *
+ * W5 Task 5: applying a redaction repeats nothing, and a redaction of a
+ * message the store does not hold is kept as a tombstone, shown to no one.
+ * The catch-up re-reads every redaction since the leaf's watermark (less a
+ * 60 s slack), so it returns the one the leaf already applied live: that
+ * one is not shown to the leaf's members again.  A second channel `o` has
+ * no leaf member when the hub's authenticated H speaks there, so its row N
+ * never reaches the leaf's store; the leaf's V joins afterwards.  N is
+ * redacted during the split.  At relink its catch-up row is an orphan on
+ * the leaf: no line to V, and the REDACT row is stored as a tombstone (user
+ * decision 2026-11-08).  That is read from the leaf alone, split off again,
+ * so its page cannot federate to the hub, which holds both rows.
+ *
+ * W5 Push F, I-3: a catch-up that fails while the store stays linked is
+ * retried.  The only trigger used to be the store's next (re)advertisement,
+ * so a catch-up that timed out, was cut, or found no free request slot left
+ * the REDACT unapplied until the next relink -- possibly weeks -- and SEARCH
+ * (local) kept finding the redacted text.  The case below makes the hub's
+ * catch-up of the leaf time out at the relink (CHATHISTORY_TIMEOUT 0 on the
+ * hub across the relink, restored at once: the request's timer expires in
+ * the same main-loop pass that sent CH Q D, before any answer can be read)
+ * and checks that the hub applies the leaf's REDACT, without another relink,
+ * within the first retry interval (30 s) plus slack.
  */
 
 const CAPS = ['batch', 'server-time', 'message-tags', 'echo-message', 'draft/chathistory', 'draft/message-redaction'];
@@ -99,13 +125,21 @@ async function until<T>(what: string, fn: () => Promise<T>, ok: (v: T) => boolea
 
 describe('redaction catch-up after a split (linked bed)', () => {
   const clients: RawSocketClient[] = [];
+  const pool: string[] = [];
   const chan = `#rdc${Math.random().toString(36).slice(2, 7)}`;
+  /** No leaf member while H speaks there: N reaches the hub's store alone. */
+  const o = `#rdo${Math.random().toString(36).slice(2, 7)}`;
+  const nText = `orphan row ${Math.random().toString(36).slice(2, 6)}`;
   let speaker: RawSocketClient;
   let oper: RawSocketClient;
+  let witness: RawSocketClient;
+  let H: RawSocketClient;
+  let V: RawSocketClient;
+  let N: string;
   const rows: { id: string; text: string }[] = [];
 
   beforeAll(async () => {
-    const witness = await client(SECONDARY_SERVER, uniqueNick('rcw'));
+    witness = await client(SECONDARY_SERVER, uniqueNick('rcw'));
     clients.push(witness);
     witness.send(`JOIN ${chan}`);
     await sleep(800);
@@ -119,6 +153,16 @@ describe('redaction catch-up after a split (linked bed)', () => {
       await sleep(300);
     }
     await sleep(1500);
+    H = await authed(HUB, 'rch', pool);
+    clients.push(H);
+    H.send(`JOIN ${o}`);
+    await sleep(1000);
+    N = await say(H, o, nText);
+    await sleep(1000);
+    V = await plain(LEAF, 'rcv', CH_CAPS);
+    clients.push(V);
+    V.send(`JOIN ${o}`);
+    await sleep(1000);
     oper = await client(PRIMARY_SERVER, uniqueNick('rco'));
     clients.push(oper);
     oper.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
@@ -128,6 +172,8 @@ describe('redaction catch-up after a split (linked bed)', () => {
   afterAll(async () => {
     try { oper.send(`CONNECT ${SECONDARY_NAME}`); await sleep(3000); } catch { /* */ }
     for (const c of clients) { try { c.send('QUIT'); c.close(); } catch { /* */ } }
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
   });
 
   it('the leaf stores the rows and sees a live redaction', async () => {
@@ -142,6 +188,7 @@ describe('redaction catch-up after a split (linked bed)', () => {
     oper.send(`SQUIT ${SECONDARY_NAME} :redaction catch-up test`);
     await sleep(2500);
     speaker.send(`REDACT ${chan} ${rows[1].id} :while you were away`);
+    H.send(`REDACT ${o} ${N} :the leaf never had it`);
     await sleep(2000);
     /* the leaf still serves the row unredacted while split */
     expect(await pageView(SECONDARY_SERVER, chan, rows[1].id, rows[1].text)).toMatchObject({ contentVisible: true, redactRows: 0 });
@@ -155,4 +202,123 @@ describe('redaction catch-up after a split (linked bed)', () => {
     /* and the one it saw live is still exactly one row (idempotent replay) */
     expect(await pageView(SECONDARY_SERVER, chan, rows[0].id, rows[0].text)).toMatchObject({ contentVisible: false, redactRows: 1 });
   }, 180000);
+
+  it('a redaction the leaf applied live is not sent to its clients again at relink', () => {
+    expect(witness.allLines.filter(l => l.includes(` REDACT ${chan} ${rows[0].id}`)).length).toBe(1);
+  });
+
+  it('a catch-up row for a message the leaf never stored reaches no client, and is kept as a tombstone', async () => {
+    expect(V.allLines.some(l => l.includes(` REDACT ${o} ${N}`))).toBe(false);
+    /* the leaf's own store, read with no peer to federate to */
+    oper.send(`SQUIT ${SECONDARY_NAME} :redaction catch-up test: a local read`);
+    expect(await waitLink(oper, SECONDARY_NAME, false, 20000)).toBe(true);
+    try {
+      expect(await pageView(LEAF, o, N, nText)).toEqual({ contentVisible: false, redactRows: 1 });
+    } finally {
+      oper.send(`CONNECT ${SECONDARY_NAME}`);
+      await waitLink(oper, SECONDARY_NAME, true, 60000);
+    }
+    expect(V.allLines.some(l => l.includes(` REDACT ${o} ${N}`))).toBe(false);
+  }, 120000);
+});
+
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** `SEARCH <selectors>` on `c`: the msgids of its `search` batch.  Without
+ * `in=` SEARCH reads this server's own store only (no fan-out). */
+async function searchIds(c: RawSocketClient, selectors: string): Promise<string[]> {
+  const start = c.allLines.length;
+  c.send(`SEARCH ${selectors}`);
+  const deadline = Date.now() + 12000;
+  let id: string | undefined;
+  for (;;) {
+    await sleep(150);
+    const lines = c.allLines.slice(start);
+    if (!id) {
+      const open = lines.find((l) => / BATCH \+\S+ search\b/.test(l));
+      if (open) id = / BATCH \+(\S+) /.exec(open)![1];
+    }
+    if (id && lines.some((l) => new RegExp(` BATCH -${reEscape(id!)}\\s*$`).test(l))) break;
+    if (lines.some((l) => / FAIL SEARCH /.test(l)) || Date.now() >= deadline) {
+      throw new Error(`no search batch for ${selectors}:\n${lines.join('\n')}`);
+    }
+  }
+  return c.allLines
+    .slice(start)
+    .filter((l) => l.includes(`batch=${id}`) && / (PRIVMSG|NOTICE) /.test(l))
+    .map((l) => tag(l, 'msgid') ?? '');
+}
+
+/** The value of integer feature `name` on `oper`'s server (GET). */
+async function getInt(oper: RawSocketClient, name: string): Promise<string> {
+  oper.clearRawBuffer();
+  oper.send(`GET ${name}`);
+  const r = await oper.waitForNumeric('284', 5000);
+  const m = new RegExp(`${name}: (\\d+)\\s*$`).exec(r.raw);
+  if (!m) throw new Error(`GET ${name}: no value in ${JSON.stringify(r.raw)}`);
+  return m[1];
+}
+
+describe('a failed REDACT catch-up is retried while the store stays linked (W5 Push F, I-3)', () => {
+  const clients: RawSocketClient[] = [];
+  const holds: RawSocketClient[] = [];
+  const pool: string[] = [];
+  const track = <T extends RawSocketClient>(c: T): T => { clients.push(c); return c; };
+  const SCAPS = [...CH_CAPS, 'soju.im/search'];
+
+  afterAll(async () => {
+    for (const c of holds) { try { await bouncerDisableHold(c); } catch { /* */ } }
+    for (const c of clients) { try { c.send('QUIT'); c.close(); } catch { /* */ } }
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+  });
+
+  it('the hub applies a REDACT it missed during a split, without another relink, after its relink catch-up timed out', async () => {
+    const chan = uniqueChannel('rdr');
+    const text = `rdr-secret-${uniqueId()}`;
+    // A member on each side: the row reaches both stores.  REDACT needs an account.
+    const w = track(await authed(LEAF, 'rrw', pool, undefined, SCAPS));
+    holds.push(w);
+    const h = track(await authed(HUB, 'rrh', pool, undefined, SCAPS));
+    holds.push(h);
+    w.send(`JOIN ${chan}`); await w.waitForJoin(chan);
+    h.send(`JOIN ${chan}`); await h.waitForJoin(chan);
+    await sleep(800);
+    const m = await sayBed(w, chan, text);
+    await sleep(1000);
+    expect(await searchIds(h, `text=${text}`), 'the hub holds the row').toEqual([m]);
+
+    const opHub = track(await operOn(HUB));
+    const prior = await getInt(opHub, 'CHATHISTORY_TIMEOUT');
+    await splitLeaf(opHub);
+    let linked = false;
+    try {
+      // The leaf's member redacts during the split: the hub never sees it.
+      w.send(`REDACT ${chan} ${m} :while the hub was away`);
+      await w.waitForLine(new RegExp(`${reEscape(` REDACT ${chan} ${m}`)}|FAIL REDACT`), 12000);
+      // The hub's catch-up of the leaf at the relink times out at once.
+      opHub.send('SET CHATHISTORY_TIMEOUT 0');
+      await sleep(500);
+      await healLeaf(opHub);
+      linked = true;
+      await sleep(8000);   // the leaf's EB and CH A S, the hub's CH Q D, its timeout
+    } finally {
+      opHub.send(`SET CHATHISTORY_TIMEOUT ${prior}`);
+      if (!linked) await healLeaf(opHub);
+    }
+    expect(await getInt(opHub, 'CHATHISTORY_TIMEOUT'), 'restored').toBe(prior);
+
+    // The relink's catch-up failed: the hub still finds the text.
+    expect(await searchIds(h, `text=${text}`), 'premise: the catch-up at the relink did not apply it').toEqual([m]);
+
+    // The retry (first after 30 s, while the leaf stays linked) applies it.
+    const t0 = Date.now();
+    let hits = await searchIds(h, `text=${text}`);
+    while (hits.length > 0 && Date.now() - t0 < 60_000) {
+      await sleep(3000);
+      hits = await searchIds(h, `text=${text}`);
+    }
+    expect(hits, 'the hub applied the REDACT within the first retry interval plus slack').toEqual([]);
+    expect(await waitLink(opHub, 'leaf.fractalrealities.net', true, 5000), 'no relink was needed: the leaf stayed linked').toBe(true);
+  }, 240_000);
 });

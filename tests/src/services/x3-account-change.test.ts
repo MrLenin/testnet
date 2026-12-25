@@ -147,6 +147,8 @@ describe('X3 follows the ircd account changes', () => {
         resourceType: 'USER', operationType: 'UPDATE', resourcePath: `users/${thirdId}`,
         representation: JSON.stringify({ enabled: false }),
         username: THIRD, realmId: REALM, realmName: REALM, time: Date.now(),
+        // every event the SPI sends has an id, and one without is refused (400)
+        id: `acc-change-${Date.now()}`,
       });
       expect(status, 'ircd webhook accepted the event').toBeLessThan(300);
 

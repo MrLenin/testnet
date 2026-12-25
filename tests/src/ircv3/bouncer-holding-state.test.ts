@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import {
   RawSocketClient,
   uniqueNick,
@@ -9,6 +9,7 @@ import {
   bouncerDisableHold,
   disconnectAbruptly,
   createOperClient,
+  resetPoolAccount,
 } from '../helpers/index.js';
 import { runCheck } from '../helpers/check-parser.js';
 
@@ -23,7 +24,7 @@ import { runCheck } from '../helpers/check-parser.js';
  */
 describe('Bouncer HOLDING state via /CHECK -b', () => {
   const clients: RawSocketClient[] = [];
-  const poolAccounts: string[] = [];
+  const poolAccounts: { account: string; password: string }[] = [];
 
   afterEach(async () => {
     for (const client of clients) {
@@ -31,7 +32,24 @@ describe('Bouncer HOLDING state via /CHECK -b', () => {
       try { client.close(); } catch { /* ignore */ }
     }
     clients.length = 0;
-    for (const account of poolAccounts) {
+  });
+
+  afterAll(async () => {
+    // The abrupt disconnect below leaves the account's session HELD
+    // under its ghost's old nick -- the afterEach loop above can't
+    // reach it, because the disconnected client is spliced out of
+    // `clients` before cleanup runs (see the test body).  Reconnecting
+    // via SASL auto-resumes that ghost; resetPoolAccount rides that
+    // reconnect to turn hold off and QUIT cleanly, so the account goes
+    // back to the pool with no ghost left behind for the next test's
+    // login to revive.  Best-effort: caught and logged, never thrown,
+    // so a failure here never masks the test's own result.
+    for (const { account, password } of poolAccounts) {
+      try {
+        await resetPoolAccount(account, password);
+      } catch (err) {
+        console.warn(`[bouncer-holding-state] pool account reset failed for ${account}: ${err}`);
+      }
       releaseTestAccount(account);
     }
     poolAccounts.length = 0;
@@ -39,7 +57,7 @@ describe('Bouncer HOLDING state via /CHECK -b', () => {
 
   it('/CHECK -b after abrupt disconnect: ghost still reports as primary', async () => {
     const account = await getTestAccount();
-    poolAccounts.push(account.account);
+    poolAccounts.push({ account: account.account, password: account.password });
     const nick = uniqueNick('hld');
 
     const { client } = await createSaslBouncerClient(

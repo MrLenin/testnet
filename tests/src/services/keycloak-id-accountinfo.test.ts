@@ -5,14 +5,19 @@
  * owner passes the same gate as staff and saw it too until 2026-10-22
  * (deferred-items C10; the plan said opers).
  *
+ * Keycloak mode: the handle is auto-created after X3's look-up of the hub's
+ * stamp, so the first login polls for the binding.  Cleanup: the X3 handle
+ * (REBIND *, OUNREGISTER FORCE) and the Keycloak user.
+ *
  * GATED behind KC_ID_BIND=1: needs nefarious from fix/wire-keycloak-id and
  * x3 from feature/keycloak-id-binding.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { createRawSocketClient } from '../helpers/index.js';
+import { createRawSocketClient, RawSocketClient, waitForCondition } from '../helpers/index.js';
 import { authenticateSaslPlain } from '../helpers/sasl';
 import { createOperClient, NICKSERV_NICK, OPSERV_NICK } from '../helpers/x3-client';
 import { getKeycloakAdminToken } from '../helpers/keycloak-sync';
+import { ensureRebindBound, removeX3Handle } from '../helpers/x3-keycloak';
 
 const GATED = process.env.KC_ID_BIND !== '1';
 const KC = process.env.KEYCLOAK_URL || 'http://localhost:8080';
@@ -48,7 +53,19 @@ async function kcDelete(): Promise<void> {
   if (id) await kc(`/users/${id}`, { method: 'DELETE' });
 }
 
-/** Log in by SASL PLAIN once, so the handle exists and has adopted its id, then disconnect. */
+/** X3's view of who a client is: the account name, or '' when X3 has no binding. */
+async function boundAccount(c: RawSocketClient): Promise<string> {
+  c.clearRawBuffer();
+  c.send(`PRIVMSG ${NICKSERV_NICK} :ACCOUNTINFO`);
+  const line = await c.waitForLine(/Account Information for|must be authenticated/, 8000).catch(() => '');
+  return /Account Information for \x02?([^\x02\s]+)/.exec(line)?.[1] ?? '';
+}
+
+/**
+ * Log in by SASL PLAIN once and wait until X3 has bound the client: in
+ * Keycloak mode X3 looks the hub's stamp up in Keycloak and auto-creates the
+ * handle bound to the user's id a moment after the login.  Then disconnect.
+ */
 async function loginOnce(nick: string): Promise<void> {
   const c = await createRawSocketClient();
   try {
@@ -59,6 +76,10 @@ async function loginOnce(nick: string): Promise<void> {
     c.capEnd();
     c.register(nick);
     await c.waitForNumeric('001', 15000);
+    await waitForCondition(async () => (await boundAccount(c)) === NAME, {
+      timeoutMs: 15_000, pollIntervalMs: 500,
+      description: 'X3 auto-created the handle after its Keycloak look-up and bound the login',
+    });
   } finally {
     c.close();
   }
@@ -85,8 +106,20 @@ describe('ACCOUNTINFO shows the bound Keycloak id', () => {
 
   afterAll(async () => {
     if (GATED) return;
-    await kcDelete();
-  });
+    try {
+      const op = await createOperClient();
+      try {
+        const god = (await op.serviceCmd(OPSERV_NICK, 'GOD ON')).join('\n');
+        expect(god, 'GOD ON').toMatch(/Security override has been enabled|already have security override enabled/);
+        await ensureRebindBound(op);
+        await removeX3Handle(op, NAME);
+      } finally {
+        op.close();
+      }
+    } finally {
+      await kcDelete();
+    }
+  }, 90_000);
 
   it.skipIf(GATED)('an oper sees the id an account is bound to', async () => {
     await loginOnce(`inf${tag}a`);

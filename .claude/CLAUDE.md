@@ -30,10 +30,16 @@ Submodule basics:
 ```bash
 git submodule update --init --recursive          # initial checkout
 git submodule update --remote --merge            # update one or all to latest remote
-cd nefarious && git checkout -b feature-branch   # work in a submodule
-# commit + push inside the submodule
-cd .. && git add nefarious && git commit         # parent records the new submodule pointer
+cd .. && git add nefarious && git commit         # parent records the new submodule pointer (pushed commits only)
 ```
+
+### Fork branch workflow (nefarious) — one branch
+
+- **`ircv3.2-upgrade` on evilnet is the only fork branch** (prod builds from it). `ircv3.2-hardening`, `bed-deploy` and MrLenin's `ircv3.2-*` copies were deleted 2026-10-24. Never check `ircv3.2-upgrade` out anywhere.
+- **Each change:** its own branch and worktree off the tip — `git -C nefarious worktree add -b fix/<name> <scratchpad>/<dir> upstream/ircv3.2-upgrade`. Local commits per task are fine.
+- **Ship (only on the user's go):** `git fetch upstream`, rebase the change branch onto `upstream/ircv3.2-upgrade`, re-test, `git push upstream fix/<name>:ircv3.2-upgrade` (fast-forward, one push, evilnet only). Then remove the worktree and the branch.
+- **Bed:** the `nefarious/` checkout sits on a **detached HEAD** at the commit under test (`git -C nefarious checkout --detach <sha>`): the tip, a change branch, or a throwaway merge of several change branches made fresh from the tip. Never uncommitted diffs, never a bed branch. Rebuild both images (`scripts/dc.sh -l build nefarious nefarious2`).
+- PR branches for evilnet `master` live on MrLenin (`origin`), one subject per PR, never stacked.
 
 ## Build & run
 

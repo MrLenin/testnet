@@ -13,6 +13,11 @@ node_modules/
 # Core dumps
 nefcores/
 nefcores2/
+nefcores3/
+nefcores4/
+nefcores5/
+nefcores6/
+nefcores7/
 x3cores/
 *.core
 
@@ -32,3 +37,6 @@ backups/
 .superpowers/
 tests/tests/leak-soak-results/
 data/.x3_admin_created_*
+
+# The deferred-items register and its derivatives are kept locally only.
+.claude/para/areas/deferred-*

@@ -24,6 +24,7 @@ Feature flags are configured in the `features {}` block of the IRCd config file.
 |---------|---------|-------------|
 | `FEAT_MSGID` | TRUE | Generate unique message IDs for all messages |
 | `FEAT_SERVERTIME` | TRUE | Add server-time tags to messages |
+| `FEAT_CLIENTTAGDENY` | "" | `message-tags` client-only tag deny list, e.g. `"CLIENTTAGDENY" = "*,-draft/react,-draft/reply";`. Entries are written in spec form (no leading `+`, matching the 005); a leading `+` is also accepted on an entry and dropped before the 005 advertises it, whether the value came from this `Features {}` block or a runtime `SET` -- both go through the same sanitiser, at boot and on every REHASH. `*` denies all client-only tags; `-name` (or `-+name`) exempts one; `name/*` is a prefix wildcard -- a fork extension, not spec: a strict spec client reads `draft/*` in the 005 as a literal tag name, not a pattern; exemptions win over denials. Comparisons ignore any `=value` the tag carries. A list too long for one 005 line (about 400 bytes, depending on the server name) is still enforced but is not advertised; the server logs that it skipped it |
 
 ### Capability Features
 
@@ -54,7 +55,8 @@ Feature flags are configured in the `features {}` block of the IRCd config file.
 | `FEAT_CAP_draft_account_registration` | TRUE | Enable `draft/account-registration` capability |
 | `FEAT_REGISTER_SERVER` | "*" | Target server for REGISTER command routing (use `*` for auto-detect services) |
 | `FEAT_CAP_read_marker` | TRUE | Enable `draft/read-marker` capability |
-| `FEAT_CAP_channel_rename` | TRUE | Enable `draft/channel-rename` capability |
+| `FEAT_RENAME` | TRUE | Channel rename, one switch: advertises `draft/channel-rename`, and only while it is on may a local client issue `RENAME`. Off, `RENAME` is answered `FAIL RENAME CANNOT_RENAME <channel> :Channel rename is disabled on this server`, and a registered channel's request still waiting on services is denied the same way when the approval arrives. Only the issuing server refuses: a rename from a peer is applied whatever this says. Switching it sends CAP NEW/DEL of `draft/channel-rename`, then of `evilnet.github.io/channel-relocate` when whether that is offered changes. `CAP_draft_channel_rename` is a deprecated alias of it (a `SET` of the old name answers `Feature deprecated, use RENAME`) |
+| `FEAT_RENAME_CONSENT` | FALSE | Relocation mode (spec `docs/specs/channel-relocate.md`), a sub-flag of `RENAME`: it does nothing while `RENAME` is off. With `RENAME` on it also advertises `evilnet.github.io/channel-relocate` and the ISUPPORT token `RELOCATE=<RELOCATE_GRACE>` (a REHASH that turns either flag off takes the token away). `CAP_evilnet_channel_relocate` is obsolete: accepted, and nothing reads it. Both old names are removed once neither the bed's configs nor Afternet's set them, and no earlier than the ship after the one that brought `RENAME` |
 | `FEAT_CAP_metadata` | TRUE | Enable `draft/metadata-2` capability |
 | `FEAT_CAP_draft_webpush` | FALSE | Enable `draft/webpush` capability (the bed and prod set it TRUE; the cap value carries `vapid=<key>` only once a key is provisioned) |
 
@@ -84,8 +86,15 @@ ISUPPORT tokens.
 | `FEAT_WEBPUSH_NOTIFY` | TRUE | Send pushes at all (PM/NOTICE to held sessions, highlights, read-marker relays) |
 | `FEAT_WEBPUSH_COOLDOWN` | 60 | Seconds between pushes for one (account, sender or channel); read-marker relays use a fixed 3 s coalescing window instead |
 | `FEAT_WEBPUSH_HIGHLIGHTS` | TRUE | Push channel messages that mention a held member |
-| `FEAT_WEBPUSH_EXPIRE` | 15552000 | Seconds a subscription may go without a re-REGISTER before the hourly sweep removes it (180 days; 0 disables). The arming time replicates with the record (`WP R`/`WP B`) and the sweep broadcasts `WP U`, so all servers age it from the same instant |
+| `FEAT_WEBPUSH_EXPIRE` | 0 | Seconds a subscription is kept after its last `WEBPUSH REGISTER`; 0 (the default since fork 19eadfde, 2026-12-16) = never: no sweep, and nothing is refused for its age. Above 0: at start-up and every hour each server removes its OWN copy of a subscription armed at least that long ago, by its own clock, and tells no other server; a subscription a peer sends (`WP R`/`WP B`) that is already that old here is not taken; a record with no arming time is never swept. Turn it on only once the clients in use send `WEBPUSH REGISTER` at every login (a client that registers once loses a working subscription that many seconds later, unannounced), and use one value on every server: a server with a shorter one stops pushing to a subscription the others still hold |
 | `FEAT_WEBPUSH_MAX_REGISTRATIONS` | 10 | Endpoints one account may hold; the next `REGISTER` gets `FAIL WEBPUSH MAX_REGISTRATIONS`; re-registering a held endpoint never counts (0 = unlimited) |
+| `FEAT_CAP_evilnet_webpush_manage` | TRUE | Sub-flag of `CAP_draft_webpush` (does nothing while that is FALSE or the server has no push transport). Offers the `evilnet.github.io/webpush-manage` capability and, to a connection that holds it, enables three subcommands the draft does not define: `WEBPUSH LIST` (one `:<server> WEBPUSH LIST <id> <armed> <endpoint>` per subscription of the account, then `:<server> WEBPUSH LIST *`), `WEBPUSH UNREGISTER <id>` and `WEBPUSH UNREGISTER *`. `<id>` is 16 hex digits, the same on every server; `<armed>` is the unix second of the last REGISTER (0 when the record carries none); an endpoint too long for the line shows as `*`. Without the capability, LIST is an unknown subcommand and UNREGISTER's parameter is an endpoint, as the draft defines. One setting for the capability and the subcommands; both go once the specification defines these operations |
+
+A removed subscription stays removed, whatever `WEBPUSH_EXPIRE` is: a `WEBPUSH UNREGISTER` (of an endpoint, an id or `*`) and a push service's
+answer that a subscription is gone leave a removal marker (account, subscription id, second of the removal) on every fork server the
+removal reaches (`WP U … <removed>`). A server that missed it still holds the subscription and sends it when it links again; a server
+holding the marker takes no subscription whose last REGISTER is not later than the removal, does not pass it on, and tells the sender,
+which drops its copy. A REGISTER made after the removal is newer and is taken.
 
 Per-account client-settable metadata: `draft/webpush/payload` = `full` (default) / `route` / `ping`;
 `draft/webpush/mute` = `target:until;…` (`*` global, `0` or negative indefinite; names compare with
@@ -208,30 +217,38 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_CHATHISTORY_MAX` | 100 | Maximum messages returned per request |
+| `FEAT_CHATHISTORY_MAX` | 100 | Maximum messages returned per request. Above 500 (`MAX_FED_MESSAGES`, the peer rows one federated request keeps), a federated page whose peers send more than 500 rows is answered partial |
 | `FEAT_CHATHISTORY_DB` | "history" | RocksDB directory path (chathistory + ml_content + presence CFs) |
 | `FEAT_CHATHISTORY_RETENTION` | 7 | Days to keep messages (0 = disable purge) |
-| `FEAT_CHATHISTORY_PRIVATE` | FALSE | Enable private message (DM) history |
+| `FEAT_CHATHISTORY_PRIVATE` | TRUE | Enable private message (DM) history; with it on, every `CHATHISTORY TARGETS` asks the storage peers (a conversation is stored only where one of its parties had a connection) |
 | `FEAT_CHATHISTORY_PRIVATE_CONSENT` | 2 | PM consent mode (0=global, 1=single-party, 2=multi-party) |
+| `FEAT_EPHEMERAL_HISTORY_BYTES` | 65536 | Bytes of private-message history ONE CONNECTION may keep in this server's memory (oldest out first; 0 = none). Kept in no store, sent to no server, gone when the connection ends (its exit, or a held session's socket closing). Two kinds: the conversation of two users who both have no account, each party's connection keeping its own copy; and a private message whose recipient silences the sender (PRIVMSG, NOTICE, a reaction TAGMSG, a multiline batch), which is answered as delivered and kept for the SENDING connection alone, so that connection's `CHATHISTORY` pages and `TARGETS` show it like a stored one and nobody else's do (not the recipient, not the sender's other devices, not a later connection) |
 | `FEAT_CHATHISTORY_ADVERTISE_PM` | FALSE | Include `pm=` in capability value |
 | `FEAT_CHATHISTORY_PM_NOTICE` | FALSE | Send policy notice on connect |
-| `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S chathistory queries to other servers |
+| `FEAT_CHATHISTORY_FEDERATION` | TRUE | Enable S2S chathistory queries to other servers. Off while a storage peer is linked, a page (or TARGETS, or a bouncer catch-up leg) that would have asked it is answered locally, `evilnet.github.io/chathistory-partial` with no end tag (W5 Push F) |
+| `FEAT_CHATHISTORY_FED_CHILDREN` | TRUE | A federated channel page asks the stores that advertise `K` for the context children (reactions, REDACTs) of its own rows whose `[row, now]` this server did not receive (`CH Q K`, W5 Task 14), and this server's `CH A S` carries `K`. FALSE stops the requests and drops `K` from the ad at the next link; the server still answers requests. An operator off switch. Off reopens on that server the gap the request closes: since W5 Task 13 a store holds a reaction only if it had a member there, so a reaction said on another store while this one had none, to a row only this one holds, never reaches its pages. |
+| `FEAT_CHATHISTORY_REQUIRE_AUTH` | FALSE | With it on, a channel with no authenticated member that is not `+H` stores nothing. Since W5 Task 13 it is part of the one storage gate every channel row passes -- messages, reactions (`TAGMSG`), multiline batches and every channel event (JOIN, PART, MODE, TOPIC, KICK, QUIT, NICK) -- and of the receive windows: a window is open only while the rule lets the channel store, so a span it refused is never answered locally as complete. A `SET` re-decides every channel's window in one batch (INFO `history: CHATHISTORY_REQUIRE_AUTH changed: ...`). It should match on every storage server; a mismatch is safe (the server with it on refuses rows a peer keeps, and its windows send those spans to the peers). Afternet runs it on. |
 | `FEAT_CHATHISTORY_TIMEOUT` | 5 | Seconds to wait for S2S federation responses |
 | `FEAT_CHATHISTORY_STORE` | TRUE | Actually store messages locally to RocksDB |
 | `FEAT_CHATHISTORY_WRITE_FORWARD` | TRUE | Forward writes to storage servers (Phase 4 federation) |
 | `FEAT_CHATHISTORY_STORE_REGISTERED` | TRUE | Store history for registered channels even on non-storage servers |
 | `FEAT_CHATHISTORY_STRICT_TIMESTAMPS` | FALSE | Reject messages with timestamps older than retention period |
-| `FEAT_CHATHISTORY_HIGH_WATERMARK` | 85 | Storage usage % to trigger eviction |
-| `FEAT_CHATHISTORY_LOW_WATERMARK` | 75 | Storage usage % target after eviction |
-| `FEAT_CHATHISTORY_MAINTENANCE_INTERVAL` | 300 | Seconds between maintenance cycles |
-| `FEAT_CHATHISTORY_EVICT_BATCH_SIZE` | 1000 | Max entries to evict per maintenance cycle |
+| `FEAT_CHATHISTORY_TRIM_SLICE_MS` | 15 | Main-loop ms one retention/eviction slice may take (clamped 1..1000); resets the `max slice` STATS figure when changed |
+| `FEAT_CHATHISTORY_PRESENCE_SYNC_SLICE` | 2000 | Strict presence's link-time sync (every stored account window sent as PN lines to a fork peer at its END_OF_BURST): lines per slice, one slice a second, whole records (values below 1 count as 1). A slice also stops while the link's sendq is over half its limit; no line ceiling (the pre-W5 one-pass walk stopped at 20 000 lines and never synced the accounts sorting after the cut). A relink restarts the sync; `burst-synced N interval(s) to S in M slice(s)` in the SYSTEM log at the end |
+| `FEAT_HISTORY_MAP_SIZE_MB` | 1024 | The store's logical size cap in MB (0 = no cap); a REAL cap enforced by the trim engine (see "Storage Watermarks" below) |
+| `FEAT_CHATHISTORY_HIGH_WATERMARK` | 85 | % of the cap (`HISTORY_MAP_SIZE_MB`) that starts eviction |
+| `FEAT_CHATHISTORY_LOW_WATERMARK` | 75 | % of the cap eviction drains to |
+| `FEAT_CHATHISTORY_USER_QUOTA` | TRUE | Gate the per-owner share step of eviction (off = oldest-overall only, no owner fairness) |
+| `FEAT_CHATHISTORY_USER_QUOTA_PCT` | 10 | An owner's share of the cap (1..99%); over it, that owner's own oldest rows evict first |
+| `FEAT_CHATHISTORY_MAINTENANCE_INTERVAL` | 300 | Seconds between maintenance cycles (floor 60); also the pass-start tick when no slice backlog remains |
+| `FEAT_CHATHISTORY_EVICT_BATCH_SIZE` | 1000 | **Unused** — a pre-2026-11 row-count eviction batch; the current trim engine is governed entirely by `CHATHISTORY_TRIM_SLICE_MS`'s time budget. Kept only for config compatibility |
 | `FEAT_CHATHISTORY_DB_AUTOGROW` | TRUE | Legacy libmdbx-era flag; ignored under RocksDB (kept for config compatibility) |
 | `FEAT_CHATHISTORY_DB_NOSYNC` | TRUE | Defer fsync on the chathistory CF; flushes happen via the periodic sync interval below |
 | `FEAT_CHATHISTORY_DB_SYNC_INTERVAL` | 10 | Seconds between periodic WAL syncs when nosync is enabled |
 
 **Storage vs CAP Decoupling**: `FEAT_CAP_draft_chathistory` controls whether the server advertises and handles the `draft/chathistory` capability for clients. `FEAT_CHATHISTORY_STORE` controls whether the server actually stores messages locally. Setting `STORE=FALSE` with `CAP=TRUE` creates a "relay server" that can handle chathistory queries by forwarding them to storage servers via federation, without storing messages itself. This is useful for leaf servers that want to offer chathistory to clients without the storage overhead.
 
-**Retention Purge**: Messages older than `CHATHISTORY_RETENTION` days are automatically deleted via an hourly timer (`history_purge_callback`). Set to 0 to disable automatic purging.
+**Retention Purge**: Messages older than `CHATHISTORY_RETENTION` days are aged out by walking a persistent time index (`by_time`, globally ordered by timestamp — not a scan of the messages store) in budgeted main-loop slices, through the same one-delete-per-row path eviction uses. Each slice takes at most `CHATHISTORY_TRIM_SLICE_MS` ms (default 15, clamped 1..1000) of main-loop time; while a backlog remains the slice timer re-arms every second (ircd timers have whole-second resolution — a large backlog drains over minutes, never in one blocking pass), and with nothing left to do the next pass starts at the regular `CHATHISTORY_MAINTENANCE_INTERVAL` tick. Lowering `CHATHISTORY_RETENTION` kicks a pass immediately instead of waiting for that tick. Set `CHATHISTORY_RETENTION` to 0 to disable age-out entirely. (Replaces the pre-2026-11 `history_purge_old`, a full scan of the messages column family every maintenance tick that stalled the main loop for roughly 12-21 seconds per pass once the store held a few hundred MB — see the chathistory-trim plan and the deferred-items register.)
 
 **Retention advertisement** (fork extension): storage servers advertise `evilnet/CHATHISTORYRETENTION=<seconds>` (days × 86400) in ISUPPORT next to the spec's `CHATHISTORY=<limit>` (vendor-prefixed, as IRCv3 does with `draft/ICON`), so clients can stop paging past the horizon. Hint only; requests past it are still answered. Re-announced through `draft/extended-isupport` when the value or `CHATHISTORY_STORE` changes. See `docs/features/chathistory.md`.
 
@@ -243,10 +260,14 @@ AB MK <numeric> SSLCLIEXP :<timestamp>
 
 (Under libmdbx this was wired through `MDBX_SAFE_NOSYNC` + a periodic sync timer; under RocksDB the equivalent is `Options::manual_wal_flush + bytes_per_sync` driven by our own timer. Same observable behaviour from a deployment standpoint.)
 
-**Storage Watermarks**: The watermark system prevents unbounded storage growth:
-- When storage exceeds `HIGH_WATERMARK` (85%), eviction starts
-- Oldest entries are evicted until usage drops to `LOW_WATERMARK` (75%)
-- `EVICT_BATCH_SIZE` limits entries evicted per maintenance cycle to prevent blocking
+**Storage Watermarks**: `HISTORY_MAP_SIZE_MB` (default 1024 MB; 0 = no cap) is now a REAL logical cap as of this deploy — earlier builds parsed the feature but RocksDB silently ignored it, so there was no effective size-based eviction. The cap is measured in LOGICAL bytes, not raw disk: the trim engine accounts each row's messages key+value, its multiline blob (if any) and its two index rows (`by_time`/`by_owner`) plus a fixed 48-byte overhead — it does **not** count the `msgid_index`, `reply_index`, `redact_index` or paste rows, SST block/index overhead, or live tombstones, so actual disk usage can run an estimated **1.3-2x** the configured cap. Size `HISTORY_MAP_SIZE_MB` against free disk with that multiplier in mind.
+
+- Eviction starts once the logical total is strictly above `CHATHISTORY_HIGH_WATERMARK`% of the cap (default 85%) and drains to at most `CHATHISTORY_LOW_WATERMARK`% (default 75%).
+- While `CHATHISTORY_USER_QUOTA` is TRUE (default), any owner holding more than `CHATHISTORY_USER_QUOTA_PCT`% of the cap (default 10%) has **its own oldest rows** evicted first, so a flooder or heavy talker only displaces their own history — never anyone else's. The owner bucket `-` (no derivable owner) is never share-trimmed. The share applies only once the store is at the cap; below it nobody is trimmed for holding a large share.
+- Once nobody is over their share, the **oldest rows overall** are evicted next, regardless of owner.
+- Both steps run in the same budgeted, resumable main-loop slices as retention age-out above — never a blocking batch.
+- `CHATHISTORY_EVICT_BATCH_SIZE` is **unused**: see the table above.
+- Per-owner eviction gaps (a flooder's own oldest rows trimmed at the cap) are invisible to clients — no gap marker is sent, and the server's federation-advertised retention window does not change for them. Only an oldest-overall drain moves the server's real cutoff inside its advertised retention, which the server then advertises truthfully over `CH A S`/`CH A R` (see the retention advertisement paragraph above); evicting one over-share owner's oldest rows does not.
 
 **PM Consent Modes** (CHATHISTORY_PRIVATE_CONSENT):
 - **0 = Global**: All PMs stored unless either party explicitly opts out via `METADATA * SET chathistory.pm * :0`
@@ -275,9 +296,9 @@ value (the older `limit=…,pm=…` form no longer exists); see the ISUPPORT tok
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `FEAT_METADATA_MAX_KEYS` | 20 | Per-target key limit enforced on SET |
-| `FEAT_METADATA_MAX_VALUE_BYTES` | 300 | Per-value size limit (bounded by the 512-byte IRC line) |
-| `FEAT_METADATA_MAX_SUBS` | 50 | Per-client subscription limit (SUB) |
+| `FEAT_METADATA_MAX_KEYS` | 20 | Per-target limit on a target's own keys, enforced on SET at the server where the write is made. Mode-synced keys (`umode.*`, `chathistory.nostorage`, `chathistory.pm`), IRCv3 registry keys (user: avatar bot color display-name homepage pronouns status; channel: avatar display-name) and `draft/persistence/` keys do not count. A peer's row is applied whatever this says (a ceiling of 4x, never under 80, only stops a runaway peer). `draft/metadata-2`'s `max-keys` advertises this plus the 14 exempt keys a client may set on itself (34 by default) |
+| `FEAT_METADATA_MAX_VALUE_BYTES` | 300 | Per-value size limit (bounded by the 512-byte IRC line), enforced at the writing server; a peer's row is applied up to 1023 bytes, our value buffer (`METADATA_VALUE_LEN`; our buffer size, not a spec limit). Advertised as `max-value-bytes` |
+| `FEAT_METADATA_MAX_SUBS` | 50 | Per-client subscription limit (SUB). Advertised as `max-subs` (the CAP value follows these three settings at runtime) |
 | `FEAT_METADATA_RATE_LIMIT` | 10 | Per-client METADATA command rate limit |
 | `FEAT_METADATA_BURST` | TRUE | Send metadata during netburst to IRCv3-aware tree/legacy peers (CRDT peers receive the doc via CR F instead) |
 | `FEAT_METADATA_DB` | "metadata" | RocksDB directory path for the metadata CF |
@@ -336,6 +357,25 @@ cherry-pick. Application-level zstd (above) owns metadata value compression.
 
 **Persistence**: `last_present` is served **virtually** from live bouncer/presence state; the reserved metadata key of the same name is a legacy TTL-tier row whose store writer (`account_conn.c`) is dead code — do not rely on the CF row. (Network-wide `last_present` is a separate deferred track.)
 
+### Bouncer Sessions and +Z (Nefarious)
+
+The settings the 2026-12-16 fork landing (tip 19eadfde) added or changed, and the hold settings, which the fork's own
+`doc/readme.features` does not list yet. The session model itself is in the `bouncer-architecture` skill.
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_BOUNCER_REQUIRE_TLS` | TRUE | Bouncer sessions take TLS connections only. A connection counts as TLS when it has user mode +z (a TLS listener, STARTTLS, or a WEBIRC gateway passing `secure` from a WebIRC block with `enableoptions`); a TLS-terminating proxy that does not pass the flag makes its clients plaintext, for this and for +Z. A plaintext login is never refused for it: it registers as an ordinary client in no session. If the account has a session (held or live, on any server) it stays beside it under a nick of its own, outside the session's channels, without replay, and its JOIN/PART change no persistence profile. It is told once per connection by `NOTE BOUNCER TLS_REQUIRED`. Turning hold on from a plaintext connection (`MODE +b`, `BOUNCER SET HOLD on`, `PERSISTENCE SET ON`), `BOUNCER TOKEN` and `BOUNCER RESUME` answer `TLS_REQUIRED`; the other BOUNCER and PERSISTENCE subcommands still work there. Each server's own setting, not sent to the others: set it the same everywhere (a server with it FALSE, or one release older, still lets its plaintext logins into a session held anywhere) |
+| `FEAT_BOUNCER_SESSION_HOLD` | 14400 | Base hold, in seconds, of a session whose last connection dropped. The hold a session gets is the EARNED one: base + base/4 per connection of the session + 1 h per full 24 h attached, capped at `BOUNCER_MAX_HOLD`. A connection is the login that made the session, every resume from a hold, and every device that attaches to it or joins it by turning hold on, counted on the server it lands on. `BOUNCER INFO` shows `connects=` and `hold_time=`; for a live session `hold_time=` is the hold it would get if its primary dropped now, the time attached so far included (the same on every fork server since fork c00f5cc0: the primary's server states when its socket attached, `BX U ta=`'s second word; a server one release older shows the attached time as of the last hold, promotion or link burst) |
+| `FEAT_BOUNCER_MAX_HOLD` | 1209600 | Cap of the earned hold (14 days) |
+| `FEAT_BOUNCER_HOLD_DECAY_PERCENT` | 50 | While a session is held and idle: after this share of the earned hold, what is left halves per quarter of it, never below the base |
+| `FEAT_CHMODE_Z_STRICT` | TRUE | With it, +Z cannot be set while a plaintext user the channel can see is in it, and the +A/+U keys do not get a plaintext user past +Z. A session's plaintext DEVICE (in no NAMES or WHO) never holds +Z back: +Z is judged per connection, and the device leaves the channel when +Z is set, with or without this setting. A server one release older refuses that +Z from its own users and takes no device out |
+
+### SASL positive login cache (IRCd)
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `FEAT_SASL_POSCACHE_TTL` | 300 | With `SASL_LOCAL`, seconds this server remembers that Keycloak accepted a name and password: a PLAIN login with the same pair inside that time is answered from the cache and Keycloak is not asked (0 = no cache). PLAIN only, in memory, as a keyed hash, and only when Keycloak's answer carried the user's id. Meant to run WITH the Keycloak webhook (which drops an account's entries on every server when a credential changes or the account is deleted or disabled) or with a short TTL: with neither, a changed or removed password keeps logging in here until its entry expires. A login answered from the cache proves no Keycloak id: a bouncer session adopts none from it |
+
 ### P10 Protocol Features
 
 | Feature | Default | Description |
@@ -343,6 +383,8 @@ cherry-pick. Application-level zstd (above) owns metadata value compression.
 | `FEAT_P10_MESSAGE_TAGS` | FALSE | Enable message tags in P10 S2S protocol |
 
 **P10 Message Tags**: When enabled, Nefarious includes IRCv3 message tags (msgid, time, etc.) in P10 server-to-server messages. This allows services like X3 to receive and process message metadata. Disabled by default for compatibility with older P10 implementations.
+
+**SERVER flags tied to it (fork `e3b85a34`)**: a fork server announces the SERVER flag letters `H` (bouncer hold marks) and `K` (the relay rules for two same-nick clients of one bouncer session met across a server that hosts neither) only while `P10_MESSAGE_TAGS` is on; a runtime change takes effect when the link is made again. While any fork server a server knows of announces no `K` (this setting off there, or an older build), that server declines no N between two such clients and the classic collision rules decide (at one nick timestamp both clients end). Keep the setting on, and the same, on every fork server.
 
 ### GitSync Configuration
 
@@ -352,6 +394,7 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 |---------|---------|-------------|
 | `FEAT_GITSYNC_ENABLE` | FALSE | Enable native GitSync functionality |
 | `FEAT_GITSYNC_INTERVAL` | 300 | Sync interval in seconds (`ircd_features.c:F_I(GITSYNC_INTERVAL, 0, 300, 0)`) |
+| `FEAT_GITSYNC_DEADLINE` | 120 | Seconds a whole sync (it runs in a second ircd process, `ircd --gitsync-sync`) may run before it is killed and reported as `Timeout`; used clamped to 30..3600 |
 | `FEAT_GITSYNC_REPOSITORY` | "" | Git repository URL (SSH format) |
 | `FEAT_GITSYNC_BRANCH` | "master" | Git branch to track |
 | `FEAT_GITSYNC_SSH_KEY` | "" | Path to SSH private key for authentication |
@@ -363,7 +406,7 @@ Native git-based configuration distribution using libgit2, replacing the shell-b
 | `FEAT_GITSYNC_HOST_FINGERPRINT` | "" | Known host key fingerprint (TOFU) |
 
 **GitSync Architecture**:
-- Uses libgit2 for native git operations without spawning processes
+- Uses libgit2 for the git operations, in a second ircd process (`ircd --gitsync-sync`; natively on Linux the server's own running image, under valgrind or without `/proc` the ircd file on disk) that the server kills at `FEAT_GITSYNC_DEADLINE`; the server itself never calls libgit2
 - Supports SSH key authentication (from ircd.pem or separate key file)
 - TOFU (Trust On First Use) for host key verification
 - Cert tags allow distributing SSL certificates via git
@@ -526,8 +569,9 @@ features {
     "CHATHISTORY_MAX" = "100";
     "CHATHISTORY_DB" = "history";
     "CHATHISTORY_RETENTION" = "7";
-    "CHATHISTORY_PRIVATE" = "FALSE";
+    "CHATHISTORY_PRIVATE" = "TRUE";    # PM history (the default)
     "CHATHISTORY_FEDERATION" = "TRUE"; # Enable S2S chathistory queries
+    "CHATHISTORY_FED_CHILDREN" = "TRUE"; # Ask K-capable stores for the children of a page's rows
     "CHATHISTORY_TIMEOUT" = "5";       # Seconds to wait for S2S responses
     "CHATHISTORY_STORE" = "TRUE";      # Store messages locally (FALSE = relay-only)
 
@@ -600,15 +644,170 @@ Capabilities are defined in `include/capab.h` and automatically advertised based
 
 X3 configuration is in `x3.conf` or environment variables for Docker.
 
-### Keycloak Integration
+> **Scope note (2026-11-21).** The Keycloak login backend below is X3's
+> `feature/keycloak-backend` branch (from evilnet master; not yet a PR). The later
+> subsections (SASL architecture, session tokens, SCRAM in LMDB, ChanServ Keycloak
+> group sync, LMDB, `cert_autoregister`) describe an earlier X3 Keycloak branch;
+> none of those keys exist in X3 master or in `feature/keycloak-backend`.
 
-| Setting | Environment | Description |
-|---------|-------------|-------------|
-| `keycloak_enable` | `X3_KEYCLOAK_ENABLE` | Enable Keycloak integration |
-| `keycloak_url` | `X3_KEYCLOAK_URL` | Keycloak server URL |
-| `keycloak_realm` | `X3_KEYCLOAK_REALM` | Keycloak realm name |
-| `keycloak_client_id` | `X3_KEYCLOAK_CLIENT_ID` | OAuth client ID |
-| `keycloak_client_secret` | `X3_KEYCLOAK_CLIENT_SECRET` | OAuth client secret |
+### Keycloak Login Backend (X3 `feature/keycloak-backend`)
+
+Logins only. With `keycloak_enable 1`, AUTH, login-on-connect (LOC) and SASL PLAIN
+through X3 are checked by a password grant against a Keycloak realm, in the
+background (X3 never blocks on Keycloak; each call is answered within
+`keycloak_timeout`). X3's stored password hashes are never consulted. Account
+management happens on Keycloak's own pages: the commands that would change it
+answer with an address. SASL EXTERNAL (certificate) logins never reach Keycloak.
+
+All keys live in `"services"` / `"nickserv"`. Build: the vendored client in
+`src/kc/` is built automatically when libcurl, jansson and libcrypto are found;
+`--with-keycloak` makes a missing one an error, `--without-keycloak` leaves it out
+(and then `keycloak_enable 1` makes X3 refuse to start). `keycloak_enable` and
+`ldap_enable` may not both be on (X3 exits naming both). With `keycloak_enable 1`,
+X3 refuses to start (or, on a REHASH, exits) when `keycloak_url`, `keycloak_realm`,
+`keycloak_client_id`, `keycloak_client_secret` or `keycloak_account_url` is empty,
+or `keycloak_max_pending` is 0. `x3.conf.example` on the branch describes every key.
+
+| Setting | Environment | Default | Description |
+|---------|-------------|---------|-------------|
+| `keycloak_enable` | `X3_KEYCLOAK_ENABLE` | `0` | Master switch for the Keycloak backend. |
+| `keycloak_url` | `X3_KEYCLOAK_URL` | (empty; required) | Keycloak base address, no trailing slash (bed: `http://keycloak:8080`). |
+| `keycloak_realm` | `X3_KEYCLOAK_REALM` | (empty; required) | The realm the accounts live in (bed: `testnet`). |
+| `keycloak_client_id` | `X3_KEYCLOAK_CLIENT_ID` | (empty; required) | X3's own confidential client (bed: `x3-services`), not the ircd's. |
+| `keycloak_client_secret` | `X3_KEYCLOAK_CLIENT_SECRET` | (empty; required) | That client's secret; never written to any log. |
+| `keycloak_account_url` | `X3_KEYCLOAK_ACCOUNT_URL` | (empty; required) | The account page the off commands name (passwords, email, lost password). Bed: `http://localhost:8080/realms/testnet/account`. |
+| `keycloak_register_url` | `X3_KEYCLOAK_REGISTER_URL` | (empty) | The address REGISTER and OREGISTER answer with; empty = `keycloak_account_url`. |
+| `keycloak_autocreate` | `X3_KEYCLOAK_AUTOCREATE` | `0` | Create the X3 account at the first successful Keycloak login of a name X3 does not know, or when a fork server announces a login for such a name (X3 looks the name up in Keycloak first). An announced login with no Keycloak id and a non-zero account timestamp (X3's own old stamp) never creates an account. Auto-created accounts store no password hash. |
+| `keycloak_writeback` | `X3_KEYCLOAK_WRITEBACK` | `0` | Let X3 change Keycloak: delete the user (by its stored id) when an oper unregisters the account (OUNREGISTER, MERGE, SEARCH UNREGISTER) or it expires, and write the oper group / level attribute below. A delete is skipped while another X3 account holds the same Keycloak id. X3 never creates a Keycloak user or changes a password or email, whatever this says. |
+| `keycloak_oper_group` | `X3_KEYCLOAK_OPER_GROUP` | (empty) | Group path (leading `/`, bed `/x3-opers`) holding accounts above `keycloak_oper_group_level`. Empty = no membership written. Needs writeback. |
+| `keycloak_oper_group_level` | `X3_KEYCLOAK_OPER_GROUP_LEVEL` | `99` | An account must be above this OpServ level to be put in the group (99 is not in it, 100 is). |
+| `keycloak_field_oslevel` | `X3_KEYCLOAK_FIELD_OSLEVEL` | (empty) | User attribute that receives the OpServ level (bed `x3_opserv_level`); level 0 removes it. Empty = not written. Needs writeback. |
+| `keycloak_timeout` | `X3_KEYCLOAK_TIMEOUT` | `2500` | Every Keycloak call is answered within this many ms (as "unreachable" at the deadline; one limit for a call that makes several requests). Keep it below the ircd's 3 s login timeout. `0` = 10 s. |
+| `keycloak_max_pending` | `X3_KEYCLOAK_MAX_PENDING` | `64` | Requests in flight before new ones are answered "busy". Look-ups for announced logins and deletes beyond the limit wait in two queues instead (look-ups first); together they use at most `max(1, N - max(1, N/4))` slots, so logins keep a quarter. `0` is refused. |
+| `keycloak_fail_source_limit` | (none) | `10` | Not on X3 master yet: X3 branch `feature/kc-client-address`, on by default. Failed password logins (AUTH, login-on-connect, SASL PLAIN relayed from legacy servers) per address (IPv6: per /64) per `keycloak_fail_source_period`; past it X3 refuses that address's logins without asking Keycloak ("Too many failed logins from your address; try again later."). An attempt counts when it is let through; a correct password, or a login that never reached Keycloak (busy), takes it back; one for which Keycloak could not be reached keeps its count, whatever the cause (no answer in time, Keycloak down, a refused client secret). A login with no address, or from an address in `keycloak_fail_shared_sources`, is never limited. `0` = off. The counts are in memory (a restart forgets them). Locking per account is left to Keycloak. |
+| `keycloak_fail_source_period` | (none) | `600` | The window, in seconds, for `keycloak_fail_source_limit`. |
+| `keycloak_fail_shared_sources` | (none) | empty | Not on X3 master yet: X3 branch `feature/kc-client-address`. A list of CIDR ranges or single addresses (at most 64, no host names) that have many unrelated users behind them (IRCCloud, bouncer hosts, carrier NAT). X3's per-address limit on failed Keycloak logins does not apply to logins from these addresses; they go straight to Keycloak. Keep it identical to the `shared-addresses` setting of the Keycloak `irc-brute-force` module (see below); the two are kept in step by hand. A bad entry is logged naming it and the previous list stays in force; so is a value that is not a list (write it in parentheses, even for one entry: a plain string is an error). Every read of the conf logs `keycloak_fail_shared_sources: N entries in force.`. **The list must be in the live conf before the new X3 first starts:** the per-address limit is on by default, a shared address reaches it within minutes, and from then on every login from that address is refused, the admin's included (see Rollout order below). X3 also sends the user's address to Keycloak on AUTH, login-on-connect and SASL PLAIN relayed from legacy servers (header `X-IRC-Client-Address`, see below). |
+| `sasl_announce` | `X3_SASL_ANNOUNCE` | `1` | Send X3's mechanism list (`SASL * * M :PLAIN,EXTERNAL`) to the network once linked and once per batch of servers linking (2 s coalescing). Independent of the account backend (LDAP, Keycloak or neither) and of the build. `0` = never sent; turning it off sends no empty list. |
+| `keycloak_id_reset` | `X3_KC_ID_RESET` | `0` | (From master's account-identity work, not this branch.) A login under a bound name carrying a different Keycloak id: `0` refuse and report (an oper REBINDs), `1` reset the handle's data. |
+
+**Behaviour in Keycloak mode**
+
+- **Binding.** An account is bound to its Keycloak user by id (`kc_id` in x3.db, the
+  22-character compact UUID). Every write goes by that stored id, never by name. An
+  account with no stored id is X3-local: nothing X3 does to it touches Keycloak
+  (opers are told "Account X is not bound to a Keycloak user; only X3 was changed.").
+  `tools/bind-keycloak-ids.py` fills in ids offline before a switch (X3 stopped;
+  report mode first, then `--out`).
+- **Commands off, answering with an address:** REGISTER and OREGISTER
+  (`keycloak_register_url`); PASS, SET/OSET PASSWORD and SET/OSET EMAIL with a value,
+  SEARCH SET of those (`keycloak_account_url`); RESETPASS, AUTHCOOKIE, COOKIE
+  (`keycloak_account_url`). Refused: a user's own UNREGISTER, CHECKPASS, RENAME.
+  Passwords given to off commands are masked in X3's logs.
+- **Bindings.** RESETPASS, AUTHCOOKIE, COOKIE and SET EMAIL exist in Keycloak mode
+  whatever `email_enabled` says (outside Keycloak mode they check `email_enabled`
+  when run). x3.db keeps a service's command bindings and X3 does not bind a module's
+  new commands to a service that has some, so on such a network an oper binds them
+  once: `/msg O3 BIND AuthServ RESETPASS *nickserv.resetpass` (and AUTHCOOKIE, COOKIE).
+- **OpServ levels.** With writeback and a group or attribute set, ACCESS / OSET LEVEL
+  for a bound account changes Keycloak first and X3's level only once Keycloak
+  confirms (during an outage levels cannot change). A promotion writes the attribute
+  then adds the group; a demotion removes the group first. Level changes are audited.
+  One change per account (and per Keycloak user) at a time.
+- **Logins.** Only a wrong password feeds the failed-login policer; disabled,
+  not-set-up, busy and unreachable answers do not. A Keycloak id different from the
+  stored one is refused (or resets, with `keycloak_id_reset 1`). The email from the
+  token is stored at each password login.
+
+**Realm requirements** (what `scripts/setup-keycloak.sh` creates; a realm with no LDAP
+federation behind it, `REALM_NAME=testnet-native SKIP_LDAP_FEDERATION=1`, passed the
+same bed tests 2026-11-21):
+
+- A confidential client for X3 (`x3-services`): client authentication on, direct
+  access grants on, service account on, the `email` client scope among its default
+  scopes (so the id token carries the address).
+- Its service account holds the `realm-management` role `manage-users` and nothing
+  wider (it covers user search/read/update/delete, group-by-path and group
+  membership; measured on Keycloak 26.4.7).
+- On the bed, `x3-services` carries the client attribute `irc.relay` = `true`, so Keycloak believes the address X3 sends in `X-IRC-Client-Address` (see the module section below).
+- On Keycloak 26.6 and newer, the client scope `kc-admin-api` attached to `x3-services` as a default
+  client scope (the bed does this). Since 26.6 the admin REST API
+  refuses (401) a token that lacks this scope, and the upgrade gives it to `admin-cli` only, so
+  X3's service account cannot call the admin API without it (see the module section below).
+- The oper group, if `keycloak_oper_group` is set (bed `/x3-opers`).
+- The level attribute declared in the realm's user profile with view/edit for
+  `admin` only (bed `x3_opserv_level`), so a user's own account API write is refused
+  (`error-user-attribute-read-only`).
+- Self-registration (`registrationAllowed`) and password reset
+  (`resetPasswordAllowed`) on, and the account console reachable, because X3's replies
+  send users there. The bed realm has `verifyEmail` off; a user with a pending
+  VERIFY_EMAIL required action is told "That account is not fully set up".
+
+### Keycloak brute-force module (`irc-brute-force`)
+
+Keycloak's own brute-force protector counts failed logins per account. Every IRC login reaches
+Keycloak from the IRC server's address, so anyone who knows an account name can lock its owner
+out. The Keycloak provider `irc-brute-force` (repository `keycloak-webhook-spi`, directory
+`brute-force/`) replaces the protector and counts per account **and address**: an address where
+the owner logged in during the last 30 days is "familiar" and stays open whatever strangers do;
+strangers are limited one address at a time, all together per account at a higher limit, and one
+address across many accounts at a limit of its own. It never disables an account (every lock is
+temporary), and it does not apply the realm's permanent lockout or second-factor failure limit.
+Install, removal, the reverse-proxy checklist, realm settings and the upgrade check are in the
+module's `brute-force/README.md`.
+
+- **Keycloak version.** The module is built for and checked against Keycloak 26.8.2 (the bed
+  runs 26.8.2) and does not build against 26.6 or older. Build it for the exact version you run
+  and run `brute-force/check-keycloak.sh <version>` before every Keycloak upgrade.
+- **The address.** For IRC logins the IRC server sends the end user's address in the header
+  `X-IRC-Client-Address` (one IPv4 or IPv6 address) on the password grant. Keycloak believes the
+  header only from a confidential client that authenticated in that request with its secret and
+  carries the client attribute `irc.relay` = `true`; anywhere else it is ignored and the login
+  counts under the connection's own address. A login with no address counts per account only.
+  Senders: the fork ircd (SASL PLAIN through Keycloak) and X3 (`feature/kc-client-address`: AUTH,
+  login-on-connect and SASL PLAIN relayed from legacy servers). The ircd also keeps its cache of
+  refused logins per address, so a stranger's refused login is never answered to the owner from
+  another address.
+- **Marking a relay client.** The admin console does not show custom client attributes; use
+  `kcadm.sh update clients/<client uuid> -r <realm> -s 'attributes."irc.relay"=true'`. A relay
+  client needs only *Direct access grants*.
+- **Admin API scope (Keycloak 26.6 and newer).** A client whose service account calls the admin
+  REST API needs the client scope `kc-admin-api` assigned to it as a client scope. X3 calls it to
+  look up logins a fork server announces (which auto-create needs) and for writeback; the fork
+  ircd for /REGISTER and the certificate-fingerprint and SCRAM look-ups. Without it every
+  `/admin/realms/...` call answers 401 while password grants keep working.
+- **Wrong password answer.** From 26.6 the password grant answers 400 (`invalid_grant`), not
+  401, for a wrong password and for a login the module refuses; the two still look the same.
+- **Quick login check.** The realm's Quick login check and Minimum quick login wait apply to
+  each address's own count for an account. The limit for all strangers together on an account
+  takes no quick-login wait: it locks only at Max login failures times `pool-factor`. With
+  Keycloak's defaults (1000 ms, 60 s) two strangers' failures within a second would otherwise
+  keep every new address out of the account for a minute.
+
+**Rollout order.** (1) Mark every relay client (each fork ircd's client, X3's `keycloak_client_id`)
+`irc.relay` = `true` first; without the jar the attribute does nothing. (2) Put X3's
+`keycloak_fail_shared_sources` in the live conf before the new X3 first starts (see the X3 table
+above). (3) Then install the jar. A relay client that is not marked, with the jar live, is an
+ordinary client: every login through it counts under the relay's own address. One stranger's
+failures for an account through it then lock that account for everyone on that relay, and
+`source-limit` failures within `source-window` from all its users together lock the relay's
+address for every account it is not yet familiar to. The module logs a WARN once per client when
+a confidential client sends `X-IRC-Client-Address` on a password grant without the mark (only
+while the realm's detection is on, since Keycloak consults the module only then); a relay that
+sends no header gives no signal. Right after install, and after a restart of
+a single-node Keycloak, nobody is familiar anywhere until their next successful password login,
+so at that moment that is every account.
+
+Settings (`--spi-brute-force-protector--irc-brute-force--<name>=<value>`, or the environment
+variable `KC_SPI_BRUTE_FORCE_PROTECTOR__IRC_BRUTE_FORCE__<NAME>`):
+
+| Name | Default | Meaning |
+|---|---|---|
+| `shared-addresses` | empty | CIDRs of addresses many people share; a login from one counts per account only, with no familiar mark. Keep identical to X3's `keycloak_fail_shared_sources`. |
+| `pool-factor` | `3` | The limit for all strangers together on one account is the realm's Max login failures times this (1 to 1000). |
+| `familiar-ttl` | `2592000` (30 days) | Seconds an address stays familiar after the owner's last successful login from it; `0` = nothing is familiar. |
+| `source-limit` | `30` | Failures from one address across all accounts, per `source-window`, before that address is refused for accounts it is not familiar to; `0` = off. |
+| `source-window` | `600` | The window for `source-limit`, in seconds. |
+| `ipv6-prefix` | `64` | An IPv6 address counts as its first this many bits. |
 
 ### SASL Configuration
 
@@ -725,21 +924,21 @@ For SCRAM support with email verification:
 
 ### Example x3.conf Section
 
+The bed's Keycloak-mode keys (`"services"` / `"nickserv"`; `ldap_enable` must be `0`):
+
 ```
-"nickserv" {
-    "keycloak_enable" = "1";
-    "keycloak_url" = "https://keycloak.example.com";
-    "keycloak_realm" = "irc";
-    "keycloak_client_id" = "x3-services";
-    "keycloak_client_secret" = "secret-here";
-
-    "sasl_enable" = "1";
-    "sasl_timeout" = "30";
-
-    "email_enabled" = "1";
-    "email_verify" = "1";
-    "email_verify_timeout" = "86400";
-};
+"keycloak_enable" "1";
+"keycloak_url" "http://keycloak:8080";
+"keycloak_realm" "testnet";
+"keycloak_client_id" "x3-services";
+"keycloak_client_secret" "<the client secret>";
+"keycloak_account_url" "http://localhost:8080/realms/testnet/account";
+"keycloak_autocreate" "1";
+"keycloak_writeback" "1";
+"keycloak_oper_group" "/x3-opers";
+"keycloak_field_oslevel" "x3_opserv_level";
+// keycloak_register_url, keycloak_oper_group_level (99), keycloak_timeout (2500),
+// keycloak_max_pending (64) and sasl_announce (1) at their defaults
 ```
 
 ### ChanServ Keycloak Group Sync
@@ -903,6 +1102,11 @@ X3 no longer consumes Keycloak events; the `keycloak_webhook_*` options are gone
 
 When Keycloak is enabled, X3 stores and retrieves data from Keycloak user attributes.
 
+> This section (and the X3 LMDB / configure rows below it, except `--with-keycloak`)
+> describes the earlier X3 Keycloak branch. X3's `feature/keycloak-backend` stores
+> nothing in Keycloak but the OpServ level attribute and the oper group; see
+> [Keycloak Login Backend](#keycloak-login-backend-x3-featurekeycloak-backend).
+
 ### User Attributes
 
 | Attribute Prefix | Purpose |
@@ -949,7 +1153,7 @@ readmarker.$nick = "1703334500.654321"
 
 | Option | Description |
 |--------|-------------|
-| `--with-keycloak` | Enable Keycloak integration (requires libcurl) |
+| `--with-keycloak` | Build the vendored Keycloak client (`src/kc/`); automatic when libcurl, jansson and libcrypto are found, this flag makes a missing one an error; `--without-keycloak` leaves it out (`feature/keycloak-backend`) |
 | `--with-mdbx` | Enable libmdbx persistence (requires libmdbx) |
 | `--with-ssl` | Enable SSL/TLS support |
 | `--with-ldap` | Enable LDAP support |
@@ -1308,6 +1512,7 @@ In networks with multiple servers between client and X3, each intermediate serve
 | `X3_KEYCLOAK_REALM` | Realm name |
 | `X3_KEYCLOAK_CLIENT_ID` | Client ID |
 | `X3_KEYCLOAK_CLIENT_SECRET` | Client secret |
+| `X3_KEYCLOAK_ACCOUNT_URL`, `X3_KEYCLOAK_REGISTER_URL`, `X3_KEYCLOAK_AUTOCREATE`, `X3_KEYCLOAK_WRITEBACK`, `X3_KEYCLOAK_OPER_GROUP`, `X3_KEYCLOAK_OPER_GROUP_LEVEL`, `X3_KEYCLOAK_FIELD_OSLEVEL`, `X3_KEYCLOAK_TIMEOUT`, `X3_KEYCLOAK_MAX_PENDING`, `X3_SASL_ANNOUNCE` | The other keys of the [Keycloak login backend](#keycloak-login-backend-x3-featurekeycloak-backend) table. Only for a conf the entrypoint generates (first line `// GENERATED BY dockerentrypoint.sh`); the bed's live `/x3/data/x3.conf` is hand-edited and unmarked, so these are ignored there until it is regenerated (`X3_CONF_REGENERATE=1`). |
 
 ---
 

@@ -254,6 +254,7 @@ export {
   reconnectBouncer,
   assertBouncerActive,
   assertNoBouncerSession,
+  resetPoolAccount,
   type BouncerInfo,
   type BouncerClientResult,
 } from './bouncer.js';
@@ -275,3 +276,56 @@ export {
   linkComplete,
   type LinkState,
 } from './orchestrator.js';
+
+export {
+  // S2S wire-hygiene helpers (W1 series) -- legacy slot + log/link utilities
+  SLOT,
+  LEAF_NAME,
+  parsedServerLines,
+  connectClient,
+  connectSlotClient,
+  createIrcOper,
+  ownNick,
+  linkPresent,
+  linkPresentSettled,
+  linkedServers,
+  ensureLinked,
+  splitAndHeal,
+  waitParsedServerLines,
+  fenceSlot,
+  longLine,
+  setP10MessageTags,
+  restoreP10MessageTags,
+} from './s2s-wire.js';
+
+export {
+  // Bed topology helpers (W3 series) -- thin names over s2s-wire, plus
+  // WHOIS-server, X3-numnick and own-nick readers
+  SLOT_NAME,
+  HUB_NAME,
+  SLOT_PORT,
+  ircOper,
+  waitLink,
+  acrossASplit,
+  restoreLinks,
+  slotUp,
+  slotClient,
+  whoisServer,
+  x3Numnick,
+  nickIntros,
+  closedOrKilled,
+  lastNick,
+} from './topology.js';
+
+export {
+  // Client counters (LUSERS, MAP) and what an account's connections add
+  readCounters,
+  stableCounters,
+  settledCounters,
+  expectedCounters,
+  recountDrift,
+  NO_DRIFT,
+  type Counters,
+  type CountedMember,
+  type RecountDrift,
+} from './counters.js';

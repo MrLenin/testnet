@@ -23,6 +23,11 @@ import {
  * that created it, so a server that became the holder by a promotion or a
  * move armed the hold from a stale figure (deferred-items B3).  The leaf's
  * CHECK -b now shows the active time it knows ("Active time:: Ns").
+ *
+ * The stretch a primary is attached for right now is known only to its own
+ * server, which says when it started (the second word of ta=): the other
+ * servers then show the same growing figure, not the total as of the last
+ * hold.
  */
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -89,4 +94,38 @@ describe('Bouncer session active time across servers', () => {
     await bouncerDisableHold(back);
     back.send('QUIT');
   }, 90_000);
+
+  it('the leaf shows the time a primary on the hub has been attached, while it is attached', async () => {
+    const { account, password, fromPool } = await getTestAccount();
+    if (fromPool) poolAccounts.push(account);
+
+    const { client: primary, nick } = await createBouncerClient(account, password,
+      { nick: uniqueNick('actc') });
+    track(primary);
+
+    const op = track(await createRawSocketClient(SECONDARY_SERVER.host, SECONDARY_SERVER.port));
+    await op.capLs();
+    op.capEnd();
+    op.register(uniqueNick('actop'));
+    await op.waitForNumeric('001');
+    op.send(`OPER ${IRC_OPER.name} ${IRC_OPER.password}`);
+    await op.waitForNumeric('381', 5000);
+
+    // Attached on the hub and never held: nothing has closed a stretch, so
+    // the closed total is 0 everywhere.  The leaf counts from the start the
+    // hub stated.
+    await sleep(8000);
+    const seen = await activeTime(op, nick);
+    expect(seen, 'the leaf\'s CHECK -b shows an active time').not.toBeNull();
+    expect(seen!, 'the leaf counts the ~8 s the primary has been attached on the hub').toBeGreaterThanOrEqual(6);
+    expect(seen!, 'and no more than it has been attached').toBeLessThanOrEqual(40);
+
+    await sleep(5000);
+    const later = await activeTime(op, nick);
+    expect(later, 'the leaf\'s CHECK -b still shows an active time').not.toBeNull();
+    expect(later! - seen!, 'the figure grows while the primary stays attached').toBeGreaterThanOrEqual(4);
+
+    await bouncerDisableHold(primary);
+    primary.send('QUIT');
+  }, 60_000);
 });

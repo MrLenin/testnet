@@ -74,6 +74,12 @@ export async function createSaslBouncerClient(
     extraCaps?: string[];
     host?: string;
     port?: number;
+    /** USER ident (default: the nick). */
+    user?: string;
+    /** Realname (default: "Test User"). */
+    realname?: string;
+    /** Connect over TLS (`port` must then be a TLS port; the server's certificate is not checked). */
+    tls?: boolean;
   } = {}
 ): Promise<BouncerClientResult> {
   const {
@@ -81,9 +87,12 @@ export async function createSaslBouncerClient(
     extraCaps = [],
     host = PRIMARY_SERVER.host,
     port = PRIMARY_SERVER.port,
+    user,
+    realname,
+    tls = false,
   } = options;
 
-  const client = await createRawSocketClient(host, port);
+  const client = await createRawSocketClient(host, port, { tls });
 
   await client.capLs();
   await client.capReq(['sasl', 'away-notify', ...extraCaps]);
@@ -95,7 +104,7 @@ export async function createSaslBouncerClient(
   }
 
   client.capEnd();
-  client.register(nick);
+  client.register(nick, user, realname);
   /* The actual nick we end up with may differ from `nick` if the server
    * revived a HOLDING ghost for this account (the ghost's nick wins —
    * the bouncer is what owns identity once the session exists).  Read
@@ -337,5 +346,68 @@ export async function assertNoBouncerSession(
     throw new Error(
       `Expected ${description} to have no bouncer session, got state=${info.state} (raw: ${info.raw})`
     );
+  }
+}
+
+/**
+ * Reset a pool account to its default bouncer state before releasing it.
+ *
+ * A test that enables hold, sets a persisted umode, or otherwise leaves
+ * bouncer-visible state on a pool account must undo it before the
+ * account goes back to the pool, or the next test to draw it inherits
+ * whatever was left behind: a HELD ghost under an old nick (which a
+ * fresh SASL login then revives instead of registering cleanly), or a
+ * persisted `+i` that turns a later `MODE +i` into a no-op and drops
+ * the ghost from NAMES.
+ *
+ * Reconnecting via SASL auto-resumes any HELD ghost (BOUNCER_AUTO_RESUME),
+ * so one connection reaches whatever state a test left:
+ *   1. `MODE -i` on whichever nick we land on — clears the persisted
+ *      invisible flag; a no-op if it was never set.
+ *   2. `BOUNCER SET HOLD off` — so the QUIT below ends the session
+ *      instead of transitioning it back into HOLDING.
+ *   3. A clean QUIT.
+ *
+ * Best-effort and never throws: every step is wrapped so a failure here
+ * never fails the test it's cleaning up after.  Failures are logged —
+ * the account still goes back to the pool, same as before this helper
+ * existed, just with a warning instead of silent residue.
+ */
+export async function resetPoolAccount(
+  account: string,
+  password: string,
+): Promise<void> {
+  let client: RawSocketClient | null = null;
+  try {
+    const result = await createSaslBouncerClient(account, password);
+    client = result.client;
+    const nick = result.nick;
+
+    try {
+      client.clearRawBuffer();
+      client.send(`MODE ${nick} -i`);
+      await client.waitForLine(
+        new RegExp(`\\bMODE\\b\\s+${nick}\\s+[:-]+i`),
+        3000,
+      );
+    } catch {
+      /* already -i, or no echo because it was already off -- not fatal */
+    }
+
+    try {
+      await bouncerDisableHold(client);
+    } catch {
+      /* ignore -- best effort */
+    }
+
+    try {
+      client.send('QUIT :pool account reset');
+    } catch {
+      /* ignore */
+    }
+  } catch (err) {
+    console.warn(`[resetPoolAccount] cleanup failed for ${account}: ${err}`);
+  } finally {
+    try { client?.close(); } catch { /* ignore */ }
   }
 }

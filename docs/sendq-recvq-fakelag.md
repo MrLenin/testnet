@@ -39,11 +39,48 @@ The cap is enforced with one full message of headroom
 single large in-flight line (SASL OAUTHBEARER, a big-tag PRIVMSG) before
 the parse loop has run:
 
-1. **Read gate** (`ircd/s_bsd.c:1118`): if a registered user's queue is
-   already over the limit, the server does not read the socket at all.
-   This is TCP back-pressure, not a kill.
-2. **Post-append check** (`ircd/s_bsd.c:1533`): if the queue is over the
-   limit after an append, the client is exited with `Excess Flood`.
+1. **Read gate** (`read_packet()`, `ircd/s_bsd.c`, at its top): if a
+   registered user's queue is already over the limit (`recvq_cap()`), the
+   server does not read the socket at all. This is TCP back-pressure, not
+   a kill.
+2. **Post-append check** (`read_packet()`, after the read is appended to
+   the queue, before the parse loop): if the queue is over the limit after
+   an append, the client is exited with `Excess Flood`.
+3. **Per-line check** (`read_packet()`'s parse loop, after each line is
+   handled; `batch_meter_line_floods()`): see the batch room below.
+
+One allowance is added to the limit of the post-append check
+(`recvq_cap()` = `recvq_normal()` + `batch_room()`, `ircd/s_bsd.c`): room
+for ONE client batch while one is in flight -- open, its `BATCH +` waiting
+in the queue (`batch_opener_waits()`, one scan of the queue when it is
+over the normal size), or its tail live (a batch that stopped before its
+`BATCH -` or was refused at its opening, its remaining lines still
+arriving; one refused or ended at its `BATCH -` starts no tail). The room
+is the largest batch a kind's own `max-lines` allows on the wire:
+multiline `MULTILINE_MAX_LINES x 609 + 363` (61,263 at the defaults), the
+metadata batch `METADATA_BATCH_MAX_LINES x 586 + 210` (58,810; before
+registration only inside the window of its `before-connect` token).
+Whichever kind is in flight, the room is the larger over every kind the
+client may send (and the kind of a live tail), never the sum
+(`batch_meter_room_in_flight()`): a client that keeps what it has sent
+within one batch of the largest size it may send stays within it. With
+no batch in flight the normal size applies, whatever capabilities are
+negotiated. The read gate is unchanged.
+
+The room holds the batch, not ordinary commands queued behind it. Each
+line taken from the queue is judged again: a line taken while a batch is
+in flight (`batch_in_flight()`: one of either kind open, or either kind's
+tail live; an opening still waiting does not count) that is ordinary --
+not the open batch's own line, not a dead line, not a `BATCH` command, as
+the parser finds it (`con_line_own`, `con_line_dead`,
+`con_line_batch_cmd`) -- with more than `recvq_normal()` still behind it
+exits the client with `Excess Flood` once it has been handled. Ordinary
+lines within the normal size queued ahead of a batch's opening, and lines
+after a batch that was delivered, or that failed and whose `BATCH -` was
+read (which ends its tail), are never judged this way. A line that is
+not part of an open batch also fails that batch (`MULTILINE_INVALID` /
+`METADATA_BATCH_INVALID`; see `docs/features/multiline.md`), whatever the
+queue holds.
 
 Line handling details:
 
@@ -53,8 +90,10 @@ Line handling details:
 - Lines left in the queue when the parse loop stops (see fakelag) are
   retried by a 2-second process timer (`ircd/s_bsd.c:1585`,
   `client_timer_callback` re-enters `read_packet` with `socket_ready = 0`).
-- Multiline batch size is budgeted at the parser layer
-  (`FEAT_MULTILINE_MAX_BYTES` in `m_batch.c`), not here.
+- A client batch's limits (`max-lines`, `max-bytes`) are enforced by the
+  batch code (`m_batch.c`, `m_metadata.c`); the receive queue only gives
+  one batch in flight its room (above), and a member longer than the
+  largest legal member fails its batch.
 
 ### Servers
 
@@ -148,21 +187,37 @@ five commands and then one every two seconds.
   clients send. The credit only decreases (it survives idle time, the
   clock floor cannot touch it). Anonymous connections keep the classic
   burst.
-- **Multiline batches** are not charged per line while the batch is open
-  (`ircd/parse.c:1669`, gated on `cli_ml_batch_id`). On a *successful*
-  close (`multiline_apply_cooldown`, `ircd/m_batch.c:668`) the connection
-  pays a flat `MULTILINE_COOLDOWN_BASE` (2 s) on `cli_since` plus a
-  multiline-only cooldown:
-
-  ```
-  raw     = 2 + total_bytes / 128
-  applied = raw * FEAT_MULTILINE_COOLDOWN_DISCOUNT / 100
-  con_ml_cooldown_until = now + applied
-  ```
-
-  The cooldown blocks only the next `BATCH +draft/multiline`; other
-  commands are unaffected. Discount 0 = no cooldown and no flat charge.
-  Rejected batches pay nothing.
+- **Client batches** (`draft/multiline`, `evilnet.github.io/metadata-batch`)
+  are not charged per line: only a batch's own lines (members tagged with
+  the open batch's reference, and its `BATCH -` without a `batch` tag) are
+  exempt from the per-command charge in `parse_client()`; its `BATCH +` is
+  charged as any command, and so is any other line sent while it is open
+  (which fails the batch). Each member's price alone (`lagmin + bytes/lagfactor`, the raw
+  figure before the oper exemption and the credit; 2 and 120 before
+  registration) is added to the batch, and the batch is judged once, at
+  its `BATCH -`, by the **client-batch meter** (`include/batch_meter.h`,
+  `ircd/batch_meter.c`): a debt clock per account and per connection for
+  each kind, separate from `cli_since`. Admitted when there is no debt or
+  the larger debt plus the price is within the kind's window
+  (`MULTILINE_METER_WINDOW` 360, `METADATA_BATCH_METER_WINDOW` 600), and
+  charged to both clocks; else refused whole with `FAIL BATCH
+  MULTILINE_COOLDOWN` / `METADATA_BATCH_COOLDOWN <seconds>`. The meter
+  never refuses an opening (`BATCH_RATE_LIMIT` does, with
+  `RATE_LIMIT_EXCEEDED`), and there is no flat charge at the close.
+- **Thrown-away input** -- the members of a batch that is not carried out
+  (failed, timed out, replaced, dropped with its capability, refused) and
+  dead lines (a line tagged with a reference that is not the open batch's,
+  a `BATCH -` naming no open batch; dropped before the handler) -- is
+  charged by size, `max(1, bytes/lagfactor)` a line, to the connection's
+  meter clock (at most one window ahead) and to a second clock for
+  thrown-away input alone (`batch_meter_dead()`). What that second clock
+  cannot absorb within one window goes on `cli_since` at the ordinary
+  price (`ml_batch_charge_dead()`, `md_batch_charge_dead()`, the dead-line
+  branch of `parse_client()`), so a client that keeps throwing input away
+  is lagged and in the end flooded off like any other; before
+  registration nothing goes on `cli_since` (no line is fake-lagged
+  there). The full account:
+  `docs/features/multiline.md`, "What feeds the debt".
 - **Shunned clients** have their commands dropped (`ircd/parse.c:1645`)
   before the charge point, so shunned traffic costs nothing on the clock.
 - **Servers** are `IsTrusted` (`STAT_CONNECTING | STAT_HANDSHAKE |
@@ -177,7 +232,8 @@ five commands and then one every two seconds.
 | `ircd/list.c:249`, `ircd/s_auth.c:1489` | reset to now at connect / auth start |
 | `ircd/s_bsd.c:1132` | floor to last-read time |
 | `ircd/parse.c:1670` | per-command charge |
-| `ircd/m_batch.c:694` | flat multiline close charge |
+| `ircd/parse.c` `parse_client()` (dead-line branch) | a dead line's ordinary price, once the connection's thrown-away input is a window ahead |
+| `ircd/m_batch.c` `ml_batch_charge_dead()`, `ircd/m_metadata.c` `md_batch_charge_dead()` | the share of a thrown-away batch's ordinary price past that point |
 | `ircd/s_user.c`, `ircd/bouncer_session.c` (grant sites) | post-registration credit, via `con_lagcredit`, not `cli_since` |
 
 ## 3. SendQ: outbound bytes
@@ -252,8 +308,10 @@ Class {
 ```
 
 Features: `CLIENT_FLOOD`, `DEFAULTMAXSENDQLENGTH`, `BUFFERPOOL`,
-`POSTREG_GRACE` (20), `MULTILINE_COOLDOWN_DISCOUNT`,
-`REPLAY_SENDQ_THRESHOLD` (50).
+`POSTREG_GRACE` (20), `MULTILINE_METER_WINDOW` (360),
+`METADATA_BATCH_METER_WINDOW` (600), `BATCH_RATE_LIMIT` (10),
+`CLIENT_BATCH_TIMEOUT` (30), `REPLAY_SENDQ_THRESHOLD` (50).
+`MULTILINE_COOLDOWN_DISCOUNT` is obsolete (accepted, ignored).
 
 ### What the testnet bed runs (`tools/docker/base.conf-dist`)
 
@@ -271,7 +329,7 @@ and that for every SLOW command (which is nearly all of them).
 
 | | Client | Server link |
 |---|---|---|
-| RecvQ depth cap | class `recvq` / CLIENT_FLOOD + one message; `Excess Flood` | not used; bytes go straight to the parser |
+| RecvQ depth cap | class `recvq` / CLIENT_FLOOD + one message (+ one client batch while one is in flight); `Excess Flood` | not used; bytes go straight to the parser |
 | Per-line cap | tags 4095, line 8703 | tags 8191, body 512 |
 | Fakelag | `lagmin + len/factor` per command; stall at 10 s ahead; never kills | none (`IsTrusted`) |
 | SendQ cap | class `sendq` / DEFAULTMAXSENDQLENGTH; `Max sendQ exceeded` | same, plus an oper notice |

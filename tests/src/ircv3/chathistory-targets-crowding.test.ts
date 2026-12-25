@@ -12,6 +12,13 @@ import { uniqueNick, RawSocketClient, getTestAccount, releaseTestAccount, create
  * earlier: a 30-day TARGETS on the bed returned one target where a 12-hour
  * one returned 22.  goguma fetches ALL backlog from TARGETS, so nothing
  * loaded.  The access filter now runs inside the walk.
+ *
+ * Since W5 Task 11 TARGETS has the spec's BETWEEN semantics and reads the
+ * requester's own targets directly (no walk).  The limit counts from the
+ * FIRST bound, so "the newest one" is asked for with the newer bound first
+ * (it used to be the newest whatever the order; with the older bound first
+ * the oldest target in the window comes back -- here a PM conversation the
+ * pool account held in an earlier file within the 5-minute window).
  */
 
 const CH = ['draft/chathistory', 'batch', 'server-time', 'message-tags'];
@@ -49,7 +56,7 @@ describe('CHATHISTORY TARGETS is not crowded out by other people\'s targets', ()
     const from = new Date(Date.now() - 300_000).toISOString();
     const to = new Date(Date.now() + 60_000).toISOString();
     const start = me.client.allLines.length;
-    me.client.send(`CHATHISTORY TARGETS timestamp=${from} timestamp=${to} 1`);
+    me.client.send(`CHATHISTORY TARGETS timestamp=${to} timestamp=${from} 1`);
     await sleep(2500);
     const lines = me.client.allLines.slice(start);
     const rows = lines.filter(l => / CHATHISTORY TARGETS /.test(l)).map(l => / CHATHISTORY TARGETS (\S+) /.exec(l)![1]);

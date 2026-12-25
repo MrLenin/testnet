@@ -13,10 +13,14 @@ import { RawSocketClient, createClientOnServer, PRIMARY_SERVER, SECONDARY_SERVER
  * Topology with linked profile (2 servers):
  *   hub1 --- leaf1
  *
- * Topology with multi profile (4 servers):
- *   hub1 --- hub2 --- leaf2
+ * Topology with multi profile (7 servers; hub2 and leaf2-5 build from the
+ * same ./nefarious tree as hub1 and leaf1):
+ *   hub1 --- leaf1
  *     |
- *   leaf1
+ *   hub2 --- leaf3 --- leaf5
+ *     |
+ *   leaf2 --- leaf4
+ * (The crdt-mesh overlay links between them are retired.)
  */
 export const SERVERS: Record<string, ServerConfig> = {
   hub1: PRIMARY_SERVER,    // nefarious - testnet.fractalrealities.net (port 6667)
@@ -31,6 +35,35 @@ export const SERVERS: Record<string, ServerConfig> = {
     port: 6670,
     name: 'leaf2.fractalrealities.net',
   },
+  leaf3: {                 // nefarious5 - leaf3.fractalrealities.net (port 6672)
+    host: 'localhost',
+    port: 6672,
+    name: 'leaf3.fractalrealities.net',
+  },
+  leaf4: {                 // nefarious6 - leaf4.fractalrealities.net (port 6673)
+    host: 'localhost',
+    port: 6673,
+    name: 'leaf4.fractalrealities.net',
+  },
+  leaf5: {                 // nefarious7 - leaf5.fractalrealities.net (port 6674)
+    host: 'localhost',
+    port: 6674,
+    name: 'leaf5.fractalrealities.net',
+  },
+};
+
+/**
+ * Each SERVERS key's IRC server name, as LINKS reports it.  (SERVERS.hub1 and
+ * SERVERS.leaf1 carry the placeholder names 'primary' and 'secondary'.)
+ */
+export const SERVER_NAMES: Record<string, string> = {
+  hub1: 'testnet.fractalrealities.net',
+  leaf1: 'leaf.fractalrealities.net',
+  hub2: 'hub2.fractalrealities.net',
+  leaf2: 'leaf2.fractalrealities.net',
+  leaf3: 'leaf3.fractalrealities.net',
+  leaf4: 'leaf4.fractalrealities.net',
+  leaf5: 'leaf5.fractalrealities.net',
 };
 
 /**
@@ -40,8 +73,11 @@ export const SERVERS: Record<string, ServerConfig> = {
 export const TOPOLOGY: Record<string, { uplink: string | null; downlinks: string[] }> = {
   hub1: { uplink: null, downlinks: ['leaf1', 'hub2'] },
   leaf1: { uplink: 'hub1', downlinks: [] },
-  hub2: { uplink: 'hub1', downlinks: ['leaf2'] },
-  leaf2: { uplink: 'hub2', downlinks: [] },
+  hub2: { uplink: 'hub1', downlinks: ['leaf2', 'leaf3'] },
+  leaf2: { uplink: 'hub2', downlinks: ['leaf4'] },
+  leaf3: { uplink: 'hub2', downlinks: ['leaf5'] },
+  leaf4: { uplink: 'leaf2', downlinks: [] },
+  leaf5: { uplink: 'leaf3', downlinks: [] },
 };
 
 /**
@@ -235,7 +271,7 @@ export async function getAvailableServers(): Promise<string[]> {
   const available: string[] = ['hub1']; // Primary always assumed available
 
   // Check each additional server
-  const serversToCheck = ['leaf1', 'hub2', 'leaf2'] as const;
+  const serversToCheck = ['leaf1', 'hub2', 'leaf2', 'leaf3', 'leaf4', 'leaf5'] as const;
 
   for (const serverName of serversToCheck) {
     try {

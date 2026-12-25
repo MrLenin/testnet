@@ -12,6 +12,10 @@
  *     reach a main-side member's page.
  *  4. Storage follows the retrieval policy: with CHATHISTORY_REQUIRE_AUTH on
  *     and no authenticated member present, the row is not stored.
+ *  5. (W5 Push F, I-1; RUN_RESTART_TESTS=1) A span this server never
+ *     received, read while the storage peer that may hold it cannot be
+ *     asked -- split away, or not linked yet after this server restarted --
+ *     is partial; once the peer is back the page fans out and is complete.
  *
  * Linked bed, SQUIT/CONNECT of the leaf as in channel-redirect-reset.
  */
@@ -20,6 +24,10 @@ import {
   createRawSocketClient, RawSocketClient, PRIMARY_SERVER, SECONDARY_SERVER, IRC_OPER,
   uniqueChannel, uniqueNick, getTestAccount, releaseTestAccount, authenticateSaslPlain,
 } from '../helpers/index.js';
+import { execFileSync } from 'node:child_process';
+import * as bed from '../helpers/chathistory-bed.js';
+import { uniqueId, bouncerDisableHold } from '../helpers/index.js';
+import { restoreLinks, SLOT_NAME } from '../helpers/topology.js';
 
 const CH = ['draft/chathistory', 'batch', 'server-time', 'message-tags', 'echo-message', 'sasl'];
 const PARTIAL = 'evilnet.github.io/chathistory-partial';
@@ -217,4 +225,170 @@ describe('chathistory-partial: storage follows the retrieval policy', () => {
       await sleep(300);
     }
   });
+});
+
+/*
+ * W5 Push F, I-1: a page over a span this server never received, when the
+ * storage peer that could hold it cannot be asked, is not complete.
+ *
+ * Before Push F such a page fanned out (W5 Task 9: the receive windows did
+ * not cover its span), found no storage peer to ask, and was answered from
+ * the local rows alone -- with draft/chathistory-end when it was short.
+ * TARGETS said partial in the same state (Task 11, I6), so pages and TARGETS
+ * disagreed.  Now:
+ *   (a) a span only the leaf had members for, read on the hub while the
+ *       leaf is split away (an open absence that does not overlap the
+ *       page's own span), is partial with no end tag; after the heal the
+ *       same page fans out and is complete;
+ *   (b) after a hub restart, before the leaf links (the absence table is
+ *       memory-only and the receive windows have not opened), a page is
+ *       partial with no end tag: the hub remembers, on disk, that it has had
+ *       a storage peer.  Once the leaf links, the same page fans out and is
+ *       complete.
+ * Both run alone under RUN_RESTART_TESTS=1: (a) splits the leaf, (b) pauses
+ * the leaf and restarts the hub.
+ */
+
+const RUN_RESTART = process.env.RUN_RESTART_TESTS === '1';
+
+/** Run a program with an argument array (no shell). */
+function docker(...args: string[]): string {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/** The hub's container is healthy and a client can register on it. */
+async function waitHubReady(timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (docker('inspect', '-f', '{{.State.Health.Status}}', 'nefarious').trim() === 'healthy') return;
+    } catch { /* mid-restart */ }
+    await sleep(1000);
+  }
+  throw new Error(`the hub was not healthy within ${timeoutMs} ms`);
+}
+
+/** A plain client on the hub, retried: right after a restart the hub can
+ * drop a new connection just after 001 (its restore window). */
+async function hubClient(prefix: string, tries = 12): Promise<RawSocketClient> {
+  let last: unknown;
+  for (let i = 0; i < tries; i++) {
+    try {
+      const c = await bed.plain(bed.HUB, prefix, bed.CH_MSG_CAPS);
+      await sleep(2000);
+      c.send('PING :alive');
+      await c.waitForLine(/ PONG .*alive/, 5000);
+      return c;
+    } catch (e) {
+      last = e;
+      await sleep(5000);
+    }
+  }
+  throw new Error(`no hub client after ${tries} tries: ${String(last)}`);
+}
+
+describe('chathistory-partial: a span never received here, with no peer to ask (W5 Push F, I-1)', () => {
+  const clients: RawSocketClient[] = [];
+  const holds: RawSocketClient[] = [];
+  const pool: string[] = [];
+  const track = <T extends RawSocketClient>(c: T): T => { clients.push(c); return c; };
+  afterEach(async () => {
+    for (const c of holds) { try { await bouncerDisableHold(c); } catch { /* */ } }
+    holds.length = 0;
+    for (const c of clients) { try { c.send('QUIT'); c.close(); } catch { /* */ } }
+    clients.length = 0;
+    for (const a of pool) releaseTestAccount(a);
+    pool.length = 0;
+  });
+
+  (RUN_RESTART ? it : it.skip)('(a) a leaf-only span read on the hub while the leaf is split is partial; after the heal it fans out and is complete', async () => {
+    const chan = uniqueChannel('pnr');
+    const id = uniqueId();
+    const opHub = track(await bed.operOn(bed.HUB));
+    // Only the leaf has a member while lo1/lo2 are said: the hub never receives them.
+    const l = track(await bed.authed(bed.LEAF, 'pnl', pool, undefined, bed.CH_MSG_CAPS));
+    holds.push(l);
+    l.send(`JOIN ${chan}`); await l.waitForJoin(chan);
+    await sleep(500);
+    await bed.say(l, chan, `lo1-${id}`);
+    await bed.say(l, chan, `lo2-${id}`);
+    await sleep(1100);
+    const tEnd = new Date().toISOString();
+    await sleep(1100);
+    const p = track(await bed.plain(bed.HUB, 'pnp', bed.CH_MSG_CAPS));
+    p.send(`JOIN ${chan}`); await p.waitForJoin(chan);
+    await sleep(500);
+
+    // The leaf leaves after tEnd: its absence does not overlap [creation, tEnd].
+    await bed.splitLeaf(opHub);
+    let healed = false;
+    try {
+      const during = await bed.history(p, `BEFORE ${chan} timestamp=${tEnd} 10`);
+      expect(during.partial, 'partial: the span was never received here and the leaf, which may hold it, is away').toBe(true);
+      expect(during.end, 'no end tag on a partial page').toBe(false);
+      await bed.healLeaf(opHub);
+      healed = true;
+    } finally {
+      if (!healed) await bed.healLeaf(opHub);
+    }
+
+    // After the heal the page fans out to the leaf: its rows, complete.
+    let after = await bed.history(p, `BEFORE ${chan} timestamp=${tEnd} 10`);
+    for (let i = 0; i < 30 && (after.partial || after.rows.length < 2); i++) {
+      await sleep(1000);
+      after = await bed.history(p, `BEFORE ${chan} timestamp=${tEnd} 10`);
+    }
+    expect(after.partial, 'complete once the leaf is back').toBe(false);
+    expect(after.rows.map(r => r.text)).toEqual([`lo1-${id}`, `lo2-${id}`]);
+    expect(after.end, 'a short page from both stores is the end').toBe(true);
+  }, 180_000);
+
+  (RUN_RESTART ? it : it.skip)('(b) a hub restart paged before the leaf links is partial; once the leaf links the same page fans out and is complete', async () => {
+    const chan = uniqueChannel('prs');
+    const id = uniqueId();
+    // The channel lives on the leaf (an authenticated member there), with one row.
+    const l = track(await bed.authed(bed.LEAF, 'prl', pool, undefined, bed.CH_MSG_CAPS));
+    holds.push(l);
+    l.send(`JOIN ${chan}`); await l.waitForJoin(chan);
+    await sleep(500);
+    await bed.say(l, chan, `rs1-${id}`);
+    await sleep(1000);
+
+    let paused = false;
+    try {
+      // The leaf cannot link while it is paused; the hub restarts meanwhile.
+      docker('pause', 'nefarious2');
+      paused = true;
+      docker('restart', 'nefarious');
+      await waitHubReady(240_000);
+      await sleep(30_000);   // the hub's restore window under valgrind
+      const p = track(await hubClient('prp'));
+      p.send(`JOIN ${chan}`); await p.waitForJoin(chan, undefined, 15000);
+      await sleep(500);
+
+      const before = await bed.history(p, `LATEST ${chan} * 10`);
+      expect(before.partial, 'partial: nothing since the restart was received, and the hub has had a storage peer that is not back yet').toBe(true);
+      expect(before.end, 'no end tag on a partial page').toBe(false);
+
+      docker('unpause', 'nefarious2');
+      paused = false;
+      const op = track(await bed.operOn(bed.HUB));
+      op.send(`CONNECT ${bed.LEAF_NAME}`);
+      expect(await bed.waitLink(op, bed.LEAF_NAME, true, 120_000), 'the leaf linked').toBe(true);
+
+      let after = await bed.history(p, `LATEST ${chan} * 10`);
+      for (let i = 0; i < 40 && (after.partial || !after.rows.some(r => r.text === `rs1-${id}`)); i++) {
+        await sleep(1500);
+        after = await bed.history(p, `LATEST ${chan} * 10`);
+      }
+      expect(after.partial, 'complete once the leaf is back').toBe(false);
+      expect(after.rows.map(r => r.text), 'the leaf\'s row, by fan-out').toContain(`rs1-${id}`);
+      expect(after.end, 'a short page from both stores is the end').toBe(true);
+    } finally {
+      if (paused) {
+        try { docker('unpause', 'nefarious2'); } catch { /* */ }
+      }
+      await restoreLinks([bed.LEAF_NAME, SLOT_NAME]);
+    }
+  }, 600_000);
 });

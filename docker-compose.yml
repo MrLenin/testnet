@@ -90,6 +90,7 @@ services:
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data:/home/nefarious/ircd/ssl
      - ./nefcores:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6667:6667
       - 0.0.0.0:6675:6675
@@ -101,6 +102,10 @@ services:
     env_file:
       - .env
       - .env.local
+    environment:
+      # valgrind (NEFARIOUS_VALGRIND=1) reads extra options from here: the
+      # bed's suppressions (third-party leaks only), see the file.
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious-init:
         condition: service_completed_successfully
@@ -172,6 +177,7 @@ services:
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data2:/home/nefarious/ircd/ssl
      - ./nefcores2:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6668:6667
       - 0.0.0.0:6698:6697
@@ -181,6 +187,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=2
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious:
         condition: service_healthy
@@ -199,7 +206,7 @@ services:
     logging: *default-logging
     container_name: nefarious3-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -239,7 +246,7 @@ services:
     logging: *default-logging
     container_name: nefarious3
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -261,12 +268,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd3.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data3:/home/nefarious/ircd/history
      - metadata_data3:/home/nefarious/ircd/metadata
      - webpush_data3:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data3:/home/nefarious/ircd/ssl
+     - ./nefcores3:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6669:6667
       - 0.0.0.0:6699:6697
@@ -276,6 +286,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=hub2.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=3
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious:
         condition: service_healthy
@@ -294,7 +305,7 @@ services:
     logging: *default-logging
     container_name: nefarious4-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -334,7 +345,7 @@ services:
     logging: *default-logging
     container_name: nefarious4
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -356,12 +367,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd4.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data4:/home/nefarious/ircd/history
      - metadata_data4:/home/nefarious/ircd/metadata
      - webpush_data4:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data4:/home/nefarious/ircd/ssl
+     - ./nefcores4:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6670:6667
       - 0.0.0.0:6700:6697
@@ -371,6 +385,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf2.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=4
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious3:
         condition: service_healthy
@@ -389,7 +404,7 @@ services:
     logging: *default-logging
     container_name: nefarious5-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -429,7 +444,7 @@ services:
     logging: *default-logging
     container_name: nefarious5
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -451,12 +466,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd5.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data5:/home/nefarious/ircd/history
      - metadata_data5:/home/nefarious/ircd/metadata
      - webpush_data5:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data5:/home/nefarious/ircd/ssl
+     - ./nefcores5:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6672:6667
       - 0.0.0.0:6702:6697
@@ -466,8 +484,9 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf3.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=6
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
-      nefarious4:
+      nefarious3:
         condition: service_healthy
       nefarious5-init:
         condition: service_completed_successfully
@@ -484,7 +503,7 @@ services:
     logging: *default-logging
     container_name: nefarious6-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -524,7 +543,7 @@ services:
     logging: *default-logging
     container_name: nefarious6
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -546,12 +565,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd6.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data6:/home/nefarious/ircd/history
      - metadata_data6:/home/nefarious/ircd/metadata
      - webpush_data6:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data6:/home/nefarious/ircd/ssl
+     - ./nefcores6:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6673:6667
       - 0.0.0.0:6703:6697
@@ -561,6 +583,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf4.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=7
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious4:
         condition: service_healthy
@@ -579,7 +602,7 @@ services:
     logging: *default-logging
     container_name: nefarious7-init
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -619,7 +642,7 @@ services:
     logging: *default-logging
     container_name: nefarious7
     build:
-        context: ./nefarious-crdt
+        context: ./nefarious
         dockerfile: Dockerfile
         additional_contexts:
           - data=./data
@@ -641,12 +664,15 @@ services:
     command: ["/home/nefarious/bin/ircd", "-n", "-x", "8", "-f", "ircd.conf"]
     volumes:
      - ./data/ircd7.conf:/home/nefarious/ircd/local.conf
+     - ./data/ircd-multi-common.conf:/home/nefarious/ircd/multi-common.conf:ro
      - ./data/saslusers:/home/nefarious/ircd/saslusers
      - history_data7:/home/nefarious/ircd/history
      - metadata_data7:/home/nefarious/ircd/metadata
      - webpush_data7:/home/nefarious/ircd/webpush
      - gitsync_data:/home/nefarious/ircd/gitsync
      - ssl_data7:/home/nefarious/ircd/ssl
+     - ./nefcores7:/home/nefarious/ircd/cores  # Core dump directory
+     - ./docker/valgrind/nefarious.supp:/home/nefarious/valgrind.supp:ro
     ports:
       - 0.0.0.0:6674:6667
       - 0.0.0.0:6704:6697
@@ -656,6 +682,7 @@ services:
     environment:
       - IRCD_GENERAL_NAME=leaf5.fractalrealities.net
       - IRCD_GENERAL_NUMERIC=8
+      - VALGRIND_OPTS=--suppressions=/home/nefarious/valgrind.supp
     depends_on:
       nefarious5:
         condition: service_healthy
@@ -882,7 +909,11 @@ services:
       retries: 3
       start_period: 10s
 
-  # Build webhook SPI JAR for Keycloak
+  # Build the Keycloak provider JARs: the webhook SPI (repo root) and the
+  # irc-brute-force protector (brute-force/, built for Keycloak 26.8.2: keep
+  # its keycloak.version equal to the image below).  Both are built before
+  # anything in /providers is touched, so a failed build leaves the last
+  # good jars in place.
   keycloak-spi-build:
     logging: *default-logging
     container_name: keycloak-spi-build
@@ -891,15 +922,21 @@ services:
       - ./keycloak-webhook-spi:/src:ro
       - keycloak_providers:/providers
     command: >
-      sh -c "cp -r /src /build && cd /build && mvn -q package -DskipTests &&
-             rm -f /providers/keycloak-webhook-*.jar /providers/original-*.jar &&
+      sh -c "cp -r /src /build &&
+             if [ ! -d /build/brute-force ]; then
+             echo 'keycloak-spi-build: the keycloak-webhook-spi checkout has no brute-force/ directory; it needs the commit that carries the irc-brute-force module (update the keycloak-webhook-spi submodule). Nothing was built.' >&2;
+             exit 1; fi &&
+             cd /build && mvn -q package -DskipTests &&
+             cd /build/brute-force && mvn -q package -DskipTests && cd /build &&
+             rm -f /providers/keycloak-webhook-*.jar /providers/original-*.jar /providers/keycloak-irc-brute-force-*.jar &&
              cp target/keycloak-webhook-spi-*.jar /providers/ &&
-             echo 'Webhook SPI JAR built and copied to providers'"
+             cp brute-force/target/keycloak-irc-brute-force-*.jar /providers/ &&
+             echo 'Webhook SPI and irc-brute-force JARs built and copied to providers'"
 
   keycloak-init:
     logging: *default-logging
     container_name: keycloak-init
-    image: quay.io/keycloak/keycloak:26.4.7
+    image: quay.io/keycloak/keycloak:26.8.2
     user: "0:0"  # Run as root to fix permissions
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -986,7 +1023,7 @@ services:
   keycloak:
     logging: *default-logging
     container_name: keycloak
-    image: quay.io/keycloak/keycloak:26.4.7
+    image: quay.io/keycloak/keycloak:26.8.2
     user: "1000:1000"  # keycloak user
     networks:
       irc_net:

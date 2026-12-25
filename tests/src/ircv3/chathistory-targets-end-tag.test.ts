@@ -6,10 +6,15 @@ import {
 
 /**
  * CHATHISTORY TARGETS sets draft/chathistory-end only when the network was
- * exhausted (Seance PR #121 server notes, 2026-10-21).  When the local walk
- * filled the page, federation was skipped, yet the batch still said
- * complete: other storage servers could hold targets that belong on the
- * page, and a client that skips by the end tag never asks again.
+ * exhausted (Seance PR #121 server notes, 2026-10-21) and nothing eligible
+ * lies beyond the page in its direction (W5 Task 11, I8).  The end tag
+ * means "the next page will return an empty batch" (chathistory.md :136).
+ *
+ * (Until W5 Task 11 the first case pinned "a page filled by the local walk
+ * alone is not marked complete": federation was skipped whenever the local
+ * walk filled the page.  Task 11 asks the storage peers whenever they could
+ * hold one of the requester's targets, so that rule is gone; what remains is
+ * that a page with more eligible targets beyond it is not final.)
  *
  * Assumes federation is on and at least one other storage server is linked
  * (the bed: testnet and leaf both store).
@@ -52,11 +57,14 @@ describe('CHATHISTORY TARGETS end tag', () => {
     return { client: me.client, from };
   }
 
-  it('a page filled by the local walk alone is not marked complete', async () => {
+  it('a page with more eligible targets than the limit is not marked complete', async () => {
     const { client, from } = await oneTarget();
+    const chan2 = `#tend-${Math.random().toString(36).slice(2, 8)}`;
+    client.send(`JOIN ${chan2}`); await sleep(500);
+    client.send(`PRIVMSG ${chan2} :second target`); await sleep(1500);
     const r = await targets(client, from, 1);
     expect(r.rows.length, r.dump).toBe(1);
-    expect(r.opener, `the other storage servers were never asked:\n${r.dump}`)
+    expect(r.opener, `a second target lies beyond the page:\n${r.dump}`)
       .not.toMatch(/draft\/chathistory-end/);
   }, 60000);
 

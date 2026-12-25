@@ -7,11 +7,22 @@ set -e
 KEYCLOAK_URL="${KEYCLOAK_URL:-http://localhost:8080}"
 ADMIN_USER="${KEYCLOAK_ADMIN:-admin}"
 ADMIN_PASS="${KEYCLOAK_ADMIN_PASSWORD:-admin}"
-REALM_NAME="testnet"
+# REALM_NAME: the realm this run creates or updates (default `testnet`, the
+# bed's realm).  A run with another name creates or updates only that realm;
+# the one thing it touches outside it is master's admin-cli token lifespan
+# below (re-set to the same 900 s on every run).
+# SKIP_LDAP_FEDERATION=1: leave the `openldap` user-storage provider out
+# (a realm whose users live in Keycloak alone, as after LDAP retires).  It
+# never removes a provider an earlier run made.
+REALM_NAME="${REALM_NAME:-testnet}"
+SKIP_LDAP_FEDERATION="${SKIP_LDAP_FEDERATION:-0}"
 
 echo "=== Keycloak IRC Testnet Setup ==="
 echo "Keycloak URL: $KEYCLOAK_URL"
 echo "Realm: $REALM_NAME"
+if [ "$SKIP_LDAP_FEDERATION" = "1" ]; then
+  echo "LDAP federation: skipped (SKIP_LDAP_FEDERATION=1)"
+fi
 
 # Function to get/refresh admin token
 get_admin_token() {
@@ -390,9 +401,15 @@ X3_CLIENT_CONFIG='{
   "publicClient": false,
   "protocol": "openid-connect",
   "attributes": {
-    "access.token.lifespan": "300"
+    "access.token.lifespan": "300",
+    "irc.relay": "true"
   }
 }'
+# irc.relay: X3 and the ircds log IRC users in through this client and send
+# the user's address in X-IRC-Client-Address; the irc-brute-force provider
+# (keycloak-webhook-spi brute-force/) believes that header only from a
+# confidential client with this attribute, in the password grant.  Set on
+# both the create and the update path (both send this config).
 
 if [ -n "$X3_CLIENT" ]; then
   echo "X3 services client already exists (id: $X3_CLIENT), updating config..."
@@ -446,6 +463,36 @@ else
 
       echo "Service account granted manage-users role"
     fi
+  fi
+fi
+
+# Admin-API scope: Keycloak 26.6+ refuses an admin-API call (HTTP 401) whose
+# token lacks the `kc-admin-api` scope and its admin-API audience; its
+# migration gives that scope to admin-cli only.  x3-services' service account
+# makes the admin calls of X3 and the ircds (look-ups, /REGISTER, EXTERNAL,
+# SCRAM), so it gets the scope as a DEFAULT client scope (in every token).
+# Idempotent.  An older Keycloak has no such scope and no such check.
+if [ -n "$X3_CLIENT" ]; then
+  # The scope's id, with "id" and "name" in either order: one line per JSON
+  # object start, the line naming kc-admin-api, its "id".  (Nested objects
+  # -- attributes, protocolMappers -- start lines of their own; Keycloak
+  # writes a scope's id and name before them.)  Not found: say only that.
+  ADMIN_API_SCOPE=$(curl -s \
+    -H "Authorization: Bearer $TOKEN" \
+    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/client-scopes" \
+    | sed 's/{/\n{/g' | grep '"name":"kc-admin-api"' | head -1 \
+    | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  if [ -n "$ADMIN_API_SCOPE" ]; then
+    SCOPE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X PUT \
+      "$KEYCLOAK_URL/admin/realms/$REALM_NAME/clients/$X3_CLIENT/default-client-scopes/$ADMIN_API_SCOPE" \
+      -H "Authorization: Bearer $TOKEN")
+    if [ "$SCOPE_STATUS" = "204" ]; then
+      echo "X3 services client: kc-admin-api default scope attached (HTTP 204)"
+    else
+      echo "WARNING: X3 services client: attaching the kc-admin-api default scope answered HTTP $SCOPE_STATUS; X3's and the ircds' admin-API calls will be refused (401)"
+    fi
+  else
+    echo "X3 services client: no client scope named kc-admin-api in realm $REALM_NAME; not attached"
   fi
 fi
 
@@ -740,6 +787,16 @@ fi
 # =============================================================================
 # LDAP User Federation (READ_ONLY — LDAP is authoritative)
 # =============================================================================
+if [ "$SKIP_LDAP_FEDERATION" = "1" ]; then
+echo ""
+echo "=== Skipping LDAP User Federation (SKIP_LDAP_FEDERATION=1) ==="
+TOKEN=$(get_admin_token)
+if curl -s -H "Authorization: Bearer $TOKEN" \
+    "$KEYCLOAK_URL/admin/realms/$REALM_NAME/components?name=openldap&type=org.keycloak.storage.UserStorageProvider" \
+    | grep -q '"id":"'; then
+  echo "  WARNING: realm '$REALM_NAME' already has an 'openldap' provider (left as it is)"
+fi
+else
 echo ""
 echo "=== Configuring LDAP User Federation ==="
 
@@ -834,6 +891,7 @@ if [ -n "$LDAP_COMP_ID" ]; then
 else
   echo "  WARNING: Could not find LDAP federation component ID for sync"
 fi
+fi  # SKIP_LDAP_FEDERATION
 
 # Create/recreate test user with IRC-friendly settings
 echo ""
@@ -939,19 +997,23 @@ echo "  Admin events enabled with representations"
 echo ""
 echo "=== Setup Complete ==="
 echo ""
-echo "Keycloak Configuration for X3 (add to x3.conf in nickserv section):"
+echo "Keycloak Configuration for X3 (add to x3.conf in nickserv section;"
+echo "keycloak_enable and ldap_enable may not both be on):"
 echo ""
 echo '        "keycloak_enable" "1";'
-echo '        "keycloak_uri" "http://keycloak:8080";'
-echo '        "keycloak_realm" "testnet";'
+echo '        "keycloak_url" "http://keycloak:8080";'
+echo '        "keycloak_realm" "'"$REALM_NAME"'";'
 echo '        "keycloak_client_id" "x3-services";'
 echo '        "keycloak_client_secret" "x3-services-secret";'
+echo '        "keycloak_account_url" "http://localhost:8080/realms/'"$REALM_NAME"'/account";'
+echo '        "keycloak_register_url" "";   // empty: REGISTER answers with keycloak_account_url'
 echo '        "keycloak_autocreate" "1";'
-echo '        "keycloak_oper_group" "x3-opers";'
+echo '        "keycloak_writeback" "1";'
+echo '        "keycloak_oper_group" "/x3-opers";'
 echo '        "keycloak_oper_group_level" "99";'
-echo '        "keycloak_attr_oslevel" "x3_opserv_level";'
-echo '        "keycloak_attr_fingerprints" "x509_fingerprints";'
-echo '        "keycloak_email_policy" "0";'
+echo '        "keycloak_field_oslevel" "x3_opserv_level";'
+echo '        "keycloak_timeout" "2500";'
+echo '        "keycloak_max_pending" "64";'
 echo ""
 echo "Keycloak URL (from host): http://localhost:8080"
 echo "Keycloak URL (from containers): http://keycloak:8080"

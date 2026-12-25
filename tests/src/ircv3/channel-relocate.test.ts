@@ -63,11 +63,18 @@ const RENAME_WAIT = 15000;
 const GRACE_SECONDS = 45;
 
 /** Servers that trip rename_legacy_blocker() on this bed. */
-const LEGACY_BLOCKERS = [
-  'upstream.fractalrealities.net',
-  'leaf4.fractalrealities.net',
-  'leaf5.fractalrealities.net',
-];
+// RENAME_LEGACY_BLOCKERS (comma-separated server names; an empty string for
+// none) overrides the list: with a rename-capable build in the stock slot
+// (the master relay backport), `upstream` is not a blocker but the hop X3
+// hangs off, and SQUITing it splits services away mid-test.
+const LEGACY_BLOCKERS =
+  process.env.RENAME_LEGACY_BLOCKERS !== undefined
+    ? process.env.RENAME_LEGACY_BLOCKERS.split(',').map((s) => s.trim()).filter(Boolean)
+    : [
+        'upstream.fractalrealities.net',
+        'leaf4.fractalrealities.net',
+        'leaf5.fractalrealities.net',
+      ];
 
 const RELOCATE_CAP = 'evilnet/channel-relocate';
 const RENAME_CAP = 'draft/channel-rename';
@@ -567,8 +574,9 @@ describe('evilnet/channel-relocate (consent-based channel renaming)', () => {
     const joined = await opClient.waitForJoin(newName, opNick, 15000);
     expect(joined).toBeTruthy();
 
-    // Status preservation: the snapshot taken at rename time is replayed as a
-    // server MODE right after the JOIN.
+    // Status preservation (live status, no snapshots -- nefarious
+    // fix/relocate-sync 78d6b1aa): the status the member holds in the
+    // tombstone at this moment arrives as a server MODE right after the JOIN...
     const restore = await opClient.waitForParsedLine(
       (m) =>
         m.command === 'MODE' &&
@@ -579,6 +587,18 @@ describe('evilnet/channel-relocate (consent-based channel renaming)', () => {
     );
     expect(restore.params[1]).toContain('+o');
     console.log(`[case 3] status restore: ${restore.raw}`);
+
+    // ...and the follower is PARTed from the old channel in the same breath
+    // (CHANGED EXPECTATION: before, it stayed a member of the tombstone until
+    // the grace-expiry sweep).  The reason is the sweep's.
+    const moved = await opClient.waitForParsedLine(
+      (m) =>
+        m.command === 'PART' &&
+        m.params[0]?.toLowerCase() === oldName.toLowerCase() &&
+        m.source?.nick?.toLowerCase() === opNick.toLowerCase(),
+      15000
+    );
+    expect(moved.trailing ?? '').toMatch(new RegExp(`Channel has moved to ${newName}`, 'i'));
   }, 120000);
 
   // ------------------------------------------------------------------
@@ -674,8 +694,9 @@ describe('evilnet/channel-relocate (consent-based channel renaming)', () => {
       "#a's tombstone still points at an intermediate name"
     ).toBe(chanC.toLowerCase());
 
-    // The #a-only op never followed to #b; joining #c directly must still find
-    // its snapshot (scan-past + retarget in relocate_snap_lookup).
+    // The #a-only op never followed to #b; it is still a member of #a, whose
+    // tombstone now points straight at #c, so joining #c carries over the op
+    // it holds in #a (relocate_follow(); no snapshot is involved)...
     opClient.clearRawBuffer();
     opClient.send(`JOIN ${chanC}`);
     await opClient.waitForJoin(chanC, opNick, 15000);
@@ -689,6 +710,17 @@ describe('evilnet/channel-relocate (consent-based channel renaming)', () => {
     );
     expect(restore.params[1]).toContain('+o');
     console.log(`[case 7] two-hop restore: ${restore.raw}`);
+
+    // ...and parts it from #a (CHANGED EXPECTATION: it used to stay in #a's
+    // tombstone until the sweep).
+    const moved = await opClient.waitForParsedLine(
+      (m) =>
+        m.command === 'PART' &&
+        m.params[0]?.toLowerCase() === chanA.toLowerCase() &&
+        m.source?.nick?.toLowerCase() === opNick.toLowerCase(),
+      15000
+    );
+    expect(moved.trailing ?? '').toMatch(new RegExp(`Channel has moved to ${chanC}`, 'i'));
   }, 150000);
 
   // ------------------------------------------------------------------

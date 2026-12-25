@@ -7,25 +7,37 @@
  * when it authenticates a user itself, and the ircd has none of its own to
  * put there (Keycloak's creation time is not that date; user, 2026-09-24)
  * (16 UUID bytes as 22 base64url characters).  The linked server parses the
- * third field (a debug line shows what it took).  A later re-authentication
- * to another account announces AC ... M account ts id, and a second
- * connection to the same account -- a bouncer alias -- is introduced with
- * the primary's id.
+ * third field (a debug line shows what it took).  A second connection to
+ * the same account -- a bouncer alias -- is introduced with the primary's
+ * id.
  *
- * The re-authentication uses OAUTHBEARER, the one mechanism the ircd allows
- * after registration; its id comes from the client's own token, which on
- * the bed carries "sub".  Wire lines are read from the origin server's
- * debug log (what it sent) and the linked server's (what it parsed); X3
- * logs only what it writes.
+ * A re-authentication to ANOTHER account would announce AC ... M account ts
+ * id, but the bed's hub runs SASL_REAUTH = refresh (data/ircd.conf; the
+ * Afternet policy since 2026-11-15): a logged-in connection never changes
+ * account -- 907 -- and the one re-authentication it allows, an OAUTHBEARER
+ * refresh of its own account, announces nothing.  (On this bed every login
+ * also gets a bouncer session, whose connections are refused a switch with
+ * 907 under any setting.)  So the second case proves the refusal and that
+ * no AC M leaves the hub; the AC M with an id is only reachable with the
+ * setting changed at runtime (sasl-reauth-setting.test.ts does that for the
+ * switch itself, without checking the id).
+ *
+ * Tokens for OAUTHBEARER carry the user's id as "sub".  Wire lines are read
+ * from the origin server's debug log (what it sent) and the linked server's
+ * (what it parsed); X3 logs only what it writes.
  *
  * GATED behind WIRE_KC_ID=1: needs nefarious from fix/wire-keycloak-id on
- * both servers.
+ * both servers.  Cleanup: the Keycloak users and the handle X3 makes for the
+ * logged-in account (REBIND *, OUNREGISTER FORCE).
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createRawSocketClient, RawSocketClient } from '../helpers/index.js';
 import { authenticateSaslPlain, authenticateSaslOAuthBearer } from '../helpers/sasl';
 import { getKeycloakAdminToken } from '../helpers/keycloak-sync';
+import { createOperClient, OPSERV_NICK } from '../helpers/x3-client';
+import { whoisAccount } from '../helpers/webhook-post';
+import { ensureRebindBound, removeX3Handle } from '../helpers/x3-keycloak';
 
 const GATED = process.env.WIRE_KC_ID !== '1';
 const KC = process.env.KEYCLOAK_URL || 'http://localhost:8080';
@@ -40,7 +52,6 @@ const ID = '[A-Za-z0-9_-]{22}';
 
 let token = '';
 let idA = '';
-let idB = '';
 
 async function kc(p: string, init: RequestInit = {}): Promise<Response> {
   return fetch(`${KC}/admin/realms/${REALM}${p}`, {
@@ -82,23 +93,32 @@ function compact(uuid: string): string {
   return Buffer.from(uuid.replace(/-/g, ''), 'hex').toString('base64url');
 }
 
-/** The container's log, both streams: the ircd writes its log lines to stderr. */
-function logs(container: string): string {
-  const r = spawnSync('docker', ['logs', '--since', '3m', container], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+/** The container's log, both streams: the ircd writes its log lines to stderr.  `since`: an ISO time or a docker duration. */
+function logs(container: string, since = '3m'): string {
+  const r = spawnSync('docker', ['logs', '--since', since, container], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return (r.stdout ?? '') + (r.stderr ?? '');
 }
 
-/** Connect, log in by SASL PLAIN, finish registration. */
-async function connectAs(account: string, nick: string): Promise<RawSocketClient> {
+/**
+ * Connect, log in by SASL PLAIN, finish registration.  `nick` is the nick
+ * the server welcomed the client with: a connection that joins an account's
+ * existing bouncer session (an earlier case's held ghost) is an alias and
+ * carries the session's nick, not the one it asked for.
+ */
+async function connect(account: string, wanted: string): Promise<{ c: RawSocketClient; nick: string }> {
   const c = await createRawSocketClient();
   await c.capLs();
   await c.capReq(['sasl']);
   const r = await authenticateSaslPlain(c, account, PASSWORD);
   expect(r.success, `SASL PLAIN as ${account}: ${r.error}`).toBe(true);
   c.capEnd();
-  c.register(nick);
-  await c.waitForNumeric('001', 15000);
-  return c;
+  c.register(wanted);
+  const welcome = await c.waitForNumeric('001', 15000);
+  return { c, nick: welcome.params[0] };
+}
+
+async function connectAs(account: string, nick: string): Promise<RawSocketClient> {
+  return (await connect(account, nick)).c;
 }
 
 const settle = () => new Promise((res) => setTimeout(res, 2000));
@@ -108,14 +128,29 @@ describe('Keycloak user id on the wire', () => {
     if (GATED) return;
     token = await getKeycloakAdminToken();
     idA = await kcCreateUser(A);
-    idB = await kcCreateUser(B);
+    await kcCreateUser(B);
   }, 60_000);
 
   afterAll(async () => {
     if (GATED) return;
-    await kcDeleteUser(A);
-    await kcDeleteUser(B);
-  });
+    try {
+      // X3 made a handle for A when the hub stamped it (Keycloak mode:
+      // auto-create after its look-up); B never logged in.
+      const op = await createOperClient();
+      try {
+        const god = (await op.serviceCmd(OPSERV_NICK, 'GOD ON')).join('\n');
+        expect(god, 'GOD ON').toMatch(/Security override has been enabled|already have security override enabled/);
+        await ensureRebindBound(op);
+        await removeX3Handle(op, A);
+        await removeX3Handle(op, B);
+      } finally {
+        op.close();
+      }
+    } finally {
+      await kcDeleteUser(A);
+      await kcDeleteUser(B);
+    }
+  }, 90_000);
 
   it.skipIf(GATED)('introduction carries +r account:ts:id, and it is the Keycloak id', async () => {
     const nick = `wid${tag}n`;
@@ -135,20 +170,31 @@ describe('Keycloak user id on the wire', () => {
     }
   }, 60_000);
 
-  it.skipIf(GATED)('a re-authentication announces AC M with the new id', async () => {
-    const nick = `wid${tag}m`;
-    const c = await connectAs(A, nick);
+  it.skipIf(GATED)('a re-authentication to another account is refused (907, SASL_REAUTH = refresh) and no AC M leaves the hub', async () => {
+    // Likely an alias of the session the first case left held (then the
+    // nick is the session's); the refusal is the same for a lone primary.
+    const { c, nick } = await connect(A, `wid${tag}m`);
     try {
-      const r = await authenticateSaslOAuthBearer(c, await kcUserToken(B));
-      expect(r.success, `SASL OAUTHBEARER as ${B}: ${r.error}`).toBe(true);
-      await settle();
+      // The registration's 903 may still be unread: settle it before the exchange.
+      expect(await whoisAccount(c, nick), `setup: logged in as ${A}`).toBe(A);
+      const since = new Date().toISOString();
+      const other = await authenticateSaslOAuthBearer(c, await kcUserToken(B));
+      expect(other.success, `OAUTHBEARER as ${B} after a login as ${A}`).toBe(false);
+      expect(other.numeric, 'refused as a change of account').toBe('907');
+      expect(await whoisAccount(c, nick), 'the connection keeps its account').toBe(A);
 
-      const ac = new RegExp(` AC \\S+ M ${B} 0 (${ID})`);
-      const sent = ac.exec(logs('nefarious'));
-      expect(sent, 'the origin server sent AC M with an id').not.toBeNull();
-      expect(sent![1]).toBe(compact(idB));
-      expect(ac.exec(logs('nefarious2')), 'the linked server received AC M with an id').not.toBeNull();
-      expect(logs('nefarious2')).toMatch(new RegExp(`Received account id ${compact(idB)} for account "${B}"`));
+      // The one re-authentication the policy allows: a refresh of A's own token.
+      c.clearRawBuffer();
+      const own = await authenticateSaslOAuthBearer(c, await kcUserToken(A));
+      expect(own.success, `OAUTHBEARER refresh as ${A}: ${own.error}`).toBe(true);
+      expect(await whoisAccount(c, nick), 'still the same account after the refresh').toBe(A);
+      await settle();                                   // an absence: give a stray AC M time to reach the logs
+
+      const anyAcM = new RegExp(` AC \\S+ M (${A}|${B}) `);
+      expect(logs('nefarious', since), 'the hub sent no AC M').not.toMatch(anyAcM);
+      expect(logs('nefarious2', since), 'the linked server received none').not.toMatch(anyAcM);
+      expect(logs('nefarious2', since), 'and parsed no account id for either name')
+        .not.toMatch(new RegExp(`Received account id \\S+ for account "(${A}|${B})"`));
     } finally {
       c.close();
     }
